@@ -224,7 +224,7 @@ pub const Engine = struct {
         for (e.layers[0..e.n_layers]) |*l| if (!l.heads.eql(e.heads)) return error.UnexpectedTensor;
         if (learned > 0) std.log.info("flashnext: the folder's Living Weights pockets hold {d} learned neurons beside the shared experts", .{learned});
         e.store.loaded(); // every layer is on the device: no pinned staging, borrowed plane or open shard while serving
-        e.ngram = try ple.Ngram.init(gpa, io, e.model_dir);
+        e.ngram = try ple.Ngram.initFor(gpa, io, e.model_dir, driver.currentCapability() catch 0);
         errdefer e.ngram.deinit();
         e.batch_k = try batch.Kernels.load(driver);
         errdefer e.batch_k.deinit();

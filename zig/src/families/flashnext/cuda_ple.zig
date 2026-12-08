@@ -350,12 +350,17 @@ pub const Ngram = struct {
     tables8: [max_shards]ple_fp8.Table = undefined,
     readers: [max_shards]ple_reader.Reader = undefined,
     read_mode: ple_reader.Mode = .mmap,
+    cap: u32 = 0,
     direct: ?*ple_odirect.DirectAio = null,
     warm_ahead: bool = false,
     pool: ?*ple_pool.Pool = null, // the gather's parked workers (null: every row on the caller's thread)
     warmer: ?std.Thread = null, // warm's read-ahead thread until joined (waitWarm, deinit)
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8) !Ngram {
+        return initFor(gpa, io, model_dir, 0);
+    }
+
+    pub fn initFor(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, cap: u32) !Ngram {
         const cfg = try readSpec(gpa, io, model_dir);
         var g: Ngram = .{ .gpa = gpa, .hash = try Hash.init(.{
             .vocab = cfg.vocab,
@@ -368,7 +373,7 @@ pub const Ngram = struct {
             .eos = cfg.eos,
             .ple_dim = cfg.ple_dim,
             .ple_index = cfg.ple_index,
-        }), .scale = 1 };
+        }), .scale = 1, .cap = cap };
         errdefer g.deinit();
         const index_path = try std.fs.path.join(gpa, &.{ model_dir, "model.safetensors.index.json" });
         defer gpa.free(index_path);
@@ -435,7 +440,7 @@ pub const Ngram = struct {
             }
         }
         g.pool = try ple_pool.Pool.create(gpa, io);
-        g.direct = ple_odirect.DirectAio.init(gpa, &g);
+        g.direct = ple_odirect.DirectAio.initFor(gpa, &g, cap);
         return g;
     }
 

@@ -6,13 +6,17 @@ const ple_fp8 = @import("cuda_ple_fp8.zig");
 const ple_reader = @import("cuda_ple_reader.zig");
 const od = @import("ple_odirect.zig");
 
-test "TF_THOR_PLE_ODIRECT policy: default ON when TABLE_WARM=0, OFF when TABLE_WARM=1, explicit override wins" {
-    try std.testing.expect(od.wanted(null, false));
-    try std.testing.expect(!od.wanted(null, true));
-    try std.testing.expect(!od.wanted("0", false));
-    try std.testing.expect(!od.wanted("false", false));
-    try std.testing.expect(od.wanted("1", true));
-    try std.testing.expect(od.wanted("true", false));
+test "TF_THOR_PLE_ODIRECT policy: default ON on cc 11.0 when TABLE_WARM=0, OFF on sm_120/121 unless opted in, explicit override wins" {
+    try std.testing.expect(od.wanted(null, false, 110));
+    try std.testing.expect(!od.wanted(null, true, 110));
+    try std.testing.expect(!od.wanted(null, false, 120));
+    try std.testing.expect(!od.wanted(null, false, 121));
+    try std.testing.expect(!od.wanted(null, false, 0));
+    try std.testing.expect(!od.wanted("0", false, 110));
+    try std.testing.expect(!od.wanted("false", false, 110));
+    try std.testing.expect(od.wanted("1", true, 110));
+    try std.testing.expect(od.wanted("1", false, 120));
+    try std.testing.expect(od.wanted("true", false, 121));
     try std.testing.expectEqual(od.default_cache_mb, od.cacheMbFrom(null));
     try std.testing.expectEqual(@as(usize, 0), od.cacheMbFrom("0"));
     try std.testing.expectEqual(@as(usize, 128), od.cacheMbFrom("128"));

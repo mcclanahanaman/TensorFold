@@ -28,14 +28,20 @@ pub const Ahead = struct {
     }
 };
 
-/// Whether warmAsync threads the hints: TF_FLASHNEXT_WARM_ASYNC, default on, "0" off.
+/// Whether warmAsync threads the hints: TF_FLASHNEXT_WARM_ASYNC ("0" off, "1" on); unset defaults ON on cc 11.0 only.
+pub fn asyncOnFor(value: ?[]const u8, cap: u32) bool {
+    return if (value) |v| !std.mem.eql(u8, v, "0") else cap == 110;
+}
+
+/// Whether warmAsync threads the hints on cc 11.0: TF_FLASHNEXT_WARM_ASYNC, default on, "0" off.
 pub fn asyncOn(value: ?[]const u8) bool {
-    return if (value) |v| !std.mem.eql(u8, v, "0") else true;
+    return asyncOnFor(value, 110);
 }
 
 pub fn warmAsync(g: anytype, tokens: []const u32, from: usize, to: usize) Ahead {
     if (!g.warm_ahead or from >= to) return .{};
-    const on = asyncOn(if (std.c.getenv("TF_FLASHNEXT_WARM_ASYNC")) |v| std.mem.span(v) else null);
+    const cap: u32 = if (@hasField(@TypeOf(g.*), "cap")) g.cap else 0;
+    const on = asyncOnFor(if (std.c.getenv("TF_FLASHNEXT_WARM_ASYNC")) |v| std.mem.span(v) else null, cap);
     if (on) {
         if (std.Thread.spawn(.{}, warm, .{ g, tokens, from, to })) |t| return .{ .thread = t } else |_| {}
     }
@@ -102,8 +108,15 @@ test "PLE table warm-up: no read-ahead thread unless TF_FLASHNEXT_TABLE_WARM=1" 
     try std.testing.expect(g.warmer == null);
 }
 
-test "PLE read-ahead thread: on unless TF_FLASHNEXT_WARM_ASYNC=0" {
+test "PLE read-ahead thread: default ON on cc 11.0, default OFF on sm_120/121 unless TF_FLASHNEXT_WARM_ASYNC=1" {
     try std.testing.expect(asyncOn(null));
     try std.testing.expect(asyncOn("1"));
     try std.testing.expect(!asyncOn("0"));
+    try std.testing.expect(asyncOnFor(null, 110));
+    try std.testing.expect(!asyncOnFor(null, 120));
+    try std.testing.expect(!asyncOnFor(null, 121));
+    try std.testing.expect(!asyncOnFor(null, 0));
+    try std.testing.expect(asyncOnFor("1", 120));
+    try std.testing.expect(asyncOnFor("1", 121));
+    try std.testing.expect(!asyncOnFor("0", 110));
 }

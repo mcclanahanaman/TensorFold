@@ -36,9 +36,14 @@ fn envOn(name: [*:0]const u8, default: bool) bool {
     return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
-/// On by default; TF_FLASHNEXT_HEAD_TWOSTAGE=0: off.
+/// On by default on cc 11.0 (Jetson AGX Thor); opt-in via TF_FLASHNEXT_HEAD_TWOSTAGE=1 on other GPUs; =0 disables.
+pub fn enabledFor(sm_cap: u32) bool {
+    return envOn("TF_FLASHNEXT_HEAD_TWOSTAGE", sm_cap == 110);
+}
+
+/// On by default on cc 11.0; TF_FLASHNEXT_HEAD_TWOSTAGE=0: off.
 pub fn enabled() bool {
-    return envOn("TF_FLASHNEXT_HEAD_TWOSTAGE", true);
+    return enabledFor(110);
 }
 
 /// Sampled top_k <= 64 draws on the two-stage head too: auto-on when MXFP8 Stage-1 or high-precision Stage-1 loaded on cc 11.0,
@@ -408,7 +413,8 @@ pub const Head2 = struct {
     }
 
     pub fn maybeLoad(gpa: std.mem.Allocator, driver: *cuda.Driver, head_tensor: anytype, world: usize) !?*Head2 {
-        if (head_tensor.dtype != .bf16 or world != 1 or (try @import("cuda_head.zig").enabled()) or !enabled()) return null;
+        const cur_cap = driver.currentCapability() catch 0;
+        if (head_tensor.dtype != .bf16 or world != 1 or (try @import("cuda_head.zig").enabled()) or !enabledFor(cur_cap)) return null;
         const h2 = try Head2.load(gpa, driver, head_tensor.bytes);
         current = h2;
         return h2;
@@ -686,6 +692,29 @@ test "mx8 row bound covers OCP E4M3 quantization error" {
     var cw: [1]f32 = undefined;
     try std.testing.expect(mx8RowBound(&bytes, &codes, &sf, &ce, &cw, 0));
     try std.testing.expect(ce[0] > 0 and ce[0] < cw[0]);
+}
+
+test "head2 enabledFor: default ON on cc 11.0, default OFF on sm_120/121 unless opted in" {
+    const env = @import("sys").env;
+    const name = "TF_FLASHNEXT_HEAD_TWOSTAGE";
+    const prev = if (std.c.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer {
+        if (prev) |v| {
+            _ = env.setenv(name, v, 1);
+            std.testing.allocator.free(v);
+        } else _ = env.unsetenv(name);
+    }
+    _ = env.unsetenv(name);
+    try std.testing.expect(enabledFor(110));
+    try std.testing.expect(!enabledFor(120));
+    try std.testing.expect(!enabledFor(121));
+    _ = env.setenv(name, "0", 1);
+    try std.testing.expect(!enabledFor(110));
+    try std.testing.expect(!enabledFor(120));
+    _ = env.setenv(name, "1", 1);
+    try std.testing.expect(enabledFor(110));
+    try std.testing.expect(enabledFor(120));
+    try std.testing.expect(enabledFor(121));
 }
 
 test {

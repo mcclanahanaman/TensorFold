@@ -5,7 +5,8 @@
 //! Policy:
 //!   - TF_THOR_PLE_ODIRECT=0    -> disabled (reverts cleanly to buffered positional pread)
 //!   - TF_THOR_PLE_ODIRECT=1    -> forced ON (when Linux, modelopt .fp8/.nvfp4, read_mode == .pread)
-//!   - Unset                    -> default ON on Linux when TF_FLASHNEXT_TABLE_WARM is OFF (0/unset) and read_mode == .pread.
+//!   - Unset                    -> default ON on Linux cc 11.0 (Jetson AGX Thor) when TF_FLASHNEXT_TABLE_WARM is OFF (0/unset) and read_mode == .pread;
+//!                                 defaults OFF on other GPUs (opt-in via TF_THOR_PLE_ODIRECT=1).
 //!                                 When TF_FLASHNEXT_TABLE_WARM=1, stays OFF so hot page-cache RAM is used directly.
 //!   - TF_THOR_PLE_CACHE_MB=<N> -> bounded in-process raw-row cache in MiB (default 64, 0 disables; never grows past N MiB).
 //!   - Automatic fallback       -> probes O_DIRECT open + io_setup + 1 aligned 4 KiB AIO read at init; if the host
@@ -42,16 +43,16 @@ fn envSlice(name: [*:0]const u8) ?[]const u8 {
     return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
 }
 
-/// Policy: explicit TF_THOR_PLE_ODIRECT wins; unset defaults ON iff TABLE_WARM is OFF.
-pub fn wanted(explicit: ?[]const u8, table_warm: bool) bool {
+/// Policy: explicit TF_THOR_PLE_ODIRECT wins; unset defaults ON iff cc 11.0 (Thor) and TABLE_WARM is OFF.
+pub fn wanted(explicit: ?[]const u8, table_warm: bool, cap: u32) bool {
     if (isFalse(explicit)) return false;
     if (isTrue(explicit)) return true;
-    return !table_warm;
+    return cap == 110 and !table_warm;
 }
 
-pub fn wantedEnv() bool {
+pub fn wantedEnv(cap: u32) bool {
     const warm = platform.environment.read(bool, "TF_FLASHNEXT_TABLE_WARM", false) catch false;
-    return wanted(envSlice(env), warm);
+    return wanted(envSlice(env), warm, cap);
 }
 
 pub fn cacheMbFrom(raw: ?[]const u8) usize {
@@ -163,8 +164,12 @@ pub const DirectAio = struct {
 
     /// Initialize O_DIRECT Linux AIO over `g.files` when eligible and supported by the host filesystem; else null.
     pub fn init(gpa: std.mem.Allocator, g: anytype) ?*DirectAio {
+        return initFor(gpa, g, 0);
+    }
+
+    pub fn initFor(gpa: std.mem.Allocator, g: anytype, cap: u32) ?*DirectAio {
         if (comptime builtin.os.tag != .linux) return null;
-        if (!wantedEnv()) return null;
+        if (!wantedEnv(cap)) return null;
         if (g.format == .mlx or g.read_mode != .pread) return null;
         if (g.files.items.len == 0 or g.hash.shards == 0) return null;
 
@@ -280,10 +285,10 @@ pub const DirectAio = struct {
         self.stopWorker();
         if (comptime builtin.os.tag == .linux) {
             if (self.ctx_id != 0) _ = std.os.linux.syscall1(.io_destroy, self.ctx_id);
+            for (self.fds) |fd| if (fd >= 0) {
+                _ = platform.c.close(fd);
+            };
         }
-        for (self.fds) |fd| if (fd >= 0) {
-            _ = platform.c.close(fd);
-        };
         if (self.cache_data.len != 0) self.gpa.free(self.cache_data);
         if (self.cache_tags.len != 0) self.gpa.free(self.cache_tags);
         if (self.fds.len != 0) self.gpa.free(self.fds);

@@ -26,7 +26,7 @@ __device__ __forceinline__ uint32_t fp8pair(uint32_t w) {
 }
 
 __device__ __forceinline__ void fp8pairs(uint32_t word, uint32_t& b0, uint32_t& b1) {
-#if defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ >= 1100
+#if defined(__CUDA_ARCH_FEAT_SM110_ALL)
     asm("{\n\t.reg .b16 lo, hi;\n\tmov.b32 {lo, hi}, %2;\n\tcvt.rn.bf16x2.e4m3x2 %0, lo;\n\tcvt.rn.bf16x2.e4m3x2 %1, hi;\n\t}\n"
         : "=r"(b0), "=r"(b1) : "r"(word));
 #else

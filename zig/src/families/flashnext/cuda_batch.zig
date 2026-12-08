@@ -473,7 +473,7 @@ pub fn Pass(comptime Tri: type) type {
             if (self.lanes_attn) try batch_lanes.stageAttn(self);
             s.lanes_dev_gdn_ok = false;
             s.lanes_dev_streams_ok = false;
-            if (self.lanes.len >= 2 and self.lanes.len <= parts.dev_max_lanes and self.m.layers.len > 1) {
+            if (self.lanes.len >= 2 and self.lanes.len <= parts.dev_max_lanes and self.m.layers.len > 1 and (self.tri.hasPleLanes() or self.k.gdn_recover != null)) {
                 const dev = s.hostLanesDev();
                 const ple_jobs: []parts.PleLaneJob = @alignCast(std.mem.bytesAsSlice(parts.PleLaneJob, dev[parts.dev_ple_off .. parts.dev_ple_off + parts.dev_max_lanes * @sizeOf(parts.PleLaneJob)]));
                 var row0: usize = 0;

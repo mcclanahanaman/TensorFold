@@ -25,13 +25,21 @@ pub const Set = struct {
     hc_uncluster: bool = false,
 };
 
-fn envOn(name: [:0]const u8) bool {
-    const v = std.c.getenv(name) orelse return true;
+fn envOnDefault(name: [:0]const u8, default: bool) bool {
+    const v = std.c.getenv(name) orelse return default;
     return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
+fn envOn(name: [:0]const u8) bool {
+    return envOnDefault(name, true);
+}
+
+pub fn enabledFor(cap: u32) bool {
+    return envOnDefault(env, cap == 110);
+}
+
 pub fn enabled() bool {
-    return envOn(env);
+    return enabledFor(110);
 }
 
 pub fn symbol(comptime mode: q.Mode, comptime cluster: bool, comptime fused: bool, comptime wide: bool) [:0]const u8 {
@@ -50,7 +58,7 @@ pub fn apply(l: *q.Lane, d: *const Driver) void {
     const cap = d.currentCapability() catch 0;
     if (cap == 110 and envOn(pdl_env)) l.pdl = true;
     var set: Set = .{ .fns = undefined, .hc_uncluster = cap == 110 and envOn(hc_uncluster_env) };
-    if (enabled()) blk: {
+    if (enabledFor(cap)) blk: {
         inline for (.{ q.Mode.mxfp8, q.Mode.bf16 }, 0..) |mode, mi| {
             const sm = q.sharedBytes(mode, 48);
             inline for (.{ false, true }, 0..) |wide, oi| {
@@ -63,7 +71,7 @@ pub fn apply(l: *q.Lane, d: *const Driver) void {
         }
         set.has_bm48 = true;
     }
-    if (envOn(shared_mx_env)) blk2: {
+    if (envOnDefault(shared_mx_env, cap == 110)) blk2: {
         var smx: [5]Function = undefined;
         const sms = [5]u32{ q.halfShared(.mxfp8), q.sharedBytes(.mxfp8, 16), q.sharedBytes(.mxfp8, 32), q.sharedBytes(.mxfp8, 48), q.sharedBytes(.mxfp8, 64) };
         for (shared_mx_symbols, sms, &smx) |name, sm, *dst| {
@@ -153,4 +161,9 @@ test "bm48 symbols and shared bytes match qmmf.cu Tile<MODE, 48, 64, 1, 4, 4>" {
     try t.expectEqualStrings("_ZN7tf_qmmf11qmmf_kernelILi4ELi48ELi64ELi1ELi4ELi4ELb1ELb1ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii", symbol(.bf16, true, false, true));
     try t.expectEqual(@as(u32, 41472), q.sharedBytes(.mxfp8, 48));
     try t.expectEqual(@as(u32, 57344), q.sharedBytes(.bf16, 48));
+    if (std.c.getenv(env) == null) {
+        try t.expect(enabledFor(110));
+        try t.expect(!enabledFor(120));
+        try t.expect(!enabledFor(121));
+    }
 }

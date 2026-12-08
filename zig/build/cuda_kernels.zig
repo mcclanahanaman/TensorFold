@@ -7,7 +7,10 @@ pub const Kernel = struct {
     flags: []const []const u8,
     src: ?[]const u8 = null,
     arch_specific: bool = false,
+    /// Single SM where `sm_<n>a` is enabled (e.g. `110` for qmmf `e4m3x2`), leaving other SMs plain unless `-Dnative-fp-decode`.
+    arch_specific_sm: u32 = 0,
     min_sm: u32 = 0,
+    max_sm: u32 = std.math.maxInt(u32),
     /// has a TF_NATIVE_FP_DECODE path (common/fp_pairs.cuh), built by -Dnative-fp-decode
     native_fp: bool = false,
 };
@@ -30,10 +33,11 @@ pub const Target = struct {
 /// One SASS profile: an SM number, plain or arch-specific (`sm_<n>a`).
 pub const Profile = struct { number: u32, arch_specific: bool };
 
-/// The one profile `k`'s image holds for `sm` (`sm_<n>a` for arch-specific kernels from 100), null below `min_sm`.
+/// The one profile `k`'s image holds for `sm` (`sm_<n>a` for arch-specific kernels from 100), null outside `[min_sm, max_sm]`.
 pub fn profile(k: Kernel, sm: Target) ?Profile {
-    if (sm.number < k.min_sm) return null;
-    const added = k.arch_specific and sm.number >= 100 and sm.suffix.len == 0;
+    if (sm.number < k.min_sm or sm.number > k.max_sm) return null;
+    const want_a = k.arch_specific or (k.arch_specific_sm != 0 and sm.number == k.arch_specific_sm);
+    const added = want_a and sm.number >= 100 and sm.suffix.len == 0;
     return .{ .number = sm.number, .arch_specific = added or std.mem.eql(u8, sm.suffix, "a") };
 }
 
@@ -122,14 +126,14 @@ pub const kernels = [_]Kernel{
     .{ .name = "nemotron_latent", .flags = glue }, // ours: a latent MoE's wide picks, share sums and shared add
     .{ .name = "ck_lane", .flags = &.{"-O3"} }, // nvfp4/lane4.cu's A8: FP8 rows times FP8 weights (checkpoint math)
     .{ .name = "ck_experts", .flags = &.{"-O3"}, .arch_specific = true }, // ours: NVFP4 x NVFP4 experts (sm_121a)
-    .{ .name = "thor_experts", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: W4A16 NVFP4 experts on tcgen05 (sm_110a)
-    .{ .name = "thor_lane", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: MXFP8/BF16 lane weight unpack (sm_110a F2FP)
-    .{ .name = "thor_gdn", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: prompt DeltaNet chunked delta rule on tcgen05 (sm_110a)
-    .{ .name = "thor_hc", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: prompt hyper-connection read-out on tcgen05 (sm_110a)
-    .{ .name = "thor_select", .flags = &.{"-O3"}, .min_sm = 110 }, // ours: prompt QSA block selection radix select (bit-exact)
-    .{ .name = "thor_attn", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: prompt attention rows + sm_110a tcgen05 union QSA
-    .{ .name = "thor_union", .flags = &.{"-O3"}, .min_sm = 110 }, // ours: FA4 union forward pre-pass (10-row groups)
-    .{ .name = "thor_scores", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110 }, // ours: prompt indexer block scores on tcgen05 (sm_110a)
+    .{ .name = "thor_experts", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110, .max_sm = 110 }, // ours: W4A16 NVFP4 experts on tcgen05 (sm_110a)
+    .{ .name = "thor_lane", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110, .max_sm = 110 }, // ours: MXFP8/BF16 lane weight unpack (sm_110a F2FP)
+    .{ .name = "thor_gdn", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110, .max_sm = 110 }, // ours: prompt DeltaNet chunked delta rule on tcgen05 (sm_110a)
+    .{ .name = "thor_hc", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110, .max_sm = 110 }, // ours: prompt hyper-connection read-out on tcgen05 (sm_110a)
+    .{ .name = "thor_select", .flags = &.{"-O3"}, .min_sm = 110, .max_sm = 110 }, // ours: prompt QSA block selection radix select (bit-exact)
+    .{ .name = "thor_attn", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110, .max_sm = 110 }, // ours: prompt attention rows + sm_110a tcgen05 union QSA
+    .{ .name = "thor_union", .flags = &.{"-O3"}, .min_sm = 110, .max_sm = 110 }, // ours: FA4 union forward pre-pass (10-row groups)
+    .{ .name = "thor_scores", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 110, .max_sm = 110 }, // ours: prompt indexer block scores on tcgen05 (sm_110a)
     .{ .name = "norms", .flags = &.{"-O3"} }, // ours: RMS norm rows for every family (cuda/norms.zig)
     .{ .name = "embed_rows", .flags = &.{"-O3"} }, // ours: MLX affine and bf16 token rows (cuda/embed_rows.zig)
     .{ .name = "lfm2", .flags = glue }, // ours: LFM2's short convolution, QK norm and rotary, gates and label rows
@@ -146,7 +150,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "gemma4_ple", .flags = &.{"-O3"} }, // ours: Gemma 4 E-series per-layer inputs (gemma4/cuda_ple.zig)
     .{ .name = "gdn_prep", .flags = &.{"-O3"} }, // ours: Gated DeltaNet conv, norms, g and beta (cuda/gdn_prep.zig)
     .{ .name = "qk_rows", .flags = &.{"-O3"} }, // ours: QK norm, RoPE and the cache write (cuda/qk_rows.zig)
-    .{ .name = "qmmf", .flags = &.{"-O3"}, .arch_specific = true, .native_fp = true }, // nvfp4/qmmf.cu (FP8G, FP4, sm_110a e4m3x2), tensorfold_nvfp4_v3
+    .{ .name = "qmmf", .flags = &.{"-O3"}, .arch_specific_sm = 110, .native_fp = true }, // nvfp4/qmmf.cu (FP8G, FP4, sm_110a e4m3x2), tensorfold_nvfp4_v3
     .{ .name = "prompt16", .flags = &.{"-O3"}, .native_fp = true }, // nvfp4/prompt.cu FP4/FP8 tile 4, nvfp4_prompt_v1
     .{ .name = "tree_attention", .flags = &.{"-O3"} }, // ours: committed keys and paths (cuda/tree_attention.zig)
     .{ .name = "topk_rows", .flags = &.{ "-O3", "--ftz=false" } }, // ours: every family's exact row top-k (cuda/topk_rows.zig)
@@ -279,6 +283,29 @@ test "profile: arch-specific kernels take sm_<n>a from sm_100 on, others plain, 
     try std.testing.expectEqual(Profile{ .number = 110, .arch_specific = false }, profile(plain, Target.parse("110")).?);
     try std.testing.expectEqual(Profile{ .number = 120, .arch_specific = false }, profile(plain, Target.parse("120")).?);
     try std.testing.expectEqual(@as(?Profile, null), profile(plain, Target.parse("75")));
+}
+
+test "thor kernels skip sm_120/121 via max_sm=110 and qmmf stays plain on sm_120/121 unless -Dnative-fp-decode" {
+    var thor_count: usize = 0;
+    for (kernels) |k| {
+        if (std.mem.startsWith(u8, k.name, "thor_")) {
+            thor_count += 1;
+            try std.testing.expect(profile(k, Target.parse("110")) != null);
+            try std.testing.expectEqual(@as(?Profile, null), profile(k, Target.parse("120")));
+            try std.testing.expectEqual(@as(?Profile, null), profile(k, Target.parse("121")));
+            try std.testing.expectEqual(@as(?Profile, null), profile(k, Target.parse("89")));
+        }
+        if (std.mem.eql(u8, k.name, "qmmf")) {
+            try std.testing.expectEqual(Profile{ .number = 110, .arch_specific = true }, profile(k, Target.parse("110")).?);
+            try std.testing.expectEqual(Profile{ .number = 120, .arch_specific = false }, profile(k, Target.parse("120")).?);
+            try std.testing.expectEqual(Profile{ .number = 121, .arch_specific = false }, profile(k, Target.parse("121")).?);
+            const nfp = nativeFp(std.testing.allocator, k, true);
+            defer std.testing.allocator.free(nfp.flags);
+            try std.testing.expectEqual(Profile{ .number = 120, .arch_specific = true }, profile(nfp, Target.parse("120")).?);
+            try std.testing.expectEqual(Profile{ .number = 121, .arch_specific = true }, profile(nfp, Target.parse("121")).?);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 8), thor_count);
 }
 
 test "native_fp units: exactly fp8_experts, qmmf and prompt16 (without the flag native-fp only skips)" {

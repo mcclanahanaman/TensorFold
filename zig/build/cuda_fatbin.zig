@@ -13,7 +13,7 @@ pub fn fatbin(b: *std.Build, nvcc: []const u8, version: std.Build.LazyPath, k: K
     var choices = std.mem.tokenizeScalar(u8, sms, ',');
     var any = false;
     while (choices.next()) |sm| {
-        any = any or Target.parse(sm).number >= k.min_sm;
+        any = any or profile(k, Target.parse(sm)) != null;
     }
     if (!any) return b.addWriteFiles().add(b.fmt("unsupported-{s}.fatbin", .{k.name}), "");
     const run = b.addSystemCommand(&.{ nvcc, "-fatbin" });

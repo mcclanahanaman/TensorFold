@@ -184,6 +184,7 @@ fn windowKey(seq: Seq, pos0: usize, rows: usize, hooks: parts.Hooks) wg.Key {
     var s: parts.Scratch = undefined;
     s.h = 0x3000;
     s.cap = 64;
+    s.part_zero = false;
     return .init(seq, pos0, rows, &s, 0x5000, 0x4000, hooks);
 }
 
@@ -366,6 +367,8 @@ fn sharedKey(lanes: []const parts.Lane) wg.SharedKey {
     var s: parts.Scratch = undefined;
     s.h = 0x3000;
     s.cap = 64;
+    s.part_zero = false;
+    s.lanes_dev = 0;
     return .init(lanes, &s, 0x5000, 0x4000, 0x6000, false, 0);
 }
 

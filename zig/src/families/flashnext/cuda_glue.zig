@@ -46,7 +46,7 @@ const Fns = struct {
     y16_widen_d8: cuda.Function,
     normalize: cuda.Function,
     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
-    dense_mix_vec: cuda.Function, // vectorized uint4 fn_hc_dense_mix8 (D % 512 == 0), exact bits
+    dense_mix_vec: ?cuda.Function = null, // vectorized uint4 fn_hc_dense_mix8 (D % 512 == 0, cc 11.0), exact bits
     dense_mix8: cuda.Function, // fn_hc_dense_mix's bits, a warp a 32-column group, eight a block
     dense_mix: cuda.Function,
     shared_swiglu: cuda.Function,
@@ -140,6 +140,7 @@ pub const Glue = struct {
         g.route = try cuda.route_rows.RouteRows.load(d);
         errdefer g.route.unload();
         const wbn_sfx: [:0]const u8 = if (wt.dims == 2048) "_d8" else "";
+        const thor = (d.currentCapability() catch 0) == 110;
         g.f = .{
             .wb0 = try g.hc.function("fn_hc_writeback0"),
             .wb_moe = try g.hc.function("fn_hc_writeback_moe"),
@@ -154,7 +155,7 @@ pub const Glue = struct {
             .y16_widen_d8 = try g.hc.function("fn_hc_y16_widen_d8"),
             .normalize = try g.hc.function("fn_hc_normalize"),
             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
-            .dense_mix_vec = try g.hc.function("fn_hc_dense_mix_vec"),
+            .dense_mix_vec = if (thor) g.hc.function("fn_hc_dense_mix_vec") catch null else null,
             .dense_mix8 = try g.hc.function("fn_hc_dense_mix8"),
             .dense_mix = try g.hc.function("fn_hc_dense_mix"),
             .shared_swiglu = try g.hc.function("fn_shared_swiglu"),
@@ -167,8 +168,8 @@ pub const Glue = struct {
             .mix_h = try g.hc.function("fn_hc_mix_h"),
             .ple_gate = try g.hc.function("fn_ple_gate"),
             .ple_conv = try g.hc.function("fn_ple_conv"),
-            .ple_conv_lanes = g.hc.function("fn_ple_conv_lanes") catch null,
-            .ple_shift_lanes = g.hc.function("fn_ple_shift_lanes") catch null,
+            .ple_conv_lanes = if (thor) g.hc.function("fn_ple_conv_lanes") catch null else null,
+            .ple_shift_lanes = if (thor) g.hc.function("fn_ple_shift_lanes") catch null else null,
             .add_streams = try g.hc.function("fn_add_streams"),
             .prep = try g.attn.function("fn_attn_prep"),
             .prep_media = try g.attn.function("fn_attn_prep_media"),
@@ -195,9 +196,9 @@ pub const Glue = struct {
             .merge_lanes = try g.attn.function("fn_attn_merge_lanes"),
             .chunks_one_paged = try g.attn.function("fn_attn_chunks_one_paged"),
             .fused_paged = try g.attn.function("fn_attn_fused_paged"),
-            .prep_vec = g.attn.function("fn_attn_prep_vec") catch null,
-            .prep_paged_vec = g.attn.function("fn_attn_prep_paged_vec") catch null,
-            .gate_vec = g.attn.function("fn_attn_gate_vec") catch null,
+            .prep_vec = if (thor) g.attn.function("fn_attn_prep_vec") catch null else null,
+            .prep_paged_vec = if (thor) g.attn.function("fn_attn_prep_paged_vec") catch null else null,
+            .gate_vec = if (thor) g.attn.function("fn_attn_gate_vec") catch null else null,
         };
         try g.f.chunks.allowDynamicShared(chunkSmem(1));
         try g.f.chunks_ahead.allowDynamicShared(chunkSmem(2));
@@ -425,7 +426,7 @@ pub const Glue = struct {
         for ([_]u64{ up, norm, mixed, sums }) |v| args.add(v);
         args.add(int(dims));
         args.add(int(streams));
-        if (dims % 512 == 0) return cuda.launch.launch(g.f.dense_mix_vec, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(dims / 512) }, .block = .{ .x = 64 } }, s, &args);
+        if (dims % 512 == 0) if (g.f.dense_mix_vec) |fv| return cuda.launch.launch(fv, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(dims / 512) }, .block = .{ .x = 64 } }, s, &args);
         try cuda.launch.launch(g.f.dense_mix8, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((dims / 32 + 7) / 8) }, .block = .{ .x = 256 } }, s, &args);
     }
 

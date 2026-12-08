@@ -170,9 +170,10 @@ pub const Kernels = struct {
         errdefer k.batch.unload();
         k.lane = try k.qmm.function(cubin_qmm);
         try k.lane.allowDynamicShared(qmm_smem);
+        const cur_cap = try d.currentCapability();
         k.lane32 = null;
         k.lane48 = null;
-        const head2_tile = if (std.c.getenv("TF_THOR_HEAD2_TILE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        const head2_tile = if (std.c.getenv("TF_THOR_HEAD2_TILE")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else (cur_cap == 110);
         if (head2_tile) {
             const ct = @import("cuda_tiles.zig");
             if (k.qmm.function(ct.cubin_qmm32)) |fn32| {
@@ -188,7 +189,6 @@ pub const Kernels = struct {
         errdefer k.tiles.unload();
         k.router = try cuda.grouped.Router.resolve(k.experts);
         k.moe = try cuda.experts.RowsExperts.resolve(k.rows);
-        const cur_cap = try d.currentCapability();
         if (cur_cap == 110 and std.c.getenv("TF_FLASHNEXT_FACT_ROWS") == null) k.forms.fact_rows = 64;
         k.hc_fuse_min = if (cur_cap == 110 and (if (std.c.getenv("TF_THOR_HC_FUSE_DEC")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true)) 1 else 64;
         k.native_lane = try cuda.qmmf.Lane.load(d, cur_cap / 10); // the current device: its tiles
@@ -220,7 +220,7 @@ pub const Kernels = struct {
         k.lanes_chain = try k.batch.function("fn_gdn_lanes_chain" ++ gdn_sfx);
         k.lanes_shift = try k.batch.function("fn_gdn_lanes_shift" ++ gdn_sfx);
         k.late_roll = try k.batch.function("fn_late_roll");
-        k.late_roll_lanes = k.batch.function("fn_late_roll_lanes") catch null;
+        k.late_roll_lanes = if (cur_cap == 110) k.batch.function("fn_late_roll_lanes") catch null else null;
         k.thor_select = try thor_select.ThorSelect.load(d);
         errdefer if (k.thor_select) |*t| t.unload();
         if (k.thor_select != null) std.log.info("prompt QSA selection: thor radix select from {d} rows (cc 11.0 default; {s}=0 keeps fn_qsa_select)", .{ thor_select.min_rows, thor_select.env });

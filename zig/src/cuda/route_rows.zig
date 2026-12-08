@@ -35,14 +35,15 @@ pub const RouteRows = struct {
         if (!kernels.available) return error.BuiltWithoutKernels;
         var mod = try Module.load(d, kernels.route_rows);
         errdefer mod.unload();
+        const cap = d.currentCapability() catch 0;
         const r: RouteRows = .{
             .mod = mod,
             .logits_fn = try mod.function("tf_route_logits"),
             .few_fn = try mod.function("tf_route_logits_few"),
             .wide_fn = try mod.function("tf_route_logits_wide"),
-            .wide288_fn = mod.function("tf_route_logits_wide288") catch null,
+            .wide288_fn = if (cap == 110) mod.function("tf_route_logits_wide288") catch null else null,
             .topk_fn = try mod.function("tf_route_topk"),
-            .topk_w32_fn = mod.function("tf_route_topk_w32") catch null,
+            .topk_w32_fn = if (cap == 110) mod.function("tf_route_topk_w32") catch null else null,
         };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
