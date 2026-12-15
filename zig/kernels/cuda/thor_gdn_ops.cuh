@@ -559,6 +559,10 @@ __device__ __forceinline__ void st_cs_u2(void* dst, uint2 v) {
 __device__ __forceinline__ void st_cs_u32(void* dst, uint32_t v) {
   asm volatile("st.global.cs.b32 [%0], %1;\n" ::"l"(dst), "r"(v) : "memory");
 }
+// Worker C local L2 discard helper (zero shared-header edits; ptr MUST be 128B aligned).
+__device__ __forceinline__ void v17c_l2_discard_128(const void* ptr) {
+  asm volatile("discard.global.L2 [%0], 128;\n" ::"l"(ptr) : "memory");
+}
 // Swizzled 128x4 scale-factor byte offset matching cuBLASLt VEC32_UE8M0 / thor_lane.cu bit-for-bit.
 __device__ __forceinline__ size_t sf_swizzle_128x4(long long row, int col, int cp) {
   return ((((size_t)(row >> 7) * (size_t)(cp >> 2) + (size_t)(col >> 2)) << 9) +

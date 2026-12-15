@@ -30,8 +30,11 @@ pub const rope_lut_env = "TF_THOR_ROPE_LUT";
 pub const v15_dsa_gr8_env = "TF_THOR_V15_DSA_GR8";
 pub const v15_dsa_fast_pv_env = "TF_THOR_V15_DSA_FAST_PV";
 pub const v16_dsa_nobar_env = "TF_THOR_V16_DSA_NOBAR";
+pub const v17_dsa_2cta_env = "TF_THOR_V17_DSA_2CTA";
+pub const v17_attn_64k_fast_env = "TF_THOR_V17_ATTN_64K_FAST";
 
 pub const default_bf16_kv_max_keys: usize = 36864;
+pub const v17_64k_fast_default_keys: usize = 131072;
 pub const capability = 110;
 pub const symbol = "tf_thor_attn";
 pub const union_d8_symbol = "tf_thor_union_d8";
@@ -58,6 +61,14 @@ pub const tc_d8_mxf8_hv_gr8_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8";
 pub const tc_d8_mxf8_hv_gr8_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8_split";
 pub const tc_d8_mxf8_hv_gr8_epiq_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8_epiq";
 pub const tc_d8_mxf8_hv_gr8_epiq_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8_epiq_split";
+pub const tc_d8_mxf8_hv_gr8_v17_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8_v17";
+pub const tc_d8_mxf8_hv_gr8_v17_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8_v17_split";
+pub const tc_d8_mxf8_hv_gr8_v17_epiq_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8_v17_epiq";
+pub const tc_d8_mxf8_hv_gr8_v17_epiq_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_gr8_v17_epiq_split";
+pub const tc_d8_mxf8_hv_v17_opt_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v17_opt";
+pub const tc_d8_mxf8_hv_v17_opt_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v17_opt_split";
+pub const tc_d8_mxf8_hv_v17_opt_epiq_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v17_opt_epiq";
+pub const tc_d8_mxf8_hv_v17_opt_epiq_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v17_opt_epiq_split";
 pub const tc_d8_mxf8_hv_v16_nobar_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v16_nobar";
 pub const tc_d8_mxf8_hv_v16_nobar_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v16_nobar_split";
 pub const tc_d8_mxf8_hv_v16_nobar_epiq_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v16_nobar_epiq";
@@ -126,6 +137,9 @@ const tc_gr8_s_sfa: u32 = (tc_gr8_s_vs + 8 * 64 * 4 + 127) & ~@as(u32, 127);
 const tc_gr8_s_bar: u32 = tc_gr8_s_sfa + 3 * 512 + 8 * 4 * 4 + 8 * 2;
 const tc_gr8_s_ex: u32 = (tc_gr8_s_bar + 15 * 8 + 16 + 15) & ~@as(u32, 15);
 pub const tc_fwd_mxf8_hv_gr8_smem: u32 = tc_gr8_s_ex + (2 * 128 * 4 + 2 * 64 * 4 + 32 + 48);
+/// V17 2-CTA/SM 11-warp (352T: 8 softmax + 2 zero-bar loader + 1 MMA) GR=8 geometry: 113,024 B (110.38 KiB -> 2 CTAs/SM!).
+pub const tc_fwd_mxf8_hv_gr8_v17_threads: u32 = 352;
+pub const tc_fwd_mxf8_hv_gr8_v17_smem: u32 = 113024;
 
 // Thor T5000 (20 SMs) Wave-Tail Split-K parameters.
 pub const thor_sms: usize = 20;
@@ -277,6 +291,38 @@ pub fn bf16KvMaxKeysFrom(v: ?[]const u8) usize {
     if (std.mem.eql(u8, s, "1")) return default_bf16_kv_max_keys;
     const raw = std.fmt.parseInt(usize, s, 10) catch return default_bf16_kv_max_keys;
     return if (raw < 1024) 0 else @min(raw, tc_key_reach);
+}
+
+/// V17-C1: Opt-in 64K/128K fast-path cap (`TF_THOR_V17_ATTN_64K_FAST=1`, default OFF).
+/// Eliminates the 64K prefill cliff (`lim=65536 > default_bf16_kv_max_keys=36864`) while preserving
+/// exact 36,864-key allocation on <=32K prompts via lazy bucketed growth (`kvBucketKeys`).
+pub fn v17Attn64kFastCap(v: ?[]const u8) ?usize {
+    const raw = v orelse return null;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) return null;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return v17_64k_fast_default_keys;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return null;
+    return if (parsed < default_bf16_kv_max_keys) default_bf16_kv_max_keys else @min(parsed, tc_key_reach);
+}
+
+pub fn bf16KvMaxKeysWithV17(bf16_v: ?[]const u8, v17_64k_v: ?[]const u8) usize {
+    if (bf16_v) |s| {
+        if (std.mem.eql(u8, s, "0")) return 0;
+        if (!std.mem.eql(u8, s, "1")) return bf16KvMaxKeysFrom(bf16_v);
+    }
+    if (v17Attn64kFastCap(v17_64k_v)) |cap_v17| return cap_v17;
+    return default_bf16_kv_max_keys;
+}
+
+/// Lazy power-of-2 / 32K bucketed KV scratch sizing so `TF_THOR_V17_ATTN_64K_FAST=1` allocates only
+/// 36,864 keys on <=32K prompts (zero extra footprint/stride change) and grows cleanly to 65,536 / 131,072 on 64K/128K.
+pub fn kvBucketKeys(lim: usize, max_keys: usize, lazy_buckets: bool) usize {
+    if (!lazy_buckets) return max_keys;
+    if (lim <= default_bf16_kv_max_keys) return @min(default_bf16_kv_max_keys, max_keys);
+    if (lim <= 65536) return @min(@as(usize, 65536), max_keys);
+    if (lim <= 131072) return @min(@as(usize, 131072), max_keys);
+    const aligned = (lim + 4095) & ~@as(usize, 4095);
+    return @min(aligned, max_keys);
 }
 
 fn envSlice(name: [*:0]const u8) ?[]const u8 {
@@ -617,6 +663,14 @@ pub const ThorAttn = struct {
     tc_fwd_mxf8_hv_gr8_split: ?cuda.Function = null,
     tc_fwd_mxf8_hv_gr8_epiq: ?cuda.Function = null,
     tc_fwd_mxf8_hv_gr8_epiq_split: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_gr8_v17: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_gr8_v17_split: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_gr8_v17_epiq: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_gr8_v17_epiq_split: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v17_opt: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v17_opt_split: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v17_opt_epiq: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v17_opt_epiq_split: ?cuda.Function = null,
     tc_fwd_mxf8_hv_v16_nobar: ?cuda.Function = null,
     tc_fwd_mxf8_hv_v16_nobar_split: ?cuda.Function = null,
     tc_fwd_mxf8_hv_v16_nobar_epiq: ?cuda.Function = null,
@@ -656,6 +710,8 @@ pub const ThorAttn = struct {
     v15_dsa_gr8: bool = false,
     v15_dsa_fast_pv: bool = false,
     v16_dsa_nobar: bool = false,
+    v17_dsa_2cta_mode: u8 = 0,
+    v17_attn_64k_fast: bool = false,
 
     /// The kernel on compute capability 11.0 unless TF_THOR_ATTN=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorAttn {
@@ -698,6 +754,14 @@ pub const ThorAttn = struct {
         var tc_fwd_mxf8_hv_gr8_split: ?cuda.Function = null;
         var tc_fwd_mxf8_hv_gr8_epiq: ?cuda.Function = null;
         var tc_fwd_mxf8_hv_gr8_epiq_split: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_gr8_v17: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_gr8_v17_split: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_gr8_v17_epiq: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_gr8_v17_epiq_split: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v17_opt: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v17_opt_split: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v17_opt_epiq: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v17_opt_epiq_split: ?cuda.Function = null;
         var tc_fwd_mxf8_hv_v16_nobar: ?cuda.Function = null;
         var tc_fwd_mxf8_hv_v16_nobar_split: ?cuda.Function = null;
         var tc_fwd_mxf8_hv_v16_nobar_epiq: ?cuda.Function = null;
@@ -723,7 +787,9 @@ pub const ThorAttn = struct {
         var tc_scratch: ?cuda.DeviceBuffer = null;
         var kv_state: ?*KvState = null;
 
-        const bf16_kv_max_keys = bf16KvMaxKeysFrom(envSlice(bf16_kv_env));
+        const v17_64k_env_s = envSlice(v17_attn_64k_fast_env);
+        const v17_attn_64k_fast = v17Attn64kFastCap(v17_64k_env_s) != null;
+        const bf16_kv_max_keys = bf16KvMaxKeysWithV17(envSlice(bf16_kv_env), v17_64k_env_s);
         const v13_on = f1EpiqEnabled(envSlice(v13_env));
         const f1_epiq = if (envSlice(f1_epiq_env)) |v| f1EpiqEnabled(v) else v13_on;
         const v12_hv_eff: ?[]const u8 = envSlice(v12_mxf8_hv_env) orelse (if (f1_epiq) "1" else null);
@@ -736,6 +802,7 @@ pub const ThorAttn = struct {
         const v15_dsa_gr8 = f1EpiqEnabled(envSlice(v15_dsa_gr8_env));
         const v15_dsa_fast_pv = f1EpiqEnabled(envSlice(v15_dsa_fast_pv_env));
         const v16_dsa_nobar = f1EpiqEnabled(envSlice(v16_dsa_nobar_env));
+        const v17_dsa_2cta_mode: u8 = if (envSlice(v17_dsa_2cta_env)) |sv| (if (std.mem.eql(u8, sv, "2")) @as(u8, 2) else if (f1EpiqEnabled(sv)) @as(u8, 1) else 0) else 0;
         const tc_lay = TcLayout.of(tc_max_rows);
 
         if (wt.q_heads / wt.kv_heads == 8 and wanted(envSlice(tc_env))) {
@@ -838,6 +905,42 @@ pub const ThorAttn = struct {
                         fmhv8es.setAttribute(.preferred_shared_memory_carveout, 100) catch {};
                         tc_fwd_mxf8_hv_gr8_epiq_split = fmhv8es;
                     } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_gr8_v17_symbol)) |f17| {
+                        f17.allowDynamicShared(tc_fwd_mxf8_hv_gr8_v17_smem) catch {};
+                        f17.setAttribute(.preferred_shared_memory_carveout, 100) catch {};
+                        tc_fwd_mxf8_hv_gr8_v17 = f17;
+                    } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_gr8_v17_split_symbol)) |f17s| {
+                        f17s.allowDynamicShared(tc_fwd_mxf8_hv_gr8_v17_smem) catch {};
+                        f17s.setAttribute(.preferred_shared_memory_carveout, 100) catch {};
+                        tc_fwd_mxf8_hv_gr8_v17_split = f17s;
+                    } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_gr8_v17_epiq_symbol)) |f17e| {
+                        f17e.allowDynamicShared(tc_fwd_mxf8_hv_gr8_v17_smem) catch {};
+                        f17e.setAttribute(.preferred_shared_memory_carveout, 100) catch {};
+                        tc_fwd_mxf8_hv_gr8_v17_epiq = f17e;
+                    } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_gr8_v17_epiq_split_symbol)) |f17es| {
+                        f17es.allowDynamicShared(tc_fwd_mxf8_hv_gr8_v17_smem) catch {};
+                        f17es.setAttribute(.preferred_shared_memory_carveout, 100) catch {};
+                        tc_fwd_mxf8_hv_gr8_v17_epiq_split = f17es;
+                    } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_v17_opt_symbol)) |fo| {
+                        fo.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                        tc_fwd_mxf8_hv_v17_opt = fo;
+                    } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_v17_opt_split_symbol)) |fos| {
+                        fos.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                        tc_fwd_mxf8_hv_v17_opt_split = fos;
+                    } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_v17_opt_epiq_symbol)) |foe| {
+                        foe.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                        tc_fwd_mxf8_hv_v17_opt_epiq = foe;
+                    } else |_| {}
+                    if (mod.function(tc_d8_mxf8_hv_v17_opt_epiq_split_symbol)) |foes| {
+                        foes.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                        tc_fwd_mxf8_hv_v17_opt_epiq_split = foes;
+                    } else |_| {}
                     if (mod.function(tc_d8_mxf8_hv_v16_nobar_symbol)) |fn16| {
                         fn16.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
                         tc_fwd_mxf8_hv_v16_nobar = fn16;
@@ -926,6 +1029,14 @@ pub const ThorAttn = struct {
             .tc_fwd_mxf8_hv_gr8_split = tc_fwd_mxf8_hv_gr8_split,
             .tc_fwd_mxf8_hv_gr8_epiq = tc_fwd_mxf8_hv_gr8_epiq,
             .tc_fwd_mxf8_hv_gr8_epiq_split = tc_fwd_mxf8_hv_gr8_epiq_split,
+            .tc_fwd_mxf8_hv_gr8_v17 = tc_fwd_mxf8_hv_gr8_v17,
+            .tc_fwd_mxf8_hv_gr8_v17_split = tc_fwd_mxf8_hv_gr8_v17_split,
+            .tc_fwd_mxf8_hv_gr8_v17_epiq = tc_fwd_mxf8_hv_gr8_v17_epiq,
+            .tc_fwd_mxf8_hv_gr8_v17_epiq_split = tc_fwd_mxf8_hv_gr8_v17_epiq_split,
+            .tc_fwd_mxf8_hv_v17_opt = tc_fwd_mxf8_hv_v17_opt,
+            .tc_fwd_mxf8_hv_v17_opt_split = tc_fwd_mxf8_hv_v17_opt_split,
+            .tc_fwd_mxf8_hv_v17_opt_epiq = tc_fwd_mxf8_hv_v17_opt_epiq,
+            .tc_fwd_mxf8_hv_v17_opt_epiq_split = tc_fwd_mxf8_hv_v17_opt_epiq_split,
             .tc_fwd_mxf8_hv_v16_nobar = tc_fwd_mxf8_hv_v16_nobar,
             .tc_fwd_mxf8_hv_v16_nobar_split = tc_fwd_mxf8_hv_v16_nobar_split,
             .tc_fwd_mxf8_hv_v16_nobar_epiq = tc_fwd_mxf8_hv_v16_nobar_epiq,
@@ -965,6 +1076,8 @@ pub const ThorAttn = struct {
             .v15_dsa_gr8 = v15_dsa_gr8,
             .v15_dsa_fast_pv = v15_dsa_fast_pv,
             .v16_dsa_nobar = v16_dsa_nobar,
+            .v17_dsa_2cta_mode = v17_dsa_2cta_mode,
+            .v17_attn_64k_fast = v17_attn_64k_fast,
         };
     }
 
@@ -1076,7 +1189,7 @@ pub const ThorAttn = struct {
         var v_hk_ptr: u64 = 0;
         var v_sc_hk_ptr: u64 = 0;
         const lim_all = keyLimit(pos0 + rows, cap);
-        if (emit_hk_kv and t.bf16_kv_max_keys > 0 and lim_all <= t.bf16_kv_max_keys and st.ensure(t.bf16_kv_max_keys, h.kv, active_mode)) {
+        if (emit_hk_kv and t.bf16_kv_max_keys > 0 and lim_all <= t.bf16_kv_max_keys and st.ensure(kvBucketKeys(lim_all, t.bf16_kv_max_keys, t.v17_attn_64k_fast), h.kv, active_mode)) {
             hk_stride = st.alloc_keys;
             k_hk_ptr = st.k_buf.?.ptr;
             switch (active_mode) {
@@ -1305,7 +1418,7 @@ pub const ThorAttn = struct {
             const dq_qk = if (pg.pt != 0) t.kv4_dequant_qk_fp8_paged else t.kv4_dequant_qk_fp8;
             if (dq_qk != null) {
                 if (t.kv_state) |st| {
-                    if (st.ensure(t.bf16_kv_max_keys, kv, .qk)) {
+                    if (st.ensure(kvBucketKeys(eff_layer_lim, t.bf16_kv_max_keys, t.v17_attn_64k_fast), kv, .qk)) {
                         const kf = st.k_buf.?.ptr;
                         const ksc = st.k_sc.?.ptr;
                         const vb = st.v_buf.?.ptr;
@@ -1389,7 +1502,7 @@ pub const ThorAttn = struct {
             const dq_hv = if (pg.pt != 0) t.kv4_dequant_hv_fp8_paged else t.kv4_dequant_hv_fp8;
             if (dq_hv != null) {
                 if (t.kv_state) |st| {
-                    if (st.ensure(t.bf16_kv_max_keys, kv, .mxf8_hv)) {
+                    if (st.ensure(kvBucketKeys(eff_layer_lim, t.bf16_kv_max_keys, t.v17_attn_64k_fast), kv, .mxf8_hv)) {
                         const kf = st.k_buf.?.ptr;
                         const ksc = st.k_sc.?.ptr;
                         const vf = st.v_buf.?.ptr;
@@ -1412,18 +1525,21 @@ pub const ThorAttn = struct {
                         }
                         recordDequantDone(st, kc, vc, pg.pt, kv, pos, lim, rng.used_direct, rng.t1);
 
-                        // Select V15-P3a (GR=8) -> V16-P3b (GR=16 NOBAR) -> V15-P3b (Fast PV) -> V14 default.
-                        const use_gr8 = t.v15_dsa_gr8 and t.tc_union_gr8_dyn != null and t.tc_fwd_mxf8_hv_gr8 != null;
-                        const use_v16_nobar = !use_gr8 and t.v16_dsa_nobar and t.tc_fwd_mxf8_hv_v16_nobar != null;
-                        const use_fast = !use_gr8 and !use_v16_nobar and t.v15_dsa_fast_pv and t.tc_fwd_mxf8_hv_fast != null;
+                        // Select V17 (mode=1: bit-exact GR=16 block-skip; mode=2: GR=8 2-CTA/SM) -> V15 GR=8 -> V16 NOBAR -> V15 Fast PV -> V14.
+                        const use_gr8_v17 = t.v17_dsa_2cta_mode == 2 and t.tc_union_gr8_dyn != null and t.tc_fwd_mxf8_hv_gr8_v17 != null;
+                        const use_gr8_v15 = !use_gr8_v17 and t.v15_dsa_gr8 and t.tc_union_gr8_dyn != null and t.tc_fwd_mxf8_hv_gr8 != null;
+                        const use_gr8 = use_gr8_v17 or use_gr8_v15;
+                        const use_v17_opt = !use_gr8 and t.v17_dsa_2cta_mode == 1 and t.tc_fwd_mxf8_hv_v17_opt != null;
+                        const use_v16_nobar = !use_gr8 and !use_v17_opt and t.v16_dsa_nobar and t.tc_fwd_mxf8_hv_v16_nobar != null;
+                        const use_fast = !use_gr8 and !use_v17_opt and !use_v16_nobar and t.v15_dsa_fast_pv and t.tc_fwd_mxf8_hv_fast != null;
                         const hv_g: usize = if (use_gr8) (rows + tc_gr8 - 1) / tc_gr8 else g;
-                        const hv_threads: u32 = if (use_gr8) tc_fwd_mxf8_hv_gr8_threads else tc_fwd_mxf8_hv_threads;
-                        const hv_smem: u32 = if (use_gr8) tc_fwd_mxf8_hv_gr8_smem else tc_fwd_mxf8_hv_smem;
+                        const hv_threads: u32 = if (use_gr8_v17) tc_fwd_mxf8_hv_gr8_v17_threads else if (use_gr8_v15) tc_fwd_mxf8_hv_gr8_threads else tc_fwd_mxf8_hv_threads;
+                        const hv_smem: u32 = if (use_gr8_v17) tc_fwd_mxf8_hv_gr8_v17_smem else if (use_gr8_v15) tc_fwd_mxf8_hv_gr8_smem else tc_fwd_mxf8_hv_smem;
                         const hv_merge_threads: u32 = if (use_gr8) 128 else 256;
-                        const hv_fwd: cuda.Function = if (use_gr8) t.tc_fwd_mxf8_hv_gr8.? else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar.? else if (use_fast) t.tc_fwd_mxf8_hv_fast.? else t.tc_fwd_mxf8_hv.?;
-                        const hv_fwd_split: ?cuda.Function = if (use_gr8) t.tc_fwd_mxf8_hv_gr8_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_split else t.tc_fwd_mxf8_hv_split;
-                        const hv_fwd_epiq: ?cuda.Function = if (use_gr8) t.tc_fwd_mxf8_hv_gr8_epiq else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq else t.tc_fwd_mxf8_hv_epiq;
-                        const hv_fwd_epiq_split: ?cuda.Function = if (use_gr8) t.tc_fwd_mxf8_hv_gr8_epiq_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq_split else t.tc_fwd_mxf8_hv_epiq_split;
+                        const hv_fwd: cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17.? else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8.? else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt.? else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar.? else if (use_fast) t.tc_fwd_mxf8_hv_fast.? else t.tc_fwd_mxf8_hv.?;
+                        const hv_fwd_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_split else t.tc_fwd_mxf8_hv_split;
+                        const hv_fwd_epiq: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq else t.tc_fwd_mxf8_hv_epiq;
+                        const hv_fwd_epiq_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq_split else t.tc_fwd_mxf8_hv_epiq_split;
                         const hv_merge: ?cuda.Function = if (use_gr8) t.split_merge_gr8 else t.split_merge;
                         const hv_merge_mxf8: ?cuda.Function = if (use_gr8) t.split_merge_gr8_mxf8 else t.split_merge_mxf8;
 
@@ -1589,7 +1705,7 @@ pub const ThorAttn = struct {
             const qv_fn = if (pg.pt != 0) t.kv4_v_pcv_quant_paged else t.kv4_v_pcv_quant;
             if (dq_k != null and am_v != null and qv_fn != null) {
                 if (t.kv_state) |st| {
-                    if (st.ensure(t.bf16_kv_max_keys, kv, .all_pcv)) {
+                    if (st.ensure(kvBucketKeys(eff_layer_lim, t.bf16_kv_max_keys, t.v17_attn_64k_fast), kv, .all_pcv)) {
                         const kf = st.k_buf.?.ptr;
                         const ksc = st.k_sc.?.ptr;
                         const vf = st.v_buf.?.ptr;
@@ -1710,7 +1826,7 @@ pub const ThorAttn = struct {
         const dq_hk = if (pg.pt != 0) t.kv4_dequant_hk_paged else t.kv4_dequant_hk;
         if (t.bf16_kv_max_keys > 0 and lim <= t.bf16_kv_max_keys and t.tc_fwd_hk != null and dq_hk != null) {
             if (t.kv_state) |st| {
-                if (st.ensure(t.bf16_kv_max_keys, kv, .off)) {
+                if (st.ensure(kvBucketKeys(eff_layer_lim, t.bf16_kv_max_keys, t.v17_attn_64k_fast), kv, .off)) {
                     const bk = st.k_buf.?.ptr;
                     const bv = st.v_buf.?.ptr;
                     const tok_stride = st.alloc_keys;
