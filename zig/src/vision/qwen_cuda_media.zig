@@ -14,7 +14,7 @@ const vision = @import("qwen_cuda.zig");
 pub const max_image_tokens = 16384;
 pub const default_lru_cap_mb: usize = 256;
 pub const max_lru_cap_mb: usize = 2048;
-pub const max_batch_patches_ceiling: usize = 65536;
+pub const max_batch_patches_ceiling: usize = vision.max_batch_patches_ceiling;
 pub const max_pool_slots: usize = 4;
 
 pub const Limits = struct { image_tokens: u32 = 4096, max_images: u32 = 4, video_tokens: u32 = 0, max_videos: u32 = 0, max_frames: u32 = 0 };
@@ -71,10 +71,7 @@ pub fn parseLruCapBytes(raw: ?[]const u8) usize {
 }
 
 pub fn parseMaxBatchPatches(raw: ?[]const u8) usize {
-    const s = raw orelse return vision.max_patches;
-    const v = std.fmt.parseInt(usize, s, 10) catch return vision.max_patches;
-    if (v <= vision.max_patches) return vision.max_patches;
-    return @min(v, max_batch_patches_ceiling);
+    return vision.parseMaxBatchPatches(raw);
 }
 
 fn envSlice(name: [*:0]const u8) ?[]const u8 {

@@ -116,9 +116,10 @@ fn encodeChunked(tower: *qwen_vision.Tower, images: []const lanes.stream.Image, 
         var j = i;
         var patches: usize = 0;
         var chunk_toks: usize = 0;
+        const patch_cap = tower.maxBatchPatches();
         while (j < images.len) {
             const p = @as(usize, images[j].gh) * images[j].gw;
-            if (j > i and patches + p > qwen_vision.max_patches) break;
+            if (j > i and patches + p > patch_cap) break;
             patches += p;
             chunk_toks += images[j].tokens;
             j += 1;
@@ -203,8 +204,8 @@ pub fn main(init: std.process.Init) !u8 {
     const load_ms: f64 = @as(f64, @floatFromInt(std.Io.Clock.awake.now(io).toNanoseconds() - t_load0)) / 1e6;
 
     std.debug.print(
-        "YARDSTICK_INIT {{\"load_ms\":{d:.2},\"hidden\":{d},\"depth\":{d},\"intermediate\":{d},\"out_hidden\":{d},\"gpu_prep\":{},\"nvjpeg\":{},\"mx8\":{},\"per_req_alloc\":{},\"cpu_prep\":{}}}\n",
-        .{ load_ms, settings.tower.hidden, settings.tower.depth, settings.tower.intermediate, settings.tower.out_hidden, tower.gpuPrepOn(), tower.nvjpegOn(), tower.mx8_on, per_req_alloc, force_cpu_prep },
+        "YARDSTICK_INIT {{\"load_ms\":{d:.2},\"hidden\":{d},\"depth\":{d},\"intermediate\":{d},\"out_hidden\":{d},\"max_patches\":{d},\"gpu_prep\":{},\"nvjpeg\":{},\"mx8\":{},\"per_req_alloc\":{},\"cpu_prep\":{}}}\n",
+        .{ load_ms, settings.tower.hidden, settings.tower.depth, settings.tower.intermediate, settings.tower.out_hidden, tower.maxBatchPatches(), tower.gpuPrepOn(), tower.nvjpegOn(), tower.mx8_on, per_req_alloc, force_cpu_prep },
     );
 
     if (save_golden) |gdir| {

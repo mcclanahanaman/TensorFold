@@ -20,9 +20,24 @@ pub const grid_side = weights.grid_side; // sqrt(num_position_embeddings 2304)
 pub const eps: f32 = 1e-6;
 /// Blocks a tower has at most; its heads are 64 or 72 wide (qwen_vision.cu's attention instances).
 pub const max_depth = 32;
-/// One tower call's patches at most: a 4,096-token image's.
+/// One tower call's patches at most: a 4,096-token image's (default Step-0 cap).
 pub const max_patches = 16384;
+/// Upper safety ceiling for `TF_THOR_V166_MAX_PATCHES` multi-frame batching.
+pub const max_batch_patches_ceiling: usize = 65536;
 const workspace_bytes = 32 << 20;
+
+/// Single source of truth for `TF_THOR_V166_MAX_PATCHES` clamping (shared by `Tower`, `Media`, and `thor-vision-yardstick`).
+pub fn parseMaxBatchPatches(raw: ?[]const u8) usize {
+    const s = raw orelse return max_patches;
+    const v = std.fmt.parseInt(usize, s, 10) catch return max_patches;
+    if (v <= max_patches) return max_patches;
+    return @min(v, max_batch_patches_ceiling);
+}
+
+pub fn maxBatchPatchesFromEnv() usize {
+    const raw = std.c.getenv("TF_THOR_V166_MAX_PATCHES") orelse return max_patches;
+    return parseMaxBatchPatches(std.mem.span(raw));
+}
 
 /// The tower's shape and its placeholders' ids, from core/qwen_vl's settings of the checkpoint.
 pub const Config = struct {
@@ -502,6 +517,8 @@ pub const Tower = struct {
     gpu_prep_enabled: bool = false,
     v166: V166Flags = .{},
     pos_cache: PosCache = .{},
+    max_batch_patches: usize = max_patches,
+    scratch_cap: usize = 0,
     fc2_k_pad: usize = 0,
     proj_hp_k: usize = 0,
     arena: DeviceBuffer,
@@ -532,6 +549,10 @@ pub const Tower = struct {
 
     pub fn nvjpegOn(t: *const Tower) bool {
         return t.nvjpeg != null;
+    }
+
+    pub fn maxBatchPatches(t: *const Tower) usize {
+        return t.max_batch_patches;
     }
 
     /// The checkpoint's vision tensors (bf16) on stream `s`; the patch convolution's weight as [C, T, y, x] rows.
@@ -601,7 +622,9 @@ pub const Tower = struct {
                 }
             }
         }
-        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, max_patches));
+        t.max_batch_patches = maxBatchPatchesFromEnv();
+        t.scratch_cap = scratchBytes(c, t.max_batch_patches);
+        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + t.scratch_cap);
         errdefer t.arena.free();
         try t.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
         try weights.load(gpa, io, dir, c, t);
@@ -614,7 +637,7 @@ pub const Tower = struct {
             norm_bf16[ch * 256 + v] = bf16(norm_f32[ch][v]);
         };
         t.norm_lut = try t.put(std.mem.sliceAsBytes(&norm_bf16));
-        t.scratch = try t.take(scratchBytes(c, max_patches));
+        t.scratch = try t.take(t.scratch_cap);
         t.lt_cache = try LtCache.init(gpa, d, &t.lib, t.v166.lt_autotune);
         errdefer if (t.lt_cache) |*lc| lc.deinit();
         // Opt-in MXFP8 ViT linears when --mxfp8 (TF_THOR_DENSE_MXFP8=1); strictly OFF on --exact.
@@ -630,7 +653,7 @@ pub const Tower = struct {
         }
         if (t.fast.tc_attn != null or t.fast.tc_attn_v2 != null) {
             std.log.info(
-                "qwen vision: sm_110a tcgen05 attention (v2={}, mx8_ep={}, BT={d}) + persistent cuBLASLt (MXFP8={}, fc2_mx8={}, strip={d}, outer={d}, ln_fix={}, autotune={}, gpu_prep={}, nvjpeg={})",
+                "qwen vision: sm_110a tcgen05 attention (v2={}, mx8_ep={}, BT={d}) + persistent cuBLASLt (MXFP8={}, fc2_mx8={}, strip={d}, outer={d}, ln_fix={}, autotune={}, max_patches={d}, gpu_prep={}, nvjpeg={})",
                 .{
                     t.fast.tc_attn_v2 != null,
                     t.fast.tc_attn_v2_mx8 != null and t.proj_hp_k != 0,
@@ -641,6 +664,7 @@ pub const Tower = struct {
                     t.v166.outer_m,
                     t.v166.ln_fix,
                     t.v166.lt_autotune,
+                    t.max_batch_patches,
                     t.gpu_prep_enabled,
                     t.nvjpeg != null,
                 },
@@ -842,7 +866,7 @@ pub const Tower = struct {
             n * hidden * 2 + // attention out (also fits fused MXFP8 att_q + att_sf)
             n * @max(intermediate, hidden) * 2 + // gelu rows
             n * (2 + 4) * 4 + n * 4 * 4 + // hw, idx, weights
-            8192 + // tcgen05 varlen attention tile table (up to 512 int4 tiles)
+            @max(@as(usize, 8192), aligned((n / (merge * merge)) * @sizeOf(Tile4))) + // tcgen05 varlen attention tile table
             16 * 256 + workspace_bytes;
     }
 
@@ -1022,7 +1046,6 @@ pub const Tower = struct {
             return error.UnsupportedQwenVision;
         }
         const gpa = t.gpa;
-        const c = t.c;
         var n: usize = 0;
         const grids = try gpa.alloc(Grid, images.len);
         defer gpa.free(grids);
@@ -1031,11 +1054,11 @@ pub const Tower = struct {
             grids[i] = .{ .h = im.gh, .w = im.gw };
             n += @as(usize, im.gh) * im.gw;
         }
-        if (n == 0 or n > max_patches) return error.BadImagePatches;
+        if (n == 0 or n > t.max_batch_patches) return error.BadImagePatches;
 
         const d_px = t.scratch;
         const d_px_bytes = aligned(n * patch_width * 2);
-        const scratch_end = t.scratch + scratchBytes(c, max_patches);
+        const scratch_end = t.scratch + t.scratch_cap;
         const tap_cap: usize = 4 << 20;
         const tap_base = scratch_end - tap_cap;
         const prep_base = d_px + d_px_bytes;
@@ -1165,7 +1188,7 @@ pub const Tower = struct {
         }
         var total_px: usize = 0;
         for (chunks) |ch| total_px += ch.len;
-        if (n == 0 or n > max_patches or total_px != n * patch_width) return error.BadImagePatches;
+        if (n == 0 or n > t.max_batch_patches or total_px != n * patch_width) return error.BadImagePatches;
 
         const d_px = t.scratch;
         const stage = d_px + aligned(n * patch_width * 2);
@@ -1377,7 +1400,7 @@ pub const Tower = struct {
         }
 
         var cur: u64 = scratch_after_px;
-        const end = t.scratch + scratchBytes(c, max_patches);
+        const end = t.scratch + t.scratch_cap;
         const take_ = struct {
             fn f(p: *u64, len: usize) u64 {
                 const r = p.*;
@@ -1401,6 +1424,7 @@ pub const Tower = struct {
         const tile_count: usize = if (use_pos_cache) t.pos_cache.tile_count else tiles_list.items.len;
         const d_tiles = if (use_pos_cache) t.pos_cache.d_tiles else take_(&cur, tile_count * @sizeOf(Tile4));
         const groups: []const StripGroup = if (use_pos_cache) t.pos_cache.groups else groups_list.items;
+        if (cur > end) return error.ArenaExhausted;
         const ws = cur;
         const ws_len = end - cur;
         // Second half of acc serves as dynamic MXFP8 activation scratch (x_q + x_sf) while first half holds BF16 GEMM output.
@@ -1647,7 +1671,8 @@ pub const Tower = struct {
             if (g.h == 0 or g.w == 0 or g.h % merge != 0 or g.w % merge != 0) return error.BadImageGrid;
             n += @as(usize, g.h) * g.w;
         }
-        if (n == 0 or n > max_patches or pixels.len != n * patch_width) return error.BadImagePatches;
+        const cap_n = if (t.max_batch_patches > 0) t.max_batch_patches else max_patches;
+        if (n == 0 or n > cap_n or pixels.len != n * patch_width) return error.BadImagePatches;
         const gpa = t.gpa;
         const c = t.c;
         const out_hidden = c.out_hidden;
@@ -1673,7 +1698,7 @@ pub const Tower = struct {
             at += len;
         }
         var cur: u64 = t.scratch;
-        const end = t.scratch + scratchBytes(c, max_patches);
+        const end = t.scratch + (if (t.scratch_cap > 0) t.scratch_cap else scratchBytes(c, cap_n));
         const take_ = struct {
             fn f(p: *u64, len: usize) u64 {
                 const r = p.*;
@@ -1885,6 +1910,70 @@ test "v166 padded MXFP8 sizing, strip partitioning, and position/tile grouping i
     try std.testing.expectEqualSlices(i32, hw[0 .. 880 * 2], hw[880 * 2 .. 1760 * 2]);
     try std.testing.expectEqualSlices(i32, idx[0 .. 880 * 4], idx[880 * 4 .. 1760 * 4]);
     try std.testing.expectEqualSlices(f32, wts[0 .. 880 * 4], wts[880 * 4 .. 1760 * 4]);
+}
+
+test "v166 cross-worker integration: MAX_PATCHES scratch fit, ATTN_MX8 att fit, and PosCache LRU miss invalidation" {
+    try std.testing.expectEqual(@as(usize, max_patches), parseMaxBatchPatches(null));
+    try std.testing.expectEqual(@as(usize, max_patches), parseMaxBatchPatches("0"));
+    try std.testing.expectEqual(@as(usize, max_patches), parseMaxBatchPatches("8192"));
+    try std.testing.expectEqual(@as(usize, 40960), parseMaxBatchPatches("40960"));
+    try std.testing.expectEqual(@as(usize, max_batch_patches_ceiling), parseMaxBatchPatches("999999"));
+
+    // Qwen4-35B vision config: verify scratchBytes(c, 40960) covers full 16f_1024 (36,864 patches) & 40,960 max + >=32 MiB ws.
+    const cfg: Config = .{
+        .hidden = 1152,
+        .heads = 16,
+        .depth = 27,
+        .intermediate = 4304,
+        .out_hidden = 2048,
+        .image_token = 151655,
+        .vision_start = 151652,
+        .vision_end = 151653,
+    };
+    for ([_]usize{ max_patches, 36864, 40960, max_batch_patches_ceiling }) |cap_n| {
+        const sc = Tower.scratchBytes(cfg, cap_n);
+        const qkv_stride: usize = 80;
+        const max_tiles = cap_n / (merge * merge);
+        var used: usize = 0;
+        used += aligned(cap_n * patch_width * 2);
+        used += aligned(cap_n * cfg.hidden * 2) * 2;
+        used += aligned(cap_n * @max(3 * cfg.hidden, cfg.intermediate) * 4);
+        used += aligned(cap_n * cfg.heads * qkv_stride * 2) * 3;
+        used += aligned(cap_n * cfg.hidden * 2);
+        used += aligned(cap_n * @max(cfg.intermediate, cfg.hidden) * 2);
+        used += aligned(cap_n * 2 * 4) + aligned(cap_n * 4 * 4) + aligned(cap_n * 4 * 4);
+        used += aligned(max_tiles * @sizeOf(Tower.Tile4));
+        try std.testing.expect(used + workspace_bytes <= sc);
+    }
+
+    // Verify fused ATTN_MX8 epilogue (proj_hp_k = 1536) fits strictly inside `att` (n * hidden * 2) across all batch sizes.
+    const proj_hp_k = align128(cfg.heads * ((cfg.headDim() + 31) & ~@as(usize, 31)));
+    try std.testing.expectEqual(@as(usize, 1536), proj_hp_k);
+    for ([_]usize{ 128, 129, 880, 1760, 2304, 14080, 36864, 40960 }) |m_rows| {
+        const amx = mx8Size(m_rows, proj_hp_k);
+        try std.testing.expect(amx.q + amx.sf <= aligned(m_rows * cfg.hidden * 2));
+    }
+
+    // Verify PosCache key invalidates across partial LRU miss batches and strip mode transitions.
+    const g16: [16]Grid = @splat(.{ .h = 22, .w = 40 });
+    const g2: [2]Grid = @splat(.{ .h = 22, .w = 40 });
+    const g1: [1]Grid = @splat(.{ .h = 22, .w = 40 });
+    const g1_alt: [1]Grid = @splat(.{ .h = 36, .w = 64 });
+    var pc: PosCache = .{
+        .buf = .{ .d = undefined, .ptr = 0x1000, .len = 64 },
+        .grids = @constCast(&g16),
+        .n = 16 * 880,
+        .strip_m = 2048,
+    };
+    try std.testing.expect(pc.matches(&g16, 16 * 880, 2048));
+    try std.testing.expect(!pc.matches(&g16, 16 * 880, 0)); // strip_active toggled off
+    try std.testing.expect(!pc.matches(&g2, 2 * 880, 2048)); // partial LRU miss (2 frames)
+    try std.testing.expect(!pc.matches(&g1, 880, 0)); // single LRU miss frame
+    pc.grids = @constCast(&g1);
+    pc.n = 880;
+    pc.strip_m = 0;
+    try std.testing.expect(pc.matches(&g1, 880, 0));
+    try std.testing.expect(!pc.matches(&g1_alt, 2304, 0));
 }
 
 test "a vision_config's tower is taken; other patches, depths, head widths and M-RoPE are refused" {
