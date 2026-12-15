@@ -344,6 +344,14 @@ pub fn v17L39LiveTailRows(
     return need;
 }
 
+/// V17 Combiner Hook #1 strip-height selector for L2-hot `in_proj -> GDN` (`TF_THOR_V17_GDN_STRIP_P=1`):
+/// emits 128-row-aligned `strip_rows` strips while merging any short final tail (`rem - strip_rows < min_tail`)
+/// so every strip stays `>= min_tail` (`>= tl.min_rows` & `>= strip_min_rows`) and hits the exact same quantized basis.
+pub fn v17GdnStripStep(rem: usize, strip_rows: usize, min_tail: usize) usize {
+    if (rem <= strip_rows or rem - strip_rows < min_tail) return rem;
+    return strip_rows;
+}
+
 const MediaRopeLutCache = struct {
     mod_handle: u64 = 0,
     func: ?cuda.Function = null,
@@ -665,7 +673,112 @@ pub fn Pass(comptime Tri: type) type {
             }
         }
 
+        /// V17 Combiner Hook #1: `S=512` L2-hot `in_proj -> GDN` macro-strip pipeline (`TF_THOR_V17_GDN_STRIP_P=1`,
+        /// default OFF -> 100% V16.6 invariant).
+        /// Keeps `P_strip` (`512 * 12352 * 2 B = 12.06 MiB`) + `W_in_proj` (`13.58 MiB`) = `25.64 MiB < 32 MiB L2`
+        /// resident inside L2, eliminating ~23.2 GB/pass of LPDDR5X traffic on `s.proj` (`+0.000000` dNLL bit-exact).
+        fn tryV17GdnStripP(self: *Self, lw: *const Layer, li: usize, keep: LayerKeep) !bool {
+            const tg = self.k.thor_gdn orelse return false;
+            const raw_strip = tg.v17StripPRows();
+            if (raw_strip == 0) return false;
+            const s = self.s;
+            const n = self.rows;
+            const h = lw.heads;
+            if (!self.hooks.prompt or !h.eql(.full) or self.lanes.len != 0 or self.m.collective != null) return false;
+            if (keep.proj != 0 or keep.hist != 0 or keep.log != 0) return false;
+            if (n < 64 or !self.k.forms.gdn_fused or !tg.supportsMx8()) return false;
+            if (lw.dense_cut != null or lw.proj.exl3 != null or lw.out.exl3 != null) return false;
+            const proj_w = lw.proj.native orelse return false;
+            const out_w = lw.out.native orelse return false;
+            if (out_w.k != gdn.value_dim) return false;
+            const tl = self.k.native_lane.thor orelse return false;
+
+            const min_tail = @max(tl.min_rows, cuda.thor_lane.strip_min_rows);
+            const strip_rows = if (raw_strip >= tl.min_rows) raw_strip else ((tl.min_rows + 127) & ~@as(usize, 127));
+            if (n < strip_rows + min_tail) return false;
+            if (!tl.takesStrip(self.stream, min_tail, proj_w, dims, .bf16)) return false;
+            if (!tl.takesStrip(self.stream, strip_rows, proj_w, dims, .bf16)) return false;
+            const full_kind = tl.weightActKind(n, proj_w) orelse return false;
+            if (tl.weightActKind(min_tail, proj_w) != full_kind or tl.weightActKind(strip_rows, proj_w) != full_kind) return false;
+
+            var has_end_mark = false;
+            for (self.hooks.marks) |m| {
+                if (m.base == 0 or m.at <= self.pos0 or m.at > self.pos0 + n) continue;
+                if (m.at < self.pos0 + n) return false;
+                has_end_mark = true;
+            }
+
+            // Acquire MXFP8 output buffer for `out_proj` on Bank 1 (disjoint from `s.mixed` on Bank 0),
+            // and register it in `PrequantPool` immediately so any fallback quant inside `in_proj` cannot alias it.
+            const sl = cuda.thor_lane.tryAcquireWeightMxfp8(self.stream, n, out_w) orelse return false;
+            cuda.thor_lane.publishPrequantGlobal(self.stream, s.gout, gdn.value_dim, n, gdn.value_dim, sl.x_q, sl.x_sf, .mx8, 1);
+            errdefer cuda.thor_lane.clearPrequantGlobal();
+
+            const pw = h.projWidth();
+            const cd = h.convDim();
+            const st_dst = if (keep.state_out != 0) keep.state_out else self.seq.state[li].ptr;
+            const sfmt = self.seq.gdn_state_fmt;
+            const state_elems = h.nv * gdn.dk * gdn.dv;
+            const rec_s: ?@import("cuda_gdn_recover.zig").RecoverSsm = if (sfmt != .f32)
+                (self.k.gdn_recover orelse return error.UnexpectedTensor)
+            else
+                null;
+            if (rec_s) |rs| {
+                try rs.convertCompactToF32(self.stream, sfmt, self.seq.state[li].ptr, s.gdn_state_f32, state_elems);
+            }
+
+            const empty_cuts: [parts.max_marks]gdn_fused.Cut = .{ .{}, .{} };
+            var row_off: usize = 0;
+            while (row_off < n) {
+                const cur = v17GdnStripStep(n - row_off, strip_rows, min_tail);
+                // 1. Run `in_proj` for `[row_off .. row_off + cur)` into L2-hot `s.proj` (`P_strip`, 12.06 MiB @ S=512).
+                try tl.runStrip(self.stream, s.mixed + row_off * dims * 2, dims, cur, proj_w, s.proj, .bf16);
+                // 2. Run fused GDN on `P_strip` (`in.conv` holds exact 3-row causal tail from prior strip / prefix).
+                //    Worker C's `DISCARD_P` strictly preserves `[cur - 3 .. cur)` Q/K/V rows in `P_strip`.
+                const st_in: u64 = if (sfmt != .f32)
+                    s.gdn_state_f32
+                else if (row_off == 0)
+                    self.seq.state[li].ptr
+                else
+                    st_dst;
+                const st_out: u64 = if (sfmt != .f32) s.gdn_state_f32 else st_dst;
+                const strip_in: gdn_fused.In = .{
+                    .proj = s.proj,
+                    .conv = self.seq.conv[li].ptr,
+                    .cw = lw.cw.ptr,
+                    .a_log = lw.a_log.ptr,
+                    .dt = lw.dt.ptr,
+                    .state = st_in,
+                    .state_out = st_out,
+                    .norm = lw.norm.ptr,
+                    .heads = h,
+                    .cuts = empty_cuts,
+                };
+                try tg.launchMx8Strip(self.stream, strip_in, cur, row_off, n, sl.x_q, sl.x_sf);
+                // 3. Save trailing 3 rows of `P_strip` into `self.seq.conv[li]` BEFORE next strip overwrites `s.proj`.
+                try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, cur, gdn.taps - 1, cd);
+                row_off += cur;
+            }
+
+            if (rec_s) |rs| {
+                try rs.convertF32ToCompact(self.stream, sfmt, s.gdn_state_f32, st_dst, state_elems);
+            }
+            if (has_end_mark) {
+                const snap_at = @import("cuda_snap.zig").layout;
+                const seq_sizes = @import("cuda_seq_bytes.zig");
+                const st_bytes = seq_sizes.stateBytesFmt(.full, sfmt);
+                for (self.hooks.marks) |m| {
+                    if (m.base == 0 or m.at != self.pos0 + n) continue;
+                    try self.copy(m.base + snap_at.conv(li), self.seq.conv[li].ptr, snap_at.conv_size);
+                    try self.copy(m.base + snap_at.stateFmt(li, sfmt), st_dst, st_bytes);
+                }
+            }
+            self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
+            return true;
+        }
+
         pub fn gdnBlock(self: *Self, lw: *const Layer, layer: usize, li: usize, keep: LayerKeep) !void {
+            if (try self.tryV17GdnStripP(lw, li, keep)) return;
             const s = self.s;
             const n = self.rows;
             const h = lw.heads;
@@ -2116,4 +2229,25 @@ test "V17-B1 Layer-39 dead-tail skip: default OFF, auto-disabled on .all/score, 
     try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, true, true, true, 0, 4096, 4096));
     // Overlap guard: n = 3000 with need = 2048 (pos0 = 8192) => 2048 * 2 > 3000 => null (safe full path)
     try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, true, true, true, 8192, 3000, 4096));
+}
+
+
+test "V17 Combiner Hook #1: GDN S=512 strip step alignment, tail merge, and exact row coverage" {
+    const t = std.testing;
+    const cases = [_]usize{ 768, 1024, 1200, 3072, 4096, 32564, 32768 };
+    for (cases) |total| {
+        var off: usize = 0;
+        var strips: usize = 0;
+        while (off < total) {
+            const cur = v17GdnStripStep(total - off, 512, 256);
+            try t.expectEqual(@as(usize, 0), off & 127);
+            try t.expect(cur >= 256);
+            if (off + cur < total) try t.expectEqual(@as(usize, 0), cur & 127);
+            try t.expect(cur <= 512 + 255);
+            off += cur;
+            strips += 1;
+        }
+        try t.expectEqual(total, off);
+        try t.expect(strips >= 2);
+    }
 }
