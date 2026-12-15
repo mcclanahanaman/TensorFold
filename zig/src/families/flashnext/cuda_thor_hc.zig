@@ -65,6 +65,14 @@ pub const v163_hc_down_bm64_env = "TF_THOR_V163_HC_DOWN_BM64";
 pub const v163_hc_attn_strip_env = "TF_THOR_V163_HC_ATTN_STRIP";
 /// v16.3 Worker L3b sub-toggle (`TF_THOR_V163_WB_REG48=1`, default OFF): split-wave <=48-reg 6-CTA/SM `tf_thor_hc_wb_moe16_shbf16_rinv_v163`.
 pub const v163_wb_reg48_env = "TF_THOR_V163_WB_REG48";
+/// v17 Worker B: hardware `discard.global.L2` on dead HC inputs/scratch (`TF_THOR_V17_HC_DISCARD_L2=1`, default OFF).
+pub const v17_hc_discard_l2_env = "TF_THOR_V17_HC_DISCARD_L2";
+/// v17 Worker B: 1-read direct-MXFP8 HC pipeline with 1-CTA zero-normalizer `down_from_mx8_{32,64}_1c` + L2-fit strip (`TF_THOR_V17_HC_1READ=1`, default OFF).
+pub const v17_hc_1read_env = "TF_THOR_V17_HC_1READ";
+/// v17 Worker B optional strip height override under `TF_THOR_V17_HC_1READ=1` / `TF_THOR_V17_PF_I8_H=1` (0 = uniform `pingpong_rows`, e.g. 640).
+pub const v17_hc_strip_env = "TF_THOR_V17_HC_STRIP";
+/// v17 Worker B Tier-2 opt-in parity flag (default OFF): Block-32 symmetric INT8 + BF16-scale 4-stream H across L1..L38.
+pub const v17_pf_i8_h_env = "TF_THOR_V17_PF_I8_H";
 /// Legacy standalone strip tiling disabled by default (use M1 or TF_THOR_HC_STRIP_FUSE=1).
 pub const default_strip_rows: usize = 0;
 /// 20 SMs x 64 rows x 16 KiB = 20.0 MiB H_strip (< 32 MiB Thor L2), 1 exact wave of wb_down64 + 8 exact waves of upmix_128.
@@ -232,6 +240,51 @@ pub fn graphDownTag(v162_fast: bool, v163_bm64: DownBm64Mode, v163_wb_reg48: boo
         (if (v163_wb_reg48) @as(u8, 8) else 0);
 }
 
+pub fn graphDownTagV17(v162_fast: bool, v163_bm64: DownBm64Mode, v163_wb_reg48: bool, v17_disc: bool, v17_1read: bool, v17_i8: bool) u8 {
+    return graphDownTag(v162_fast, v163_bm64, v163_wb_reg48) |
+        (if (v17_disc) @as(u8, 16) else 0) |
+        (if (v17_1read) @as(u8, 32) else 0) |
+        (if (v17_i8) @as(u8, 64) else 0);
+}
+
+/// V17-B4 Tier-2 Block-32 INT8 H layout packed in-place inside `s.h` (`cap * wt.wide * 2` B):
+/// - `H_I8` (`int8_t[rows, 8192]`): offset `0`
+/// - `H_ISC` (`bf16[rows, 256]`): offset `i8ScaleOffsetBytes(rows)`
+pub fn i8ScaleOffsetBytes(rows: usize) usize {
+    return std.mem.alignForward(usize, rows * wt.wide, 256);
+}
+
+pub fn i8TotalBytes(rows: usize) usize {
+    return i8ScaleOffsetBytes(rows) + rows * (wt.wide / 32) * 2;
+}
+
+pub const V17OneReadMode = enum(u2) { off = 0, both = 1, attn = 2, moe = 3 };
+
+pub fn v17OneReadModeFrom(raw: ?[]const u8) V17OneReadMode {
+    const s = raw orelse return .off;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "both")) return .both;
+    if (std.ascii.eqlIgnoreCase(s, "attn")) return .attn;
+    if (std.ascii.eqlIgnoreCase(s, "moe")) return .moe;
+    return .off;
+}
+
+pub fn v17OneReadApplies(mode: V17OneReadMode, is_attn: bool) bool {
+    return switch (mode) {
+        .off => false,
+        .both => true,
+        .attn => is_attn,
+        .moe => !is_attn,
+    };
+}
+
+pub fn v17HcStripFrom(raw: ?[]const u8) usize {
+    const s = raw orelse return 0;
+    const v = std.fmt.parseInt(usize, s, 10) catch return 0;
+    if (v == 0) return 0;
+    const aligned = v & ~@as(usize, 127);
+    return std.math.clamp(aligned, @as(usize, 256), max_v163_attn_strip_rows);
+}
+
 /// Master V13 toggle helper: specific env wins if set; else falls back to `TF_THOR_V13=1`.
 pub fn v13MasterFlag(specific: ?[]const u8, master: ?[]const u8) bool {
     if (specific) |s| return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false") and !std.ascii.eqlIgnoreCase(s, "off");
@@ -361,6 +414,9 @@ pub const down_mx8_64_1c_threads: u32 = 640;
 pub const down_mx8_64_1c_smem: u32 = 3 * 74752 + 3 * 512 + 13 * 8 + 8;
 pub const down_from_mx8_s4_threads: u32 = 192;
 pub const down_from_mx8_s4_smem: u32 = 3 * 29696 + 10 * 8 + 8;
+pub const down_from_mx8_32_1c_threads: u32 = 128;
+pub const down_from_mx8_64_1c_threads: u32 = 160;
+pub const down_from_mx8_1c_smem: u32 = 3 * 58368 + 13 * 8 + 8;
 pub const wb_down64_threads: u32 = 512;
 pub const wb_down64_smem: u32 = 4 * 33792 + 4 * 256 + 64 * 16 + 13 * 8 + 8;
 pub const up_threads = 320;
@@ -562,6 +618,8 @@ const State = struct {
     ev_down: ?[v161_ring_slots]cuda.Event = null,
     /// V15-P2b lazily-allocated double-buffered L2-hot strip scratch (`2 * (H_MX8 + H_SF)` = 10.31 MiB @ step=640).
     mx8_buf: ?cuda.DeviceBuffer = null,
+    /// V17-B4 Tier-2 active row count when `s.h` currently holds packed Block-32 INT8 `H_I8` + `H_ISC` (0 = standard BF16 `s.h`).
+    i8_h_rows: usize = 0,
 
     fn evWb(s: *const State, slot: usize) cuda.Event {
         return switch (slot) {
@@ -656,6 +714,40 @@ fn streamsMapMx8(enc: Encode, h_mx8: u64, rows: usize) !TensorMap {
     return m;
 }
 
+/// V17-B3 down_from_mx8_{32,64}_1c map of H_MX8 [rows][wide] E4M3 (UINT8): boxes of 128 bytes x {32,64} rows, 128B swizzle.
+fn streamsMapMx8Box(enc: Encode, h_mx8: u64, rows: usize, box_rows: u32) !TensorMap {
+    var m: TensorMap = undefined;
+    const dims = [2]u64{ wt.wide, @max(rows, 1) };
+    const strides = [1]u64{wt.wide};
+    const box = [2]u32{ 128, box_rows };
+    const step = [2]u32{ 1, 1 };
+    if (enc(&m, 0, 2, @ptrFromInt(h_mx8), &dims, &strides, &box, &step, 0, 3, 3, 0) != 0) return error.TensorMapRefused;
+    return m;
+}
+
+/// V17-B4 Tier-2 upmix_256_*_i8 map of H_I8 [rows][wide] INT8 (UINT8): boxes of 64 bytes x 128 rows, SWIZZLE_NONE.
+fn streamsMapI8(enc: Encode, h_i8: u64, rows: usize) !TensorMap {
+    var m: TensorMap = undefined;
+    const dims = [2]u64{ wt.wide, @max(rows, 1) };
+    const strides = [1]u64{wt.wide};
+    const box = [2]u32{ 64, 128 };
+    const step = [2]u32{ 1, 1 };
+    // CU_TENSOR_MAP_DATA_TYPE_UINT8 0, INTERLEAVE_NONE 0, SWIZZLE_NONE 0, L2_PROMOTION_L2_256B 3, OOB_FILL_NONE 0
+    if (enc(&m, 0, 2, @ptrFromInt(h_i8), &dims, &strides, &box, &step, 0, 0, 3, 0) != 0) return error.TensorMapRefused;
+    return m;
+}
+
+/// V17-B4 zero-H_MX8 down_d8_i8_{32,64}_1c_rinv map of H_I8 [rows][wide] INT8: boxes of 128 bytes x {32,64} rows, SWIZZLE_NONE.
+fn streamsMapI8Box(enc: Encode, h_i8: u64, rows: usize, box_rows: u32) !TensorMap {
+    var m: TensorMap = undefined;
+    const dims = [2]u64{ wt.wide, @max(rows, 1) };
+    const strides = [1]u64{wt.wide};
+    const box = [2]u32{ 128, box_rows };
+    const step = [2]u32{ 1, 1 };
+    if (enc(&m, 0, 2, @ptrFromInt(h_i8), &dims, &strides, &box, &step, 0, 0, 3, 0) != 0) return error.TensorMapRefused;
+    return m;
+}
+
 pub const WbMode = union(enum) {
     mode0,
     slices: struct { br: u64, inj_in: u64, rs: usize, world: usize, zero: bool, br_bf16: bool },
@@ -723,6 +815,50 @@ pub const ThorHc = struct {
     wb_moe16_shbf16_rinv_mx8: ?cuda.Function = null,
     wb_moe_sum_rinv_mx8: ?cuda.Function = null,
     wb_moe_sum_shbf16_rinv_mx8: ?cuda.Function = null,
+    // V17-B2 & V17-B3: hardware discard.global.L2 WB + 1-CTA zero-normalizer direct-MXFP8 down kernels.
+    down_from_mx8_32_1c: ?cuda.Function = null,
+    down_from_mx8_32_1c_disc: ?cuda.Function = null,
+    down_from_mx8_64_1c: ?cuda.Function = null,
+    down_from_mx8_64_1c_disc: ?cuda.Function = null,
+    wb_slices_bf16_rinv_disc: ?cuda.Function = null,
+    wb_slices_bf16_rinv_mx8_disc: ?cuda.Function = null,
+    wb_moe16_shbf16_rinv_v163_disc: ?cuda.Function = null,
+    wb_moe16_shbf16_rinv_v163_mx8: ?cuda.Function = null,
+    wb_moe16_shbf16_rinv_v163_mx8_disc: ?cuda.Function = null,
+    wb_moe_sum_rinv_disc: ?cuda.Function = null,
+    wb_moe_sum_shbf16_rinv_disc: ?cuda.Function = null,
+    wb_moe_sum_rinv_mx8_disc: ?cuda.Function = null,
+    wb_moe_sum_shbf16_rinv_mx8_disc: ?cuda.Function = null,
+    wb_moe_sum_bf16_rinv_disc: ?cuda.Function = null,
+    wb_moe_sum_bf16_shbf16_rinv_disc: ?cuda.Function = null,
+    wb_moe_sum_bf16_rinv_mx8: ?cuda.Function = null,
+    wb_moe_sum_bf16_shbf16_rinv_mx8: ?cuda.Function = null,
+    wb_moe_sum_bf16_rinv_mx8_disc: ?cuda.Function = null,
+    wb_moe_sum_bf16_shbf16_rinv_mx8_disc: ?cuda.Function = null,
+    // V17-B4 Tier-2 opt-in Block-32 INT8 H kernels (default OFF).
+    h_bf16_to_i8: ?cuda.Function = null,
+    h_i8_to_bf16: ?cuda.Function = null,
+    down_i8_32_1c_rinv: ?cuda.Function = null,
+    down_i8_64_1c_rinv: ?cuda.Function = null,
+    wb_mode0_i8_rinv: ?cuda.Function = null,
+    wb_slices_bf16_i8_rinv: ?cuda.Function = null,
+    wb_moe16_shbf16_i8_rinv: ?cuda.Function = null,
+    wb_moe_sum_shbf16_i8_rinv: ?cuda.Function = null,
+    wb_moe_sum_bf16_shbf16_i8_rinv: ?cuda.Function = null,
+    wb_mode0_i8_rinv_mx8: ?cuda.Function = null,
+    wb_slices_bf16_i8_rinv_mx8: ?cuda.Function = null,
+    wb_slices_bf16_i8_rinv_mx8_disc: ?cuda.Function = null,
+    wb_moe16_shbf16_i8_rinv_mx8: ?cuda.Function = null,
+    wb_moe16_shbf16_i8_rinv_mx8_disc: ?cuda.Function = null,
+    wb_moe_sum_shbf16_i8_rinv_mx8: ?cuda.Function = null,
+    wb_moe_sum_bf16_shbf16_i8_rinv_mx8: ?cuda.Function = null,
+    wb_moe_sum_shbf16_i8_rinv_mx8_disc: ?cuda.Function = null,
+    wb_moe_sum_bf16_shbf16_i8_rinv_mx8_disc: ?cuda.Function = null,
+    upmix_256_i8: ?cuda.Function = null,
+    upmix_256_rht4_i8: ?cuda.Function = null,
+    upmix_256_dual_rht4_i8: ?cuda.Function = null,
+    upmix_256_mx8_i8: ?cuda.Function = null,
+    upmix_256_dual_mx8_i8: ?cuda.Function = null,
     widen: cuda.Function,
     sh16_scatter: ?cuda.Function = null,
     /// Heap-owned mutable cache, L2 access policy, and M1 ping-pong stream/event state (safe across value copies).
@@ -767,6 +903,14 @@ pub const ThorHc = struct {
     v163_attn_strip: usize = 0,
     /// v16.3 Worker L3b: split-wave <=48-reg 6-CTA/SM `wb_moe16_shbf16_rinv_v163` (`TF_THOR_V163_WB_REG48=1`, default OFF).
     v163_wb_reg48: bool = false,
+    /// v17 Worker B: hardware `discard.global.L2` on dead HC inputs/scratch (`TF_THOR_V17_HC_DISCARD_L2=1`, default OFF).
+    v17_hc_discard_l2: bool = false,
+    /// v17 Worker B: 1-read direct-MXFP8 HC pipeline (`TF_THOR_V17_HC_1READ=0|1|both|attn|moe`, default OFF).
+    v17_hc_1read: V17OneReadMode = .off,
+    /// v17 Worker B optional strip override under `TF_THOR_V17_HC_1READ=1` / `TF_THOR_V17_PF_I8_H=1` (0 = uniform `pingpong_rows`).
+    v17_hc_strip: usize = 0,
+    /// v17 Worker B Tier-2 opt-in parity flag: Block-32 symmetric INT8 H across L1..L38 (`TF_THOR_V17_PF_I8_H=1`, default OFF).
+    v17_pf_i8_h: bool = false,
     /// The write-backs skip the shared rows' scatter and the zero slice's reads; off: TF_THOR_HC_LEAN=0.
     lean: bool,
     /// The MoE combine's routed slots (TF_THOR_MOE_SLOTS): bf16 when the experts' down call can store them (Thor.useY16).
@@ -833,6 +977,48 @@ pub const ThorHc = struct {
         var wb_moe16_shbf16_rinv_mx8: ?cuda.Function = null;
         var wb_moe_sum_rinv_mx8: ?cuda.Function = null;
         var wb_moe_sum_shbf16_rinv_mx8: ?cuda.Function = null;
+        var down_from_mx8_32_1c: ?cuda.Function = null;
+        var down_from_mx8_32_1c_disc: ?cuda.Function = null;
+        var down_from_mx8_64_1c: ?cuda.Function = null;
+        var down_from_mx8_64_1c_disc: ?cuda.Function = null;
+        var wb_slices_bf16_rinv_disc: ?cuda.Function = null;
+        var wb_slices_bf16_rinv_mx8_disc: ?cuda.Function = null;
+        var wb_moe16_shbf16_rinv_v163_disc: ?cuda.Function = null;
+        var wb_moe16_shbf16_rinv_v163_mx8: ?cuda.Function = null;
+        var wb_moe16_shbf16_rinv_v163_mx8_disc: ?cuda.Function = null;
+        var wb_moe_sum_rinv_disc: ?cuda.Function = null;
+        var wb_moe_sum_shbf16_rinv_disc: ?cuda.Function = null;
+        var wb_moe_sum_rinv_mx8_disc: ?cuda.Function = null;
+        var wb_moe_sum_shbf16_rinv_mx8_disc: ?cuda.Function = null;
+        var wb_moe_sum_bf16_rinv_disc: ?cuda.Function = null;
+        var wb_moe_sum_bf16_shbf16_rinv_disc: ?cuda.Function = null;
+        var wb_moe_sum_bf16_rinv_mx8: ?cuda.Function = null;
+        var wb_moe_sum_bf16_shbf16_rinv_mx8: ?cuda.Function = null;
+        var wb_moe_sum_bf16_rinv_mx8_disc: ?cuda.Function = null;
+        var wb_moe_sum_bf16_shbf16_rinv_mx8_disc: ?cuda.Function = null;
+        var h_bf16_to_i8: ?cuda.Function = null;
+        var h_i8_to_bf16: ?cuda.Function = null;
+        var down_i8_32_1c_rinv: ?cuda.Function = null;
+        var down_i8_64_1c_rinv: ?cuda.Function = null;
+        var wb_mode0_i8_rinv: ?cuda.Function = null;
+        var wb_slices_bf16_i8_rinv: ?cuda.Function = null;
+        var wb_moe16_shbf16_i8_rinv: ?cuda.Function = null;
+        var wb_moe_sum_shbf16_i8_rinv: ?cuda.Function = null;
+        var wb_moe_sum_bf16_shbf16_i8_rinv: ?cuda.Function = null;
+        var wb_mode0_i8_rinv_mx8: ?cuda.Function = null;
+        var wb_slices_bf16_i8_rinv_mx8: ?cuda.Function = null;
+        var wb_slices_bf16_i8_rinv_mx8_disc: ?cuda.Function = null;
+        var wb_moe16_shbf16_i8_rinv_mx8: ?cuda.Function = null;
+        var wb_moe16_shbf16_i8_rinv_mx8_disc: ?cuda.Function = null;
+        var wb_moe_sum_shbf16_i8_rinv_mx8: ?cuda.Function = null;
+        var wb_moe_sum_bf16_shbf16_i8_rinv_mx8: ?cuda.Function = null;
+        var wb_moe_sum_shbf16_i8_rinv_mx8_disc: ?cuda.Function = null;
+        var wb_moe_sum_bf16_shbf16_i8_rinv_mx8_disc: ?cuda.Function = null;
+        var upmix_256_i8: ?cuda.Function = null;
+        var upmix_256_rht4_i8: ?cuda.Function = null;
+        var upmix_256_dual_rht4_i8: ?cuda.Function = null;
+        var upmix_256_mx8_i8: ?cuda.Function = null;
+        var upmix_256_dual_mx8_i8: ?cuda.Function = null;
         var sh16_scatter: ?cuda.Function = null;
         var tile_mx8_fp8: ?cuda.Function = null;
         var tile_rht4_fp8: ?cuda.Function = null;
@@ -862,6 +1048,10 @@ pub const ThorHc = struct {
         const down_variant: DownVariant = if (is_d8) try downVariantFrom(if (std.c.getenv(down_variant_env)) |v| std.mem.span(v) else null) else .auto;
         const v15_master_val = if (std.c.getenv("TF_THOR_V15")) |v| std.mem.span(v) else null;
         const v15_wb_mx8_req = is_d8 and v15WbMx8Wanted(if (std.c.getenv(v15_wb_mx8_env)) |v| std.mem.span(v) else null, v15_master_val);
+        const v17_hc_discard_l2_req = is_d8 and optIn(if (std.c.getenv(v17_hc_discard_l2_env)) |v| std.mem.span(v) else null);
+        const v17_hc_1read_req: V17OneReadMode = if (is_d8) v17OneReadModeFrom(if (std.c.getenv(v17_hc_1read_env)) |v| std.mem.span(v) else null) else .off;
+        const v17_hc_strip_req: usize = if (is_d8) v17HcStripFrom(if (std.c.getenv(v17_hc_strip_env)) |v| std.mem.span(v) else null) else 0;
+        const v17_pf_i8_h_req = is_d8 and optIn(if (std.c.getenv(v17_pf_i8_h_env)) |v| std.mem.span(v) else null);
         var strip_fuse = false;
         const strip_fuse_rows: usize = if (strip_rows > 0) strip_rows else default_strip_fuse_rows;
         var pingpong = false;
@@ -871,6 +1061,10 @@ pub const ThorHc = struct {
         var v163_down_bm64: DownBm64Mode = .off;
         var v163_attn_strip: usize = 0;
         var v163_wb_reg48 = false;
+        var v17_hc_discard_l2 = false;
+        var v17_hc_1read: V17OneReadMode = .off;
+        var v17_hc_strip: usize = 0;
+        var v17_pf_i8_h = false;
         var bf16_br = false;
         var l2_pin = false;
         if (is_d8) {
@@ -921,6 +1115,22 @@ pub const ThorHc = struct {
             if (mod.function("tf_thor_hc_down_d8_from_mx8_s4")) |f| {
                 f.allowDynamicShared(down_from_mx8_s4_smem) catch {};
                 down_from_mx8_s4 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_from_mx8_32_1c")) |f| {
+                f.allowDynamicShared(down_from_mx8_1c_smem) catch {};
+                down_from_mx8_32_1c = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_from_mx8_32_1c_disc")) |f| {
+                f.allowDynamicShared(down_from_mx8_1c_smem) catch {};
+                down_from_mx8_32_1c_disc = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_from_mx8_64_1c")) |f| {
+                f.allowDynamicShared(down_from_mx8_1c_smem) catch {};
+                down_from_mx8_64_1c = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_from_mx8_64_1c_disc")) |f| {
+                f.allowDynamicShared(down_from_mx8_1c_smem) catch {};
+                down_from_mx8_64_1c_disc = f;
             } else |_| {}
             if (mod.function("tf_thor_hc_upmix_d8_256")) |f| {
                 f.allowDynamicShared(up256_smem) catch {};
@@ -987,6 +1197,65 @@ pub const ThorHc = struct {
             wb_moe16_shbf16_rinv_mx8 = mod.function("tf_thor_hc_wb_moe16_shbf16_rinv_mx8_d8") catch null;
             wb_moe_sum_rinv_mx8 = mod.function("tf_thor_hc_wb_moe_sum_rinv_mx8_d8") catch null;
             wb_moe_sum_shbf16_rinv_mx8 = mod.function("tf_thor_hc_wb_moe_sum_shbf16_rinv_mx8_d8") catch null;
+            wb_slices_bf16_rinv_disc = mod.function("tf_thor_hc_wb_slices_bf16_rinv_disc_d8") catch null;
+            wb_slices_bf16_rinv_mx8_disc = mod.function("tf_thor_hc_wb_slices_bf16_rinv_mx8_disc_d8") catch null;
+            wb_moe16_shbf16_rinv_v163_disc = mod.function("tf_thor_hc_wb_moe16_shbf16_rinv_v163_disc") catch null;
+            wb_moe16_shbf16_rinv_v163_mx8 = mod.function("tf_thor_hc_wb_moe16_shbf16_rinv_v163_mx8") catch null;
+            wb_moe16_shbf16_rinv_v163_mx8_disc = mod.function("tf_thor_hc_wb_moe16_shbf16_rinv_v163_mx8_disc") catch null;
+            wb_moe_sum_rinv_disc = mod.function("tf_thor_hc_wb_moe_sum_rinv_disc_d8") catch null;
+            wb_moe_sum_shbf16_rinv_disc = mod.function("tf_thor_hc_wb_moe_sum_shbf16_rinv_disc_d8") catch null;
+            wb_moe_sum_rinv_mx8_disc = mod.function("tf_thor_hc_wb_moe_sum_rinv_mx8_disc_d8") catch null;
+            wb_moe_sum_shbf16_rinv_mx8_disc = mod.function("tf_thor_hc_wb_moe_sum_shbf16_rinv_mx8_disc_d8") catch null;
+            wb_moe_sum_bf16_rinv_disc = mod.function("tf_thor_hc_wb_moe_sum_bf16_rinv_disc_d8") catch null;
+            wb_moe_sum_bf16_shbf16_rinv_disc = mod.function("tf_thor_hc_wb_moe_sum_bf16_shbf16_rinv_disc_d8") catch null;
+            wb_moe_sum_bf16_rinv_mx8 = mod.function("tf_thor_hc_wb_moe_sum_bf16_rinv_mx8_d8") catch null;
+            wb_moe_sum_bf16_shbf16_rinv_mx8 = mod.function("tf_thor_hc_wb_moe_sum_bf16_shbf16_rinv_mx8_d8") catch null;
+            wb_moe_sum_bf16_rinv_mx8_disc = mod.function("tf_thor_hc_wb_moe_sum_bf16_rinv_mx8_disc_d8") catch null;
+            wb_moe_sum_bf16_shbf16_rinv_mx8_disc = mod.function("tf_thor_hc_wb_moe_sum_bf16_shbf16_rinv_mx8_disc_d8") catch null;
+            h_bf16_to_i8 = mod.function("tf_thor_hc_h_bf16_to_i8") catch null;
+            h_i8_to_bf16 = mod.function("tf_thor_hc_h_i8_to_bf16") catch null;
+            if (mod.function("tf_thor_hc_down_d8_i8_32_1c_rinv")) |f| {
+                f.allowDynamicShared(down_mx8_32_1c_smem) catch {};
+                down_i8_32_1c_rinv = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_i8_64_1c_rinv")) |f| {
+                f.allowDynamicShared(down_mx8_64_1c_smem) catch {};
+                down_i8_64_1c_rinv = f;
+            } else |_| {}
+            wb_mode0_i8_rinv = mod.function("tf_thor_hc_wb_mode0_i8_rinv_d8") catch null;
+            wb_slices_bf16_i8_rinv = mod.function("tf_thor_hc_wb_slices_bf16_i8_rinv_d8") catch null;
+            wb_moe16_shbf16_i8_rinv = mod.function("tf_thor_hc_wb_moe16_shbf16_i8_rinv_d8") catch null;
+            wb_moe_sum_shbf16_i8_rinv = mod.function("tf_thor_hc_wb_moe_sum_shbf16_i8_rinv_d8") catch null;
+            wb_moe_sum_bf16_shbf16_i8_rinv = mod.function("tf_thor_hc_wb_moe_sum_bf16_shbf16_i8_rinv_d8") catch null;
+            wb_mode0_i8_rinv_mx8 = mod.function("tf_thor_hc_wb_mode0_i8_rinv_mx8_d8") catch null;
+            wb_slices_bf16_i8_rinv_mx8 = mod.function("tf_thor_hc_wb_slices_bf16_i8_rinv_mx8_d8") catch null;
+            wb_slices_bf16_i8_rinv_mx8_disc = mod.function("tf_thor_hc_wb_slices_bf16_i8_rinv_mx8_disc_d8") catch null;
+            wb_moe16_shbf16_i8_rinv_mx8 = mod.function("tf_thor_hc_wb_moe16_shbf16_i8_rinv_mx8_d8") catch null;
+            wb_moe16_shbf16_i8_rinv_mx8_disc = mod.function("tf_thor_hc_wb_moe16_shbf16_i8_rinv_mx8_disc_d8") catch null;
+            wb_moe_sum_shbf16_i8_rinv_mx8 = mod.function("tf_thor_hc_wb_moe_sum_shbf16_i8_rinv_mx8_d8") catch null;
+            wb_moe_sum_bf16_shbf16_i8_rinv_mx8 = mod.function("tf_thor_hc_wb_moe_sum_bf16_shbf16_i8_rinv_mx8_d8") catch null;
+            wb_moe_sum_shbf16_i8_rinv_mx8_disc = mod.function("tf_thor_hc_wb_moe_sum_shbf16_i8_rinv_mx8_disc_d8") catch null;
+            wb_moe_sum_bf16_shbf16_i8_rinv_mx8_disc = mod.function("tf_thor_hc_wb_moe_sum_bf16_shbf16_i8_rinv_mx8_disc_d8") catch null;
+            if (mod.function("tf_thor_hc_upmix_d8_256_i8")) |f| {
+                f.allowDynamicShared(up256_smem) catch {};
+                upmix_256_i8 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_upmix_d8_256_rht4_i8")) |f| {
+                f.allowDynamicShared(up256_smem) catch {};
+                upmix_256_rht4_i8 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_upmix_d8_256_dual_rht4_i8")) |f| {
+                f.allowDynamicShared(up256_smem) catch {};
+                upmix_256_dual_rht4_i8 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_upmix_d8_256_mx8_i8")) |f| {
+                f.allowDynamicShared(up256_smem) catch {};
+                upmix_256_mx8_i8 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_upmix_d8_256_dual_mx8_i8")) |f| {
+                f.allowDynamicShared(up256_smem) catch {};
+                upmix_256_dual_mx8_i8 = f;
+            } else |_| {}
             sh16_scatter = mod.function("tf_thor_hc_sh16_scatter_d8") catch null;
             tile_mx8_fp8 = mod.function("tf_thor_hc_tile_d8_mx8_fp8") catch null;
             tile_rht4_fp8 = mod.function("tf_thor_hc_tile_d8_rht4_fp8") catch null;
@@ -1008,9 +1277,27 @@ pub const ThorHc = struct {
             v163_down_bm64 = if (pingpong and down_mx8_64_1c_rinv != null) v163_down_bm64_req else .off;
             v163_attn_strip = if (pingpong) v163_attn_strip_req else 0;
             v163_wb_reg48 = v163_wb_reg48_req and pingpong and wb_moe16_shbf16_rinv_v163 != null;
+            v17_hc_discard_l2 = v17_hc_discard_l2_req and pingpong and down_from_mx8_32_1c_disc != null;
+            const can_1read = pingpong and down_from_mx8_32_1c != null and
+                wb_mode0_rinv_mx8 != null and wb_slices_rinv_mx8 != null and wb_slices_bf16_rinv_mx8 != null and
+                wb_moe16_rinv_mx8 != null and wb_moe16_shbf16_rinv_mx8 != null and
+                wb_moe_sum_rinv_mx8 != null and wb_moe_sum_shbf16_rinv_mx8 != null;
+            v17_hc_1read = if (can_1read) v17_hc_1read_req else .off;
             bf16_br = bf16_br_req and wb_slices_bf16 != null and wb_moe16_shbf16 != null and wb_moe_shbf16 != null and sh16_scatter != null and
                 (wb_moe_sum == null or wb_moe_sum_shbf16 != null) and
                 (!strip_fuse or (wb_down64_slices_bf16 != null and wb_down64_moe16_shbf16 != null));
+            v17_pf_i8_h = v17_pf_i8_h_req and pingpong and bf16_br and down_from_mx8_32_1c != null and
+                down_i8_32_1c_rinv != null and down_i8_64_1c_rinv != null and
+                wb_mode0_i8_rinv != null and wb_slices_bf16_i8_rinv != null and
+                wb_moe16_shbf16_i8_rinv != null and wb_moe_sum_shbf16_i8_rinv != null and
+                wb_moe_sum_bf16_shbf16_i8_rinv != null and
+                h_bf16_to_i8 != null and h_i8_to_bf16 != null and
+                wb_mode0_i8_rinv_mx8 != null and wb_slices_bf16_i8_rinv_mx8 != null and
+                wb_moe16_shbf16_i8_rinv_mx8 != null and
+                wb_moe_sum_shbf16_i8_rinv_mx8 != null and wb_moe_sum_bf16_shbf16_i8_rinv_mx8 != null and
+                upmix_256_i8 != null and upmix_256_rht4_i8 != null and upmix_256_dual_rht4_i8 != null and
+                upmix_256_mx8_i8 != null and upmix_256_dual_mx8_i8 != null;
+            v17_hc_strip = if (v17_hc_1read != .off or v17_pf_i8_h) v17_hc_strip_req else 0;
             const l2_pin_env_val = if (std.c.getenv(l2_pin_env)) |v| std.mem.span(v) else null;
             l2_pin = optIn(l2_pin_env_val);
             const gpa = std.heap.c_allocator;
@@ -1091,7 +1378,7 @@ pub const ThorHc = struct {
                 .ev_down = ev_down,
             };
             state = st;
-            std.log.info("thor hc (d8): m1={} ({d} rows, attn_strip={d}, 2strm={}, prio={d}, graph2={}, l2fit={}, up256={}, down={s}, s4={}, v162_32_1c={}, v163_bm64={s}, v163_wb48={}), v13_f3={} (up_emit={s}), v15_wb_mx8={}, strip_fuse={} ({d} rows), bf16_br={}, cache={}, l2_pin_win={d} MiB", .{
+            std.log.info("thor hc (d8): m1={} ({d} rows, attn_strip={d}, 2strm={}, prio={d}, graph2={}, l2fit={}, up256={}, down={s}, s4={}, v162_32_1c={}, v163_bm64={s}, v163_wb48={}, v17_disc={}, v17_1read={s}, v17_i8_h={}), v13_f3={} (up_emit={s}), v15_wb_mx8={}, strip_fuse={} ({d} rows), bf16_br={}, cache={}, l2_pin_win={d} MiB", .{
                 pingpong,
                 pingpong_rows,
                 v163_attn_strip,
@@ -1105,6 +1392,9 @@ pub const ThorHc = struct {
                 v162_hc_down_fast,
                 @tagName(v163_down_bm64),
                 v163_wb_reg48,
+                v17_hc_discard_l2,
+                @tagName(v17_hc_1read),
+                v17_pf_i8_h,
                 v13_f3_req,
                 if (v13_upmix_emit) |e| @tagName(e) else if (v13_f3_req) "auto" else "bf16",
                 v15_wb_mx8,
@@ -1175,6 +1465,48 @@ pub const ThorHc = struct {
             .wb_moe16_shbf16_rinv_mx8 = wb_moe16_shbf16_rinv_mx8,
             .wb_moe_sum_rinv_mx8 = wb_moe_sum_rinv_mx8,
             .wb_moe_sum_shbf16_rinv_mx8 = wb_moe_sum_shbf16_rinv_mx8,
+            .down_from_mx8_32_1c = down_from_mx8_32_1c,
+            .down_from_mx8_32_1c_disc = down_from_mx8_32_1c_disc,
+            .down_from_mx8_64_1c = down_from_mx8_64_1c,
+            .down_from_mx8_64_1c_disc = down_from_mx8_64_1c_disc,
+            .wb_slices_bf16_rinv_disc = wb_slices_bf16_rinv_disc,
+            .wb_slices_bf16_rinv_mx8_disc = wb_slices_bf16_rinv_mx8_disc,
+            .wb_moe16_shbf16_rinv_v163_disc = wb_moe16_shbf16_rinv_v163_disc,
+            .wb_moe16_shbf16_rinv_v163_mx8 = wb_moe16_shbf16_rinv_v163_mx8,
+            .wb_moe16_shbf16_rinv_v163_mx8_disc = wb_moe16_shbf16_rinv_v163_mx8_disc,
+            .wb_moe_sum_rinv_disc = wb_moe_sum_rinv_disc,
+            .wb_moe_sum_shbf16_rinv_disc = wb_moe_sum_shbf16_rinv_disc,
+            .wb_moe_sum_rinv_mx8_disc = wb_moe_sum_rinv_mx8_disc,
+            .wb_moe_sum_shbf16_rinv_mx8_disc = wb_moe_sum_shbf16_rinv_mx8_disc,
+            .wb_moe_sum_bf16_rinv_disc = wb_moe_sum_bf16_rinv_disc,
+            .wb_moe_sum_bf16_shbf16_rinv_disc = wb_moe_sum_bf16_shbf16_rinv_disc,
+            .wb_moe_sum_bf16_rinv_mx8 = wb_moe_sum_bf16_rinv_mx8,
+            .wb_moe_sum_bf16_shbf16_rinv_mx8 = wb_moe_sum_bf16_shbf16_rinv_mx8,
+            .wb_moe_sum_bf16_rinv_mx8_disc = wb_moe_sum_bf16_rinv_mx8_disc,
+            .wb_moe_sum_bf16_shbf16_rinv_mx8_disc = wb_moe_sum_bf16_shbf16_rinv_mx8_disc,
+            .h_bf16_to_i8 = h_bf16_to_i8,
+            .h_i8_to_bf16 = h_i8_to_bf16,
+            .down_i8_32_1c_rinv = down_i8_32_1c_rinv,
+            .down_i8_64_1c_rinv = down_i8_64_1c_rinv,
+            .wb_mode0_i8_rinv = wb_mode0_i8_rinv,
+            .wb_slices_bf16_i8_rinv = wb_slices_bf16_i8_rinv,
+            .wb_moe16_shbf16_i8_rinv = wb_moe16_shbf16_i8_rinv,
+            .wb_moe_sum_shbf16_i8_rinv = wb_moe_sum_shbf16_i8_rinv,
+            .wb_moe_sum_bf16_shbf16_i8_rinv = wb_moe_sum_bf16_shbf16_i8_rinv,
+            .wb_mode0_i8_rinv_mx8 = wb_mode0_i8_rinv_mx8,
+            .wb_slices_bf16_i8_rinv_mx8 = wb_slices_bf16_i8_rinv_mx8,
+            .wb_slices_bf16_i8_rinv_mx8_disc = wb_slices_bf16_i8_rinv_mx8_disc,
+            .wb_moe16_shbf16_i8_rinv_mx8 = wb_moe16_shbf16_i8_rinv_mx8,
+            .wb_moe16_shbf16_i8_rinv_mx8_disc = wb_moe16_shbf16_i8_rinv_mx8_disc,
+            .wb_moe_sum_shbf16_i8_rinv_mx8 = wb_moe_sum_shbf16_i8_rinv_mx8,
+            .wb_moe_sum_bf16_shbf16_i8_rinv_mx8 = wb_moe_sum_bf16_shbf16_i8_rinv_mx8,
+            .wb_moe_sum_shbf16_i8_rinv_mx8_disc = wb_moe_sum_shbf16_i8_rinv_mx8_disc,
+            .wb_moe_sum_bf16_shbf16_i8_rinv_mx8_disc = wb_moe_sum_bf16_shbf16_i8_rinv_mx8_disc,
+            .upmix_256_i8 = upmix_256_i8,
+            .upmix_256_rht4_i8 = upmix_256_rht4_i8,
+            .upmix_256_dual_rht4_i8 = upmix_256_dual_rht4_i8,
+            .upmix_256_mx8_i8 = upmix_256_mx8_i8,
+            .upmix_256_dual_mx8_i8 = upmix_256_dual_mx8_i8,
             .widen = try mod.function(if (is_d8) "tf_thor_hc_y16_widen_d8" else "tf_thor_hc_y16_widen"),
             .sh16_scatter = sh16_scatter,
             .state = state,
@@ -1198,6 +1530,10 @@ pub const ThorHc = struct {
             .v163_down_bm64 = v163_down_bm64,
             .v163_attn_strip = v163_attn_strip,
             .v163_wb_reg48 = v163_wb_reg48,
+            .v17_hc_discard_l2 = v17_hc_discard_l2,
+            .v17_hc_1read = v17_hc_1read,
+            .v17_hc_strip = v17_hc_strip,
+            .v17_pf_i8_h = v17_pf_i8_h,
             .lean = wanted(if (std.c.getenv(lean_env)) |v| std.mem.span(v) else null),
             .slots = try slotsFrom(if (std.c.getenv(slots_env)) |v| std.mem.span(v) else null),
         };
@@ -1225,6 +1561,54 @@ pub const ThorHc = struct {
         const v = st.part_bf16;
         st.part_bf16 = false;
         return v;
+    }
+
+    pub fn peekPartBf16(t: ThorHc) bool {
+        return if (t.state) |st| st.part_bf16 else false;
+    }
+
+    pub fn peekSharedBf16(t: ThorHc) bool {
+        return if (t.state) |st| st.sh_bf16 else false;
+    }
+
+    /// V17-B4 Tier-2 opt-in Block-32 INT8 H capability & state helpers.
+    pub fn canV17I8H(t: ThorHc) bool {
+        return t.v17_pf_i8_h and t.state != null;
+    }
+
+    pub fn setI8HRows(t: ThorHc, rows: usize) void {
+        if (t.state) |st| st.i8_h_rows = rows;
+    }
+
+    pub fn i8HRows(t: ThorHc) usize {
+        return if (t.state) |st| st.i8_h_rows else 0;
+    }
+
+    pub fn compressHToI8(t: ThorHc, stream: cuda.Stream, h_bf16: u64, dst_packed: u64, rows: usize) !void {
+        if (rows == 0) return;
+        const h_isc = dst_packed + i8ScaleOffsetBytes(rows);
+        var a: cuda.Args = .{};
+        for ([_]u64{ h_bf16, dst_packed, h_isc }) |v| a.add(v);
+        a.add(@as(c_int, @intCast(rows)));
+        try cuda.launch.launch(t.h_bf16_to_i8.?, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    pub fn decompressHFromI8(t: ThorHc, stream: cuda.Stream, h_packed: u64, dst_bf16: u64, rows: usize) !void {
+        if (rows == 0) return;
+        const h_isc = h_packed + i8ScaleOffsetBytes(rows);
+        var a: cuda.Args = .{};
+        for ([_]u64{ h_packed, h_isc, dst_bf16 }) |v| a.add(v);
+        a.add(@as(c_int, @intCast(rows)));
+        try cuda.launch.launch(t.h_i8_to_bf16.?, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    fn wbSupportsI8(t: ThorHc, wb: WbMode) bool {
+        return switch (wb) {
+            .mode0 => true,
+            .slices => |sl| sl.br_bf16 and (sl.world == 1 or (sl.zero and t.lean)),
+            .moe16 => |mo| mo.sh_bf16 and mo.sh != 0,
+            .moe_sum => |ms| ms.sh_bf16 and ms.sh != 0,
+        };
     }
 
     pub fn setSharedBf16(t: ThorHc, v: bool) void {
@@ -1547,7 +1931,69 @@ pub const ThorHc = struct {
         if (t.l2_pin) t.setL2Window(stream, 0, 0);
     }
 
-    fn launchWbRinv(t: ThorHc, stream: cuda.Stream, wb: WbMode, h: u64, rinv: u64, scale: u64, h_mx8: u64, h_sf: u64, r0: usize, m: usize, use_mx8: bool) !void {
+    fn launchWbRinvI8(t: ThorHc, stream: cuda.Stream, wb: WbMode, h: u64, h_isc: u64, rinv: u64, scale: u64, h_mx8: u64, h_sf: u64, r0: usize, m: usize, use_mx8: bool) !void {
+        const h_i8_s = h + r0 * wt.wide;
+        const h_isc_s = h_isc + r0 * (wt.wide / 32) * 2;
+        const grid_x: u32 = if (use_mx8) @intCast(((m + 127) / 128) * 128) else @intCast(m);
+        var a: cuda.Args = .{};
+        const f: cuda.Function = switch (wb) {
+            .mode0 => blk: {
+                for ([_]u64{ h_i8_s, h_isc_s, rinv }) |v| a.add(v);
+                a.add(wt.eps);
+                break :blk if (use_mx8) t.wb_mode0_i8_rinv_mx8.? else t.wb_mode0_i8_rinv.?;
+            },
+            .slices => |sl| blk: {
+                const br_s = sl.br + r0 * wt.dims * 2;
+                const inj_in_s = sl.inj_in + r0 * wt.streams * 2;
+                for ([_]u64{ h_i8_s, h_isc_s, rinv, br_s, inj_in_s }) |v| a.add(v);
+                a.add(@as(c_int, @intFromBool(sl.zero and sl.world > 1 and t.lean)));
+                a.add(wt.eps);
+                break :blk if (use_mx8) t.wb_slices_bf16_i8_rinv_mx8.? else t.wb_slices_bf16_i8_rinv.?;
+            },
+            .moe16 => |mo| blk: {
+                const inj_in_s = mo.inj_in + r0 * wt.streams * 2;
+                const y_s = mo.y + r0 * wt.slots * wt.dims * 4;
+                const wts_s = mo.wts + r0 * wt.slots * 4;
+                const sh_s = mo.sh + r0 * wt.dims * 2;
+                for ([_]u64{ h_i8_s, h_isc_s, rinv, inj_in_s, y_s, wts_s }) |v| a.add(v);
+                a.add(@as(c_int, @intCast(wt.slots)));
+                a.add(sh_s);
+                a.add(wt.eps);
+                break :blk if (use_mx8) t.wb_moe16_shbf16_i8_rinv_mx8.? else t.wb_moe16_shbf16_i8_rinv.?;
+            },
+            .moe_sum => |ms| blk: {
+                const inj_in_s = ms.inj_in + r0 * wt.streams * 2;
+                const moe_elem_bytes: usize = if (ms.moe_bf16) 2 else 4;
+                const moe_s = ms.moe_f32 + r0 * wt.dims * moe_elem_bytes;
+                const wts_s = ms.wts + r0 * wt.slots * 4;
+                const sh_s = ms.sh + r0 * wt.dims * 2;
+                for ([_]u64{ h_i8_s, h_isc_s, rinv, inj_in_s, moe_s, wts_s }) |v| a.add(v);
+                a.add(@as(c_int, @intCast(wt.slots)));
+                a.add(sh_s);
+                a.add(wt.eps);
+                if (use_mx8) {
+                    break :blk if (ms.moe_bf16)
+                        t.wb_moe_sum_bf16_shbf16_i8_rinv_mx8.?
+                    else
+                        t.wb_moe_sum_shbf16_i8_rinv_mx8.?;
+                }
+                break :blk if (ms.moe_bf16)
+                    t.wb_moe_sum_bf16_shbf16_i8_rinv.?
+                else
+                    t.wb_moe_sum_shbf16_i8_rinv.?;
+            },
+        };
+        if (use_mx8) {
+            a.add(scale);
+            a.add(h_mx8);
+            a.add(h_sf);
+            a.add(@as(c_int, @intCast(m)));
+        }
+        try cuda.launch.launch(f, .{ .grid = .{ .x = grid_x }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    fn launchWbRinv(t: ThorHc, stream: cuda.Stream, wb: WbMode, h: u64, h_isc: u64, rinv: u64, scale: u64, h_mx8: u64, h_sf: u64, r0: usize, m: usize, use_mx8: bool) !void {
+        if (h_isc != 0) return t.launchWbRinvI8(stream, wb, h, h_isc, rinv, scale, h_mx8, h_sf, r0, m, use_mx8);
         const h_s = h + r0 * wt.wide * 2;
         const grid_x: u32 = if (use_mx8) @intCast(((m + 127) / 128) * 128) else @intCast(m);
         var a: cuda.Args = .{};
@@ -1566,10 +2012,10 @@ pub const ThorHc = struct {
                 a.add(@as(c_int, @intCast(sl.world)));
                 a.add(@as(c_int, @intFromBool(sl.zero and sl.world > 1 and t.lean)));
                 a.add(wt.eps);
-                break :blk if (use_mx8)
-                    (if (sl.br_bf16) t.wb_slices_bf16_rinv_mx8.? else t.wb_slices_rinv_mx8.?)
-                else
-                    (if (sl.br_bf16) t.wb_slices_bf16_rinv.? else t.wb_slices_rinv.?);
+                if (use_mx8) {
+                    break :blk if (sl.br_bf16) t.wb_slices_bf16_rinv_mx8.? else t.wb_slices_rinv_mx8.?;
+                }
+                break :blk if (sl.br_bf16) t.wb_slices_bf16_rinv.? else t.wb_slices_rinv.?;
             },
             .moe16 => |mo| blk: {
                 const inj_in_s = mo.inj_in + r0 * wt.streams * 2;
@@ -1581,12 +2027,17 @@ pub const ThorHc = struct {
                 a.add(@as(c_int, @intCast(wt.slots)));
                 a.add(sh_s);
                 a.add(wt.eps);
-                break :blk if (use_mx8)
-                    (if (mo.sh_bf16 and sh_s != 0) t.wb_moe16_shbf16_rinv_mx8.? else t.wb_moe16_rinv_mx8.?)
-                else if (mo.sh_bf16 and sh_s != 0)
-                    (if (t.v163_wb_reg48 and t.wb_moe16_shbf16_rinv_v163 != null) t.wb_moe16_shbf16_rinv_v163.? else t.wb_moe16_shbf16_rinv.?)
-                else
-                    t.wb_moe16_rinv.?;
+                if (use_mx8) {
+                    if (mo.sh_bf16 and sh_s != 0) {
+                        if (t.wb_moe16_shbf16_rinv_v163_mx8 != null) break :blk t.wb_moe16_shbf16_rinv_v163_mx8.?;
+                        break :blk t.wb_moe16_shbf16_rinv_mx8.?;
+                    }
+                    break :blk t.wb_moe16_rinv_mx8.?;
+                }
+                if (mo.sh_bf16 and sh_s != 0) {
+                    break :blk if (t.v163_wb_reg48 and t.wb_moe16_shbf16_rinv_v163 != null) t.wb_moe16_shbf16_rinv_v163.? else t.wb_moe16_shbf16_rinv.?;
+                }
+                break :blk t.wb_moe16_rinv.?;
             },
             .moe_sum => |ms| blk: {
                 const inj_in_s = ms.inj_in + r0 * wt.streams * 2;
@@ -1598,13 +2049,17 @@ pub const ThorHc = struct {
                 a.add(@as(c_int, @intCast(wt.slots)));
                 a.add(sh_s);
                 a.add(wt.eps);
+                const sh_b = ms.sh_bf16 and sh_s != 0;
                 if (ms.moe_bf16) {
-                    break :blk if (ms.sh_bf16 and sh_s != 0) t.wb_moe_sum_bf16_shbf16_rinv.? else t.wb_moe_sum_bf16_rinv.?;
+                    if (use_mx8) {
+                        break :blk if (sh_b) t.wb_moe_sum_bf16_shbf16_rinv_mx8.? else t.wb_moe_sum_bf16_rinv_mx8.?;
+                    }
+                    break :blk if (sh_b) t.wb_moe_sum_bf16_shbf16_rinv.? else t.wb_moe_sum_bf16_rinv.?;
                 }
-                break :blk if (use_mx8)
-                    (if (ms.sh_bf16 and sh_s != 0) t.wb_moe_sum_shbf16_rinv_mx8.? else t.wb_moe_sum_rinv_mx8.?)
-                else
-                    (if (ms.sh_bf16 and sh_s != 0) t.wb_moe_sum_shbf16_rinv.? else t.wb_moe_sum_rinv.?);
+                if (use_mx8) {
+                    break :blk if (sh_b) t.wb_moe_sum_shbf16_rinv_mx8.? else t.wb_moe_sum_rinv_mx8.?;
+                }
+                break :blk if (sh_b) t.wb_moe_sum_shbf16_rinv.? else t.wb_moe_sum_rinv.?;
             },
         };
         if (use_mx8) {
@@ -1621,6 +2076,7 @@ pub const ThorHc = struct {
         stream: cuda.Stream,
         wd: u64,
         h: u64,
+        h_isc: u64,
         rinv: u64,
         scale: u64,
         h_mx8: u64,
@@ -1638,6 +2094,25 @@ pub const ThorHc = struct {
         const h_s = h + r0 * wt.wide * 2;
         const inj_out_s = if (n_down > wt.low) inj_out + r0 * wt.streams * 2 else inj_out;
         if (use_mx8) {
+            if ((v17OneReadApplies(t.v17_hc_1read, is_attn) or h_isc != 0) and t.down_from_mx8_32_1c != null) {
+                // V17-B3: 1-CTA zero-normalizer K128 direct-MXFP8 down + optional race-free hardware discard.global.L2 on H_MX8!
+                const use_bm64 = tiles128 >= 8 and t.down_from_mx8_64_1c != null;
+                const box_rows: u32 = if (use_bm64) 64 else 32;
+                const map_mx8 = try streamsMapMx8Box(t.enc, h_mx8, m, box_rows);
+                var b: cuda.Args = .{};
+                for ([_]u64{ h_mx8, h_sf, wd, act, inj_out_s }) |v| b.add(v);
+                b.add(@as(c_int, @intCast(m)));
+                b.add(@as(c_int, @intCast(n_down)));
+                b.add(map_mx8);
+                const f_dn = if (use_bm64)
+                    (if (t.v17_hc_discard_l2 and t.down_from_mx8_64_1c_disc != null) t.down_from_mx8_64_1c_disc.? else t.down_from_mx8_64_1c.?)
+                else
+                    (if (t.v17_hc_discard_l2 and t.down_from_mx8_32_1c_disc != null) t.down_from_mx8_32_1c_disc.? else t.down_from_mx8_32_1c.?);
+                const grid_x: u32 = if (use_bm64) @intCast(tiles128 * 2) else @intCast(tiles128 * 4);
+                const thr: u32 = if (use_bm64) down_from_mx8_64_1c_threads else down_from_mx8_32_1c_threads;
+                try launchHcKernel(f_dn, .{ .grid = .{ .x = grid_x }, .block = .{ .x = thr }, .shared = down_from_mx8_1c_smem }, stream, &b, priority);
+                return;
+            }
             // V15-P2b: zero-normalizer 2-CTA Cluster direct-MXFP8 down consuming L2-hot H_MX8 + H_SF emitted by wb!
             const map_mx8 = try streamsMapMx8(t.enc, h_mx8, m);
             var b: cuda.Args = .{};
@@ -1646,6 +2121,25 @@ pub const ThorHc = struct {
             b.add(@as(c_int, @intCast(n_down)));
             b.add(map_mx8);
             try launchHcKernel(t.down_from_mx8_s4.?, .{ .grid = .{ .x = @intCast(tiles128 * 4) }, .block = .{ .x = down_from_mx8_s4_threads }, .shared = down_from_mx8_s4_smem }, stream, &b, priority);
+            return;
+        }
+        if (h_isc != 0) {
+            // V17-B4 zero-H_MX8 direct L2-hot H_I8 1-CTA K128 down (HALF TMA bytes, 20 CTAs 1.000 wave, 0 H_MX8 buffer!).
+            const h_i8_s = h + r0 * wt.wide;
+            const h_isc_s = h_isc + r0 * (wt.wide / 32) * 2;
+            const use_bm64 = tiles128 >= 8 and t.down_i8_64_1c_rinv != null;
+            const box_rows: u32 = if (use_bm64) 64 else 32;
+            const map_i8 = try streamsMapI8Box(t.enc, h_i8_s, m, box_rows);
+            var bi: cuda.Args = .{};
+            for ([_]u64{ h_isc_s, rinv, scale, wd, act, inj_out_s }) |v| bi.add(v);
+            bi.add(@as(c_int, @intCast(m)));
+            bi.add(@as(c_int, @intCast(n_down)));
+            bi.add(map_i8);
+            if (use_bm64) {
+                try launchHcKernel(t.down_i8_64_1c_rinv.?, .{ .grid = .{ .x = @intCast(tiles128 * 2) }, .block = .{ .x = down_mx8_64_1c_threads }, .shared = down_mx8_64_1c_smem }, stream, &bi, priority);
+            } else {
+                try launchHcKernel(t.down_i8_32_1c_rinv.?, .{ .grid = .{ .x = @intCast(tiles128 * 4) }, .block = .{ .x = down_mx8_32_1c_threads }, .shared = down_mx8_32_1c_smem }, stream, &bi, priority);
+            }
             return;
         }
         var b: cuda.Args = .{};
@@ -1705,11 +2199,12 @@ pub const ThorHc = struct {
         }
     }
 
-    fn launchUpmixRinvQuant(
+    fn launchUpmixRinvQuantI8(
         t: ThorHc,
         stream: cuda.Stream,
         wu: u64,
         h: u64,
+        h_isc: u64,
         rinv: u64,
         scale: u64,
         mixed: u64,
@@ -1720,6 +2215,75 @@ pub const ThorHc = struct {
         m: usize,
         priority: c_int,
     ) !void {
+        const tiles128: usize = (m + 127) / 128;
+        const h_i8_s = h + r0 * wt.wide;
+        const h_isc_s = h_isc + r0 * (wt.wide / 32) * 2;
+        const mixed_s = if (mixed != 0) mixed + r0 * wt.dims * 2 else 0;
+        const xsm_s = if (xsm != 0) xsm + r0 * (wt.dims / 32) * 4 else 0;
+        const map_i8 = try streamsMapI8(t.enc, h_i8_s, m);
+        const grid_u256: u32 = @intCast(tiles128 * (wt.dims / db4));
+        if (qout.mode != .bf16 and qout.out_q != 0 and qout.out_sf != 0) {
+            const q_s = qout.out_q + qStripOffsetBytes(r0, qout.mode);
+            const sf_s = qout.out_sf + sfStripOffsetBytes(r0, qout.mode);
+            var u: cuda.Args = .{};
+            switch (qout.mode) {
+                .rht4 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(qout.act_gs);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map_i8);
+                    try launchHcKernel(t.upmix_256_rht4_i8.?, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
+                    return;
+                },
+                .dual_rht4 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, mixed_s, xsm_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(qout.act_gs);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map_i8);
+                    try launchHcKernel(t.upmix_256_dual_rht4_i8.?, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
+                    return;
+                },
+                .mx8 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map_i8);
+                    try launchHcKernel(t.upmix_256_mx8_i8.?, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
+                    return;
+                },
+                .dual_mx8 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, mixed_s, xsm_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map_i8);
+                    try launchHcKernel(t.upmix_256_dual_mx8_i8.?, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
+                    return;
+                },
+                .bf16 => {},
+            }
+        }
+        var u: cuda.Args = .{};
+        for ([_]u64{ act, wu, rinv, scale, h_isc_s, mixed_s, xsm_s }) |v| u.add(v);
+        u.add(@as(c_int, @intCast(m)));
+        u.add(map_i8);
+        try launchHcKernel(t.upmix_256_i8.?, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
+    }
+
+    fn launchUpmixRinvQuant(
+        t: ThorHc,
+        stream: cuda.Stream,
+        wu: u64,
+        h: u64,
+        h_isc: u64,
+        rinv: u64,
+        scale: u64,
+        mixed: u64,
+        xsm: u64,
+        qout: QuantOut,
+        act: u64,
+        r0: usize,
+        m: usize,
+        priority: c_int,
+    ) !void {
+        if (h_isc != 0) return t.launchUpmixRinvQuantI8(stream, wu, h, h_isc, rinv, scale, mixed, xsm, qout, act, r0, m, priority);
         const tiles128: usize = (m + 127) / 128;
         const h_s = h + r0 * wt.wide * 2;
         const mixed_s = if (mixed != 0) mixed + r0 * wt.dims * 2 else 0;
@@ -1781,6 +2345,7 @@ pub const ThorHc = struct {
         wd: u64,
         wu: u64,
         h: u64,
+        h_isc: u64,
         rinv: u64,
         scale: u64,
         h_mx8: u64,
@@ -1797,8 +2362,8 @@ pub const ThorHc = struct {
         m: usize,
         priority: c_int,
     ) !void {
-        try t.launchDownRinv(stream, wd, h, rinv, scale, h_mx8, h_sf, use_mx8, is_attn, n_down, inj_out, act, r0, m, priority);
-        try t.launchUpmixRinvQuant(stream, wu, h, rinv, scale, mixed, xsm, qout, act, r0, m, priority);
+        try t.launchDownRinv(stream, wd, h, h_isc, rinv, scale, h_mx8, h_sf, use_mx8, is_attn, n_down, inj_out, act, r0, m, priority);
+        try t.launchUpmixRinvQuant(stream, wu, h, h_isc, rinv, scale, mixed, xsm, qout, act, r0, m, priority);
     }
 
     /// V16.1 L2-fit decoupled `ev_down` 3-slot ring overlap (`TF_THOR_V161_HC_L2FIT=1`).
@@ -1813,6 +2378,7 @@ pub const ThorHc = struct {
         stream: cuda.Stream,
         wb: WbMode,
         h: u64,
+        h_isc: u64,
         scale: u64,
         wd: u64,
         wu: u64,
@@ -1853,13 +2419,13 @@ pub const ThorHc = struct {
             const slot = v161RingSlot(s);
             const mx8_idx = v161Mx8Slot(s);
             if (v161DownWaitSlot(s)) |wait_slot| try stream.wait(ev_down[wait_slot]);
-            try t.launchWbRinv(stream, wb, h, rinv_buf[slot], scale, h_mx8_buf[mx8_idx], h_sf_buf[mx8_idx], r0, m, use_mx8);
+            try t.launchWbRinv(stream, wb, h, h_isc, rinv_buf[slot], scale, h_mx8_buf[mx8_idx], h_sf_buf[mx8_idx], r0, m, use_mx8);
             const wb_ev = st.evWb(slot);
             try wb_ev.record(stream);
             try hc_stream.wait(wb_ev);
-            try t.launchDownRinv(hc_stream, wd, h, rinv_buf[slot], scale, h_mx8_buf[mx8_idx], h_sf_buf[mx8_idx], use_mx8, isAttnHc(wb), n_down, inj_out, act_base, r0, m, st.hc_priority);
+            try t.launchDownRinv(hc_stream, wd, h, h_isc, rinv_buf[slot], scale, h_mx8_buf[mx8_idx], h_sf_buf[mx8_idx], use_mx8, isAttnHc(wb), n_down, inj_out, act_base, r0, m, st.hc_priority);
             if (s + 2 < n_strips) try ev_down[slot].record(hc_stream);
-            try t.launchUpmixRinvQuant(hc_stream, wu, h, rinv_buf[slot], scale, mixed, xsm, qout, act_base, r0, m, st.hc_priority);
+            try t.launchUpmixRinvQuant(hc_stream, wu, h, h_isc, rinv_buf[slot], scale, mixed, xsm, qout, act_base, r0, m, st.hc_priority);
         }
         try st.ev_end.record(hc_stream);
         try stream.wait(st.ev_end);
@@ -1871,6 +2437,7 @@ pub const ThorHc = struct {
         stream: cuda.Stream,
         wb: WbMode,
         h: u64,
+        h_isc: u64,
         scale: u64,
         wd: u64,
         wu: u64,
@@ -1885,7 +2452,7 @@ pub const ThorHc = struct {
         step: usize,
     ) !void {
         if (t.v161_l2fit) {
-            return t.runTwoStreamL2FitBody(st, stream, wb, h, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, mx8_base, rows, step);
+            return t.runTwoStreamL2FitBody(st, stream, wb, h, h_isc, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, mx8_base, rows, step);
         }
         const hc_stream = st.hc_stream;
         const act_slot_bytes = actBytes(step);
@@ -1909,10 +2476,10 @@ pub const ThorHc = struct {
             const buf = s & 1;
             // Wait until hc_stream finishes strip (s - 2) before reusing rinv_buf[buf] + h_mx8_buf[buf]/h_sf_buf[buf] (<= 2 strips in L2).
             if (s >= 2) try stream.wait(st.ev_hc[buf]);
-            try t.launchWbRinv(stream, wb, h, rinv_buf[buf], scale, h_mx8_buf[buf], h_sf_buf[buf], r0, m, use_mx8);
+            try t.launchWbRinv(stream, wb, h, h_isc, rinv_buf[buf], scale, h_mx8_buf[buf], h_sf_buf[buf], r0, m, use_mx8);
             try st.ev_wb[buf].record(stream);
             try hc_stream.wait(st.ev_wb[buf]);
-            try t.launchDownUpmixRinvQuant(hc_stream, wd, wu, h, rinv_buf[buf], scale, h_mx8_buf[buf], h_sf_buf[buf], use_mx8, isAttnHc(wb), n_down, inj_out, mixed, xsm, qout, act_buf[buf], r0, m, st.hc_priority);
+            try t.launchDownUpmixRinvQuant(hc_stream, wd, wu, h, h_isc, rinv_buf[buf], scale, h_mx8_buf[buf], h_sf_buf[buf], use_mx8, isAttnHc(wb), n_down, inj_out, mixed, xsm, qout, act_buf[buf], r0, m, st.hc_priority);
             try st.ev_hc[buf].record(hc_stream);
         }
         try st.ev_end.record(hc_stream);
@@ -1943,14 +2510,23 @@ pub const ThorHc = struct {
         const wu = try t.resolveWeight(stream, up, true, wt.wide, false, wu_fallback);
         const weights_cached = (wd != wd_fallback and wu != wu_fallback);
         const act_base = if (weights_cached) scratch else (wu_fallback + up_tile_bytes);
-        const step = effectiveStripForWb(t.pingpong_rows, t.v163_attn_strip, wb);
-        const is_attn = isAttnHc(wb);
         const st = t.state.?;
+        const use_i8 = st.i8_h_rows > 0;
+        if (use_i8 and (st.i8_h_rows != rows or !t.wbSupportsI8(wb))) return error.UnexpectedTensor;
+        const h_isc: u64 = if (use_i8) h + i8ScaleOffsetBytes(st.i8_h_rows) else 0;
+        const is_attn = isAttnHc(wb);
+        const use_1read = v17OneReadApplies(t.v17_hc_1read, is_attn);
+        const step = if ((use_1read or use_i8) and t.v17_hc_strip > 0)
+            t.v17_hc_strip
+        else
+            effectiveStripForWb(t.pingpong_rows, t.v163_attn_strip, wb);
         const is_moe_bf16 = switch (wb) {
             .moe_sum => |ms| ms.moe_bf16,
             else => false,
         };
-        const mx8_base: u64 = if (t.v15_wb_mx8 and !is_moe_bf16) (st.ensureMx8Buf(step) orelse 0) else 0;
+        const can_moe_bf16_mx8 = t.wb_moe_sum_bf16_rinv_mx8 != null and t.wb_moe_sum_bf16_shbf16_rinv_mx8 != null;
+        const want_mx8 = (use_1read and (!is_moe_bf16 or can_moe_bf16_mx8)) or (t.v15_wb_mx8 and !is_moe_bf16 and !use_i8);
+        const mx8_base: u64 = if (want_mx8) (st.ensureMx8Buf(step) orelse 0) else 0;
         const use_mx8 = (mx8_base != 0);
         const h_mx8_0: u64 = mx8_base;
         const h_sf_0: u64 = if (use_mx8) mx8_base + mx8SlotBytes(step) else 0;
@@ -1958,8 +2534,8 @@ pub const ThorHc = struct {
         // Single strip (rows <= step): run directly on `stream` with zero cross-stream event overhead.
         if (rows <= step) {
             const rinv0 = act_base + actBytes(rows);
-            try t.launchWbRinv(stream, wb, h, rinv0, scale, h_mx8_0, h_sf_0, 0, rows, use_mx8);
-            try t.launchDownUpmixRinvQuant(stream, wd, wu, h, rinv0, scale, h_mx8_0, h_sf_0, use_mx8, is_attn, n_down, inj_out, mixed, xsm, qout, act_base, 0, rows, 0);
+            try t.launchWbRinv(stream, wb, h, h_isc, rinv0, scale, h_mx8_0, h_sf_0, 0, rows, use_mx8);
+            try t.launchDownUpmixRinvQuant(stream, wd, wu, h, h_isc, rinv0, scale, h_mx8_0, h_sf_0, use_mx8, is_attn, n_down, inj_out, mixed, xsm, qout, act_base, 0, rows, 0);
             return;
         }
 
@@ -1975,15 +2551,15 @@ pub const ThorHc = struct {
             var r0: usize = 0;
             while (r0 < rows) {
                 const m = @min(step, rows - r0);
-                try t.launchWbRinv(stream, wb, h, rinv0, scale, h_mx8_0, h_sf_0, r0, m, use_mx8);
-                try t.launchDownUpmixRinvQuant(stream, wd, wu, h, rinv0, scale, h_mx8_0, h_sf_0, use_mx8, is_attn, n_down, inj_out, mixed, xsm, qout, act_base, r0, m, 0);
+                try t.launchWbRinv(stream, wb, h, h_isc, rinv0, scale, h_mx8_0, h_sf_0, r0, m, use_mx8);
+                try t.launchDownUpmixRinvQuant(stream, wd, wu, h, h_isc, rinv0, scale, h_mx8_0, h_sf_0, use_mx8, is_attn, n_down, inj_out, mixed, xsm, qout, act_base, r0, m, 0);
                 r0 += m;
             }
             return;
         }
 
         if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
-            const down_tag = graphDownTag(t.v162_hc_down_fast, t.v163_down_bm64, t.v163_wb_reg48);
+            const down_tag = graphDownTagV17(t.v162_hc_down_fast, t.v163_down_bm64, t.v163_wb_reg48, t.v17_hc_discard_l2, use_1read, use_i8);
             const key = GraphKey.makeWithDown(stream, wb, t.lean, qout, use_mx8, t.v161_l2fit, down_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, step);
             if (st.graphs.get(key)) |exec| {
                 try exec.launchOn(stream);
@@ -2003,7 +2579,7 @@ pub const ThorHc = struct {
                         tmp.deinit();
                     } else |_| {}
                 };
-                try t.runTwoStreamBody(st, stream, wb, h, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, mx8_base, rows, step);
+                try t.runTwoStreamBody(st, stream, wb, h, h_isc, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, mx8_base, rows, step);
                 var g = try cuda.graph.endCapture(stream);
                 ended = true;
                 defer g.deinit();
@@ -2017,7 +2593,7 @@ pub const ThorHc = struct {
             } else |_| {}
         }
 
-        try t.runTwoStreamBody(st, stream, wb, h, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, mx8_base, rows, step);
+        try t.runTwoStreamBody(st, stream, wb, h, h_isc, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, mx8_base, rows, step);
     }
 
     /// M1-v2 direct-RINV L2-resident strip pipeline (`GRAPH2 S=640 M64_S2+U256`, -134.9 ms / 1.16x 40L MoE16, 0 diffs).
@@ -2563,4 +3139,48 @@ test "V16.3 L3 HC BM64 1-CTA K128 down, asymmetric S_attn=1280, split-wave wb_mo
     try t.expect(!std.meta.eql(k_v162_attn, k_v163_attn));
     try t.expect(!std.meta.eql(k_v162_moe, k_v163_moe));
     try t.expect(!std.meta.eql(k_v163_attn, k_v163_moe));
+}
+
+test "V17-B2/B3/B4 HC discard.global.L2, 1-read direct-MXFP8, and Tier-2 PF_I8_H layout & GraphKey separation" {
+    const t = std.testing;
+    // OFF invariance: all V17 bits clear when flags are false.
+    const base_tag = graphDownTag(true, .both, true);
+    try t.expectEqual(base_tag, graphDownTagV17(true, .both, true, false, false, false));
+    // Bit separation across V17 flags (disc=16, 1read=32, i8=64).
+    const t_disc = graphDownTagV17(true, .both, true, true, false, false);
+    const t_1r = graphDownTagV17(true, .both, true, true, true, false);
+    const t_i8 = graphDownTagV17(true, .both, true, true, true, true);
+    try t.expect(t_disc != base_tag);
+    try t.expect(t_1r != t_disc);
+    try t.expect(t_i8 != t_1r);
+    try t.expectEqual(@as(u8, 64), t_i8 ^ t_1r);
+
+    // V17OneReadMode parsing & selective attn/moe gating.
+    try t.expectEqual(V17OneReadMode.off, v17OneReadModeFrom(null));
+    try t.expectEqual(V17OneReadMode.off, v17OneReadModeFrom("0"));
+    try t.expectEqual(V17OneReadMode.both, v17OneReadModeFrom("1"));
+    try t.expectEqual(V17OneReadMode.both, v17OneReadModeFrom("both"));
+    try t.expectEqual(V17OneReadMode.attn, v17OneReadModeFrom("attn"));
+    try t.expectEqual(V17OneReadMode.moe, v17OneReadModeFrom("moe"));
+    try t.expect(!v17OneReadApplies(.off, true) and !v17OneReadApplies(.off, false));
+    try t.expect(v17OneReadApplies(.both, true) and v17OneReadApplies(.both, false));
+    try t.expect(v17OneReadApplies(.attn, true) and !v17OneReadApplies(.attn, false));
+    try t.expect(!v17OneReadApplies(.moe, true) and v17OneReadApplies(.moe, false));
+
+    // Strip override parsing & alignment clamping.
+    try t.expectEqual(@as(usize, 0), v17HcStripFrom(null));
+    try t.expectEqual(@as(usize, 0), v17HcStripFrom("0"));
+    try t.expectEqual(@as(usize, 512), v17HcStripFrom("512"));
+    try t.expectEqual(@as(usize, 640), v17HcStripFrom("640"));
+    try t.expectEqual(@as(usize, 1280), v17HcStripFrom("1280"));
+    try t.expectEqual(@as(usize, 256), v17HcStripFrom("128"));
+
+    // Tier-2 I8/32 H in-place storage fits strictly inside existing BF16 `s.h` (`rows * 16384 B`) with 256B scale alignment.
+    for ([_]usize{ 256, 640, 1024, 32767, 32768 }) |rows| {
+        const sc_off = i8ScaleOffsetBytes(rows);
+        const tot = i8TotalBytes(rows);
+        try t.expectEqual(@as(usize, 0), sc_off % 256);
+        try t.expect(sc_off >= rows * wt.wide);
+        try t.expect(tot < rows * wt.wide * 2);
+    }
 }
