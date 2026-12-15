@@ -159,6 +159,13 @@ pub const pingpong_env = "TF_THOR_GDN_PINGPONG";
 pub const s_fp16_env = "TF_THOR_GDN_S_FP16";
 pub const tf32_1term_env = "TF_THOR_GDN_TF32_1TERM";
 pub const skip_xs_env = "TF_THOR_GDN_SKIP_XS";
+pub const v17_gdn_20sm_env = "TF_THOR_V17_GDN_20SM";
+pub const v17_gdn_strip_p_env = "TF_THOR_V17_GDN_STRIP_P";
+pub const v17_gdn_strip_p_rows_env = "TF_THOR_V17_GDN_STRIP_P_ROWS";
+pub const v17_gdn_strip_p_discard_env = "TF_THOR_V17_GDN_STRIP_P_DISCARD";
+pub const v17_gdn_strip_chunks_env = "TF_THOR_V17_GDN_STRIP_CHUNKS";
+/// Default S=512 L2-resident macro-strip height for Combiner `in_proj -> GDN` strip loop (512 * 12352 * 2 B = 12.06 MiB << 32 MiB L2).
+pub const v17_strip_p_default_rows: usize = 512;
 pub const capability = 110;
 /// Four chain warps (a thread a state row) and eight prep warps.
 pub const threads = 384;
@@ -339,6 +346,31 @@ pub fn qkBytes(rows: usize) usize {
     return 2 * gdn.nk * rows * gdn.dk * 2;
 }
 
+/// V17 20/20-SM / Bank-Free Interleaved GDN mode (default 0 = untouched V16.6):
+///   1 = V17 interleaved bank-free persistent MX8 (bit-exact +0.000000 dNLL, early hv0 full0, 0 bank conflicts, -20+ ms!)
+///   2 = 20/20-SM macro-strip MX8 (c=8 -> 128-CTA Prep + 32-CTA 2-CTA/SM Scan, -11 ms)
+pub fn v17Gdn20SmMode(v: ?[]const u8) u8 {
+    const s = v orelse return 0;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+    if (std.mem.eql(u8, s, "2")) return 2;
+    return 0;
+}
+
+/// V17 S=512 L2 macro-strip P & `discard.global.L2` on consumed P lines (default off).
+pub fn v17GdnStripPWanted(v: ?[]const u8) bool {
+    const s = v orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+/// Resolved strip height for Combiner `in_proj -> GDN` L2 strip pipeline (0 when TF_THOR_V17_GDN_STRIP_P=0).
+pub fn v17StripPRowsFromEnv(strip_p_v: ?[]const u8, rows_v: ?[]const u8) usize {
+    if (!v17GdnStripPWanted(strip_p_v)) return 0;
+    const s = rows_v orelse return v17_strip_p_default_rows;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return v17_strip_p_default_rows;
+    const clamped = std.math.clamp(parsed, 128, 2048);
+    return (clamped / 128) * 128;
+}
+
 fn envSlice(name: [*:0]const u8) ?[]const u8 {
     return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
 }
@@ -366,6 +398,34 @@ fn launchStripScan(sc_fn: cuda.Function, stream: cuda.Stream, in: fused.In, st_i
     try cuda.launch.launch(sc_fn, .{ .grid = .{ .x = gdn.nv }, .block = .{ .x = strip_scan_threads }, .shared = strip_scan_smem }, stream, &a);
 }
 
+fn launchStripScanMx8(
+    sc_fn: cuda.Function,
+    stream: cuda.Stream,
+    in: fused.In,
+    st_in: u64,
+    r: c_int,
+    c0: usize,
+    sc: usize,
+    out_q: u64,
+    out_sf: u64,
+    buf_ptr: u64,
+    g63_ptr: u64,
+    out_row_off: usize,
+    pad_total_rows: c_int,
+) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ in.proj, st_in, in.state_out }) |v| a.add(v);
+    a.add(r);
+    a.add(@as(c_int, @intCast(c0)));
+    a.add(@as(c_int, @intCast(sc)));
+    a.add(in.norm);
+    a.add(eps);
+    for ([_]u64{ out_q, out_sf, buf_ptr, g63_ptr }) |v| a.add(v);
+    a.add(@as(c_int, @intCast(out_row_off)));
+    a.add(pad_total_rows);
+    try cuda.launch.launch(sc_fn, .{ .grid = .{ .x = gdn.nv }, .block = .{ .x = strip_scan_threads }, .shared = strip_scan_smem }, stream, &a);
+}
+
 pub const ThorGdn = struct {
     mod: cuda.Module,
     f: cuda.Function,
@@ -387,6 +447,12 @@ pub const ThorGdn = struct {
     ev_scan: [2]?cuda.Event = .{ null, null },
     strip_chunks: usize = strip_default_chunks,
     skip_xs: bool = false,
+    v17_20sm_mode: u8 = 0,
+    v17_strip_p: bool = false,
+    v17_strip_p_rows: usize = 0,
+    v17_persist_mx8_discardp: ?cuda.Function = null,
+    v17_strip_prep_mx8: ?cuda.Function = null,
+    v17_strip_scan_mx8: ?cuda.Function = null,
 
     /// The kernel on compute capability 11.0 unless TF_THOR_GDN=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorGdn {
@@ -500,6 +566,64 @@ pub const ThorGdn = struct {
                 } else |_| {}
             } else |_| {}
         }
+        const v17_20sm_mode = v17Gdn20SmMode(envSlice(v17_gdn_20sm_env));
+        const v17_strip_p = v17GdnStripPWanted(envSlice(v17_gdn_strip_p_env));
+        const v17_strip_p_discard = v17_strip_p and v17GdnStripPWanted(envSlice(v17_gdn_strip_p_discard_env));
+        const v17_strip_p_rows = v17StripPRowsFromEnv(envSlice(v17_gdn_strip_p_env), envSlice(v17_gdn_strip_p_rows_env));
+        const v17_chunks: usize = if (envSlice(v17_gdn_strip_chunks_env)) |cs|
+            std.math.clamp(std.fmt.parseInt(usize, cs, 10) catch 8, 1, strip_max_chunks)
+        else
+            8;
+        const eff_chunks: usize = if (v17_20sm_mode == 2) (if (strip_buf != null) @min(v17_chunks, chunks) else v17_chunks) else chunks;
+        var v17_persist_mx8_discardp: ?cuda.Function = null;
+        var v17_strip_prep_mx8: ?cuda.Function = null;
+        var v17_strip_scan_mx8: ?cuda.Function = null;
+        if (gdn.nv == 32 and v13_pol.persist and !v15_2cta_on and (v17_20sm_mode != 0 or v17_strip_p_discard)) {
+            if (v17_20sm_mode == 2) {
+                const prep_sym: [:0]const u8 = if (v17_strip_p_discard)
+                    "tf_thor_gdn_v17_strip_prep_tf1_discardp"
+                else
+                    "tf_thor_gdn_wy_prep_strip_v32_tf1";
+                const scan_sym: [:0]const u8 = if (v17_strip_p_discard)
+                    "tf_thor_gdn_v17_strip_scan_mx8_discardp"
+                else
+                    "tf_thor_gdn_v17_strip_scan_mx8";
+                if (mod.function(prep_sym)) |sp17| {
+                    if (mod.function(scan_sym)) |sc17| {
+                        try sp17.allowDynamicShared(strip_prep_smem);
+                        try sp17.setAttribute(.preferred_shared_memory_carveout, 100);
+                        try sc17.allowDynamicShared(strip_scan_smem);
+                        try sc17.setAttribute(.preferred_shared_memory_carveout, 100);
+                        if (strip_buf == null) {
+                            strip_buf = try cuda.DeviceBuffer.alloc(d, stripScratchBytes(eff_chunks, false));
+                        }
+                        v17_strip_prep_mx8 = sp17;
+                        v17_strip_scan_mx8 = sc17;
+                    } else |_| {}
+                } else |_| {}
+            }
+            if (v17_20sm_mode == 1) {
+                if (mod.function("tf_thor_gdn_v17_persist_fasttu")) |fp17| {
+                    try fp17.allowDynamicShared(persist_smem);
+                    try fp17.setAttribute(.preferred_shared_memory_carveout, 100);
+                    persist = fp17;
+                } else |_| {}
+                if (!v17_strip_p_discard) {
+                    if (mod.function("tf_thor_gdn_v17_persist_mx8_fasttu")) |fm17| {
+                        try fm17.allowDynamicShared(persist_smem);
+                        try fm17.setAttribute(.preferred_shared_memory_carveout, 100);
+                        persist_mx8 = fm17;
+                    } else |_| {}
+                }
+            }
+            if (v17_strip_p_discard and v17_strip_scan_mx8 == null) {
+                if (mod.function("tf_thor_gdn_v17_persist_mx8_fasttu_discardp")) |fmd| {
+                    try fmd.allowDynamicShared(persist_smem);
+                    try fmd.setAttribute(.preferred_shared_memory_carveout, 100);
+                    v17_persist_mx8_discardp = fmd;
+                } else |_| {}
+            }
+        }
         const cuts_on = cutsWanted(envSlice(cuts_env));
         return .{
             .mod = mod,
@@ -520,8 +644,14 @@ pub const ThorGdn = struct {
             .ev_start = ev_start,
             .ev_prep = ev_prep,
             .ev_scan = ev_scan,
-            .strip_chunks = chunks,
+            .strip_chunks = eff_chunks,
             .skip_xs = skip_xs,
+            .v17_20sm_mode = v17_20sm_mode,
+            .v17_strip_p = v17_strip_p,
+            .v17_strip_p_rows = v17_strip_p_rows,
+            .v17_persist_mx8_discardp = v17_persist_mx8_discardp,
+            .v17_strip_prep_mx8 = v17_strip_prep_mx8,
+            .v17_strip_scan_mx8 = v17_strip_scan_mx8,
         };
     }
 
@@ -536,21 +666,86 @@ pub const ThorGdn = struct {
 
     /// True when a fused 32-elem MXFP8 output epilogue kernel is loaded (zero BF16 gout round-trip).
     pub fn supportsMx8(t: ThorGdn) bool {
-        return t.persist_mx8 != null;
+        return t.persist_mx8 != null or t.v17_persist_mx8_discardp != null or
+            (t.v17_strip_prep_mx8 != null and t.v17_strip_scan_mx8 != null and t.strip_buf != null);
     }
 
-    /// Fused MXFP8 GDN dispatch (V13-F2 persistent 16-CTA).
-    pub fn launchMx8(t: ThorGdn, stream: cuda.Stream, in: fused.In, rows: usize, out_q: u64, out_sf: u64) !void {
+    /// Combiner hook: target L2-resident macro-strip height (default 512 rows = 12.06 MiB P_strip << 32 MiB L2)
+    /// when `TF_THOR_V17_GDN_STRIP_P=1`, or 0 when disabled.
+    pub fn v17StripPRows(t: ThorGdn) usize {
+        return t.v17_strip_p_rows;
+    }
+
+    fn launchMx8At(
+        t: ThorGdn,
+        stream: cuda.Stream,
+        in: fused.In,
+        rows: usize,
+        out_q: u64,
+        out_sf: u64,
+        out_row_off: usize,
+        pad_total_rows: c_int,
+    ) !void {
         const r: c_int = @intCast(rows);
+        if (t.v17_strip_prep_mx8) |sp| if (t.v17_strip_scan_mx8) |sc| if (t.strip_buf) |sb| {
+            const nc = (rows + 63) / 64;
+            const g63_off = t.strip_chunks * strip_nv * strip_slot_bytes;
+            var c0: usize = 0;
+            while (c0 < nc) : (c0 += t.strip_chunks) {
+                const cur_sc: usize = @min(t.strip_chunks, nc - c0);
+                try launchStripPrep(sp, stream, in, r, c0, cur_sc, sb.ptr, sb.ptr + g63_off);
+                const st_in: u64 = if (c0 == 0) in.state else in.state_out;
+                const eff_pad: c_int = if (c0 + cur_sc >= nc) pad_total_rows else 0;
+                try launchStripScanMx8(sc, stream, in, st_in, r, c0, cur_sc, out_q, out_sf, sb.ptr, sb.ptr + g63_off, out_row_off, eff_pad);
+            }
+            return;
+        };
+        if (t.v17_persist_mx8_discardp) |fmd| {
+            var a: cuda.Args = .{};
+            for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, in.state, in.state_out }) |v| a.add(v);
+            a.add(r);
+            a.add(in.norm);
+            a.add(eps);
+            a.add(out_q);
+            a.add(out_sf);
+            a.add(@as(c_int, @intCast(out_row_off)));
+            a.add(pad_total_rows);
+            try cuda.launch.launch(fmd, .{ .grid = .{ .x = t.persist_grid }, .block = .{ .x = t.persist_block }, .shared = t.persist_shared }, stream, &a);
+            return;
+        }
         const fm = t.persist_mx8 orelse return error.MissingThorGdnMx8;
+        const sf_row_stride: usize = gdn.value_dim / 32;
         var a: cuda.Args = .{};
         for ([_]u64{ in.proj, in.conv, in.cw, in.a_log, in.dt, in.state, in.state_out }) |v| a.add(v);
         a.add(r);
         a.add(in.norm);
         a.add(eps);
-        a.add(out_q);
-        a.add(out_sf);
+        a.add(out_q + out_row_off * gdn.value_dim);
+        a.add(out_sf + out_row_off * sf_row_stride);
         try cuda.launch.launch(fm, .{ .grid = .{ .x = t.persist_grid }, .block = .{ .x = t.persist_block }, .shared = t.persist_shared }, stream, &a);
+    }
+
+    /// Fused MXFP8 GDN dispatch (V13-F2 persistent 16-CTA, or V17 20/20-SM / L2-discard P when opted in).
+    pub fn launchMx8(t: ThorGdn, stream: cuda.Stream, in: fused.In, rows: usize, out_q: u64, out_sf: u64) !void {
+        return t.launchMx8At(stream, in, rows, out_q, out_sf, 0, -1);
+    }
+
+    /// Combiner hook for L2-resident S=512 `in_proj -> GDN` macro-strip pipeline (`TF_THOR_V17_GDN_STRIP_P=1`):
+    /// consumes a strip of `strip_rows` in `in.proj` (128B aligned), discards dead P lines from L2 immediately on read,
+    /// and writes directly into full `(out_q, out_sf)` at 128-row-aligned `out_row_off` (padding `out_sf` only on the final strip).
+    pub fn launchMx8Strip(
+        t: ThorGdn,
+        stream: cuda.Stream,
+        in: fused.In,
+        strip_rows: usize,
+        out_row_off: usize,
+        total_rows: usize,
+        out_q: u64,
+        out_sf: u64,
+    ) !void {
+        if ((out_row_off & 127) != 0) return error.UnexpectedTensor;
+        const pad_total: c_int = if (out_row_off + strip_rows >= total_rows) @intCast(total_rows) else 0;
+        return t.launchMx8At(stream, in, strip_rows, out_q, out_sf, out_row_off, pad_total);
     }
 
     /// fn_gdn_fused's launch (cuda_gdn_fused.launch) on tcgen05: out and xs, the state from in.state to in.state_out;
