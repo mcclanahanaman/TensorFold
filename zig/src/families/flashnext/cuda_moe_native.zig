@@ -114,6 +114,15 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
             }
         }
     }
+    const shared_split = @import("cuda_shared_split.zig");
+    const prompt_side: ?shared_split.PromptSide = if (side == null and owned.format == .nvfp4 and self.k.thor != null)
+        try shared_split.forkPrompt(self, native, n)
+    else
+        null;
+    var prompt_side_joined = false;
+    errdefer if (prompt_side) |ps| if (!prompt_side_joined) {
+        self.stream.wait(ps.side.join) catch {};
+    };
     switch (owned.format) {
         .nvfp4 => {
             const view = owned.view();
@@ -136,7 +145,14 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
                         const clear_bytes = n * dims * (if (moe_bf16) @as(usize, 2) else 4);
                         try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.moe_f32, 0, clear_bytes, self.stream.handle), "cuMemsetD8Async");
                     }
-                    if (use_v12) {
+                    const fold_shared = use_v12 and moe_bf16 and thor_pass.wantsMoeFusedSumL2PairV17(self) and
+                        prompt_side != null and prompt_side.?.sh_bf16 and shared_split.v17DeferFoldEnabled();
+                    if (fold_shared) {
+                        try self.k.thor.?.runW4A4SumV12ModeFold(self.stream, s.mixed, view, plan, s.moe_act, s.wts, s.moe_f32, n, s.slots, items, skip, prequantized, moe_bf16, s.shared_out, prompt_side.?.side.join);
+                        prompt_side_joined = true;
+                        self.shared_direct = false;
+                        thor_pass.setSharedBf16(self, false);
+                    } else if (use_v12) {
                         try self.k.thor.?.runW4A4SumV12Mode(self.stream, s.mixed, view, plan, s.moe_act, s.wts, s.moe_f32, n, s.slots, items, skip, prequantized, moe_bf16);
                     } else {
                         try self.k.thor.?.runW4A4Sum(self.stream, s.mixed, view, plan, s.moe_act, s.wts, s.moe_f32, n, s.slots, items, skip);
@@ -174,7 +190,16 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
         .fp8g => try fp8(self.k, self.stream, s.picks, s.mixed, owned.view(), plan, pairs, n, s.y, s.moe_act, s.slots),
         else => return error.UnsupportedQuantization,
     }
-    if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
+    if (side != null) {
+        try shared.join(self, side, native, n);
+    } else if (prompt_side) |ps| {
+        if (!prompt_side_joined) {
+            try self.stream.wait(ps.side.join);
+            prompt_side_joined = true;
+        }
+    } else {
+        try shared_split.run(self, native, n);
+    }
     if (native.world != 1) {
         const collective = self.m.collective orelse return error.TensorParallelUnavailable;
         if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);

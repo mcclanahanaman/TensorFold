@@ -16,6 +16,7 @@ const driver_ = @import("driver.zig");
 const Function = module.Function;
 const Module = module.Module;
 const Stream = stream_.Stream;
+const Event = stream_.Event;
 
 pub const Thor = struct {
     mod: Module,
@@ -103,6 +104,26 @@ pub const Thor = struct {
     v162_l2sum_graph: bool = true,
     /// Lazy per-(stream, layer, ptrs, n) CUDA Graph cache for V16.2 L2SUM_DET (null when OFF; freed in `unload`).
     l2det_graphs: ?*L2DetGraphCache = null,
+    /// V17 MoE UP V2 toggle (`TF_THOR_V17_MOE_UP_V2=1`, default OFF): 0-SMEM inv_e4m3, 0-conflict epi/SFPROD, PROTO-1 L2 hints.
+    v17_up_v2_on: bool = false,
+    /// V17 UP V2 L2 evict_last row cap for X_q (`TF_THOR_V17_UP_XQ_KEEP_MB`, default 12 MiB; 0 = stream all X_q evict_first).
+    v17_up_xq_keep_mb: usize = v17_up_default_xq_keep_mb,
+    /// Opt-in V17 Zero-Y16 vectorized 128-bit REDG L2-striped MoE S2 (`TF_THOR_V17_L2_MOE_PAIR=1`, default OFF).
+    v17_l2_moe_pair_on: bool = false,
+    /// V17 L2 S2 reduction mode (`TF_THOR_V17_L2_MOE_MODE`: f16 | pair4_f16 | pair4_bf16 | f32).
+    v17_l2_moe_mode: V17L2Mode = .f16,
+    /// Optional explicit band count (`TF_THOR_V17_L2_MOE_BANDS`, 0 = auto target <= 16 MiB tile).
+    v17_l2_moe_bands: usize = 0,
+    /// Column-group count (`TF_THOR_V17_L2_MOE_CG`, 0 = mode default: f16=4, f32/pair4=8).
+    v17_l2_moe_cg: usize = 0,
+    /// Epoch loop order (`TF_THOR_V17_L2_MOE_ORDER=cg` for cg-outer; default band-outer).
+    v17_l2_moe_cg_outer: bool = false,
+    /// Graphed epoch loop for V17 L2Pair (`TF_THOR_V17_L2_MOE_GRAPH`, default true when opted in).
+    v17_l2_moe_graph: bool = true,
+    /// Optional persisting L2 pin on <=16 MiB accumulator tile (`TF_THOR_V17_L2_MOE_PIN`, default false: -8 ms faster & PROTO-1 clean).
+    v17_l2_moe_pin: bool = false,
+    /// Scoreboard-safe post-STG `discard.global.L2` inside S2/fold (`TF_THOR_V17_L2_DISCARD`, default true when L2_MOE_PAIR=1).
+    v17_l2_discard: bool = true,
 
     pub const Exp = struct { up: Function, down: Function, down16: Function };
     pub const B36 = struct { up: Function, down: Function, down16: Function };
@@ -135,6 +156,16 @@ pub const Thor = struct {
         f32_tile_to_bf16_zero_v161: ?Function = null,
         down_sum_l2det_v162: ?Function = null,
         i64_tile_to_bf16_zero_v162: ?Function = null,
+        up_v17: ?Function = null,
+        down_l2f16_v17: ?Function = null,
+        down_l2pair4_f16_v17: ?Function = null,
+        down_l2pair4_bf16_v17: ?Function = null,
+        down_l2f32_v17: ?Function = null,
+        fold_l2f16_v17: ?Function = null,
+        fold_l2pair4_f16_v17: ?Function = null,
+        fold_l2pair4_bf16_v17: ?Function = null,
+        fold_l2f32_v17: ?Function = null,
+        l2_discard_v17: ?Function = null,
     };
     pub const NativeDecode = struct {
         up16: Function,
@@ -245,6 +276,32 @@ pub const Thor = struct {
         bands: u8,
         tpu: u8,
         cg_outer: bool,
+        shared_bf16: u64 = 0,
+        is_v17: bool = false,
+        v17_mode: u8 = 0,
+        v17_discard: bool = false,
+    };
+
+    pub const V17L2Mode = enum(u8) {
+        f16 = 0,
+        pair4_f16 = 1,
+        pair4_bf16 = 2,
+        f32 = 3,
+
+        pub fn elemBytes(self: V17L2Mode) usize {
+            return switch (self) {
+                .f16 => 2,
+                .f32 => 4,
+                .pair4_f16, .pair4_bf16 => 8,
+            };
+        }
+
+        pub fn defaultCg(self: V17L2Mode) usize {
+            return switch (self) {
+                .f16 => 4,
+                .f32, .pair4_f16, .pair4_bf16 => 8,
+            };
+        }
     };
     pub const max_l2det_graphs: usize = 128;
     pub const L2DetGraphCache = struct {
@@ -291,6 +348,19 @@ pub const Thor = struct {
     pub const v162_l2sum_graph_env = "TF_THOR_V162_L2SUM_GRAPH";
     pub const v162_l2sum_default_bands: usize = 1;
     pub const v162_l2sum_default_cg: usize = 8;
+    pub const v17_moe_up_v2_env = "TF_THOR_V17_MOE_UP_V2";
+    pub const v17_up_xq_keep_mb_env = "TF_THOR_V17_UP_XQ_KEEP_MB";
+    pub const v17_up_default_xq_keep_mb: usize = 16;
+    pub const v17_l2_moe_pair_env = "TF_THOR_V17_L2_MOE_PAIR";
+    pub const v17_l2_moe_mode_env = "TF_THOR_V17_L2_MOE_MODE";
+    pub const v17_l2_moe_bands_env = "TF_THOR_V17_L2_MOE_BANDS";
+    pub const v17_l2_moe_cg_env = "TF_THOR_V17_L2_MOE_CG";
+    pub const v17_l2_moe_order_env = "TF_THOR_V17_L2_MOE_ORDER";
+    pub const v17_l2_moe_graph_env = "TF_THOR_V17_L2_MOE_GRAPH";
+    pub const v17_l2_moe_pin_env = "TF_THOR_V17_L2_MOE_PIN";
+    pub const v17_l2_discard_env = "TF_THOR_V17_L2_DISCARD";
+    pub const v17_l2_moe_default_cg: usize = 4;
+    pub const v17_l2_moe_target_tile_bytes: usize = @as(usize, 16) << 20;
     pub const v13_native_decode_env = "TF_THOR_V13_NATIVE_DECODE";
     pub const v13_l2_pin_env = "TF_THOR_V13_MOE_L2_PIN";
     pub const dn_bands_env = "TF_THOR_DN_BANDS";
@@ -758,13 +828,88 @@ pub const Thor = struct {
         };
     }
 
+    pub fn moeV17UpV2WantedFor(v: ?[]const u8) bool {
+        return moeV151OptInFor(v);
+    }
+
+    pub fn moeV17UpV2Wanted() bool {
+        const spec = if (std.c.getenv(v17_moe_up_v2_env)) |v| std.mem.span(v) else null;
+        return moeV17UpV2WantedFor(spec);
+    }
+
+    pub fn v17UpXqKeepMbFrom(v: ?[]const u8) usize {
+        const s = v orelse return v17_up_default_xq_keep_mb;
+        const mb = std.fmt.parseInt(usize, s, 10) catch return v17_up_default_xq_keep_mb;
+        return @min(@as(usize, 24), mb);
+    }
+
+    pub fn moeV17L2PairWantedFor(v: ?[]const u8) bool {
+        return moeV151OptInFor(v);
+    }
+
+    pub fn moeV17L2PairWanted() bool {
+        const spec = if (std.c.getenv(v17_l2_moe_pair_env)) |v| std.mem.span(v) else null;
+        return moeV17L2PairWantedFor(spec);
+    }
+
+    pub fn v17L2MoeBandsFrom(v: ?[]const u8) usize {
+        const s = v orelse return 0;
+        const parsed = std.fmt.parseInt(usize, s, 10) catch return 0;
+        return @min(@as(usize, 16), parsed);
+    }
+
+    pub fn v17L2MoeModeFrom(v: ?[]const u8) V17L2Mode {
+        const s = v orelse return .f16;
+        if (std.ascii.eqlIgnoreCase(s, "pair4_f16") or std.ascii.eqlIgnoreCase(s, "p4f16")) return .pair4_f16;
+        if (std.ascii.eqlIgnoreCase(s, "pair4_bf16") or std.ascii.eqlIgnoreCase(s, "pair4") or std.ascii.eqlIgnoreCase(s, "p4bf16")) return .pair4_bf16;
+        if (std.ascii.eqlIgnoreCase(s, "f32") or std.ascii.eqlIgnoreCase(s, "fp32")) return .f32;
+        return .f16;
+    }
+
+    pub fn v17L2MoeCgFrom(v: ?[]const u8) usize {
+        const s = v orelse return 0;
+        const parsed = std.fmt.parseInt(usize, s, 10) catch return 0;
+        if (parsed == 0) return 0;
+        return @max(@as(usize, 1), @min(@as(usize, 16), parsed));
+    }
+
+    /// Computes auto-scaled `(bands, num_cgs, tpu, max_band_rows, tile_bytes)` for V17-v2 vectorized 128-bit REDG
+    /// L2-striped MoE S2 (`f16`: 2B, `f32`: 4B, `pair4_*`: 8B), strictly bounded by `min(16 MiB, n*dims*2)` so the
+    /// scratch tile fits inside the unused 2nd half of `s.moe_f32` (`0` extra VRAM, `0` OOB for all `n >= 2048`).
+    pub fn l2PairV17Plan(n: usize, dims: usize, mode: V17L2Mode, req_bands: usize, req_cg: usize) L2SumPlan {
+        const tiles = @max(@as(usize, 1), dims / 128);
+        const eff_cg = if (req_cg == 0) mode.defaultCg() else req_cg;
+        const cg_clamped = @max(@as(usize, 1), @min(tiles, eff_cg));
+        const tpu = @max(@as(usize, 1), @min(tiles, (tiles + cg_clamped - 1) / cg_clamped));
+        const num_cgs = (tiles + tpu - 1) / tpu;
+        const cg_cols = tpu * 128;
+        const row_bytes = cg_cols * mode.elemBytes();
+        const scratch_cap = if (n == 0) v161_l2sum_max_tile_bytes else @min(v161_l2sum_max_tile_bytes, n * dims * 2);
+        const cap_bytes: usize = @max(row_bytes, scratch_cap);
+        const max_rows_l2 = @max(@as(usize, 1), cap_bytes / row_bytes);
+        const min_bands_l2 = if (n == 0) @as(usize, 1) else (n + max_rows_l2 - 1) / max_rows_l2;
+        const base_bands = @max(@as(usize, 1), @max(req_bands, min_bands_l2));
+        const bands = if (n == 0) @as(usize, 1) else @min(@as(usize, 16), @min(n, base_bands));
+        const max_band_rows = if (n == 0) @as(usize, 0) else (n + bands - 1) / bands;
+        const tile_bytes = max_band_rows * row_bytes;
+        return .{
+            .bands = bands,
+            .num_cgs = num_cgs,
+            .tpu = tpu,
+            .cg_cols = cg_cols,
+            .max_band_rows = max_band_rows,
+            .tile_bytes = tile_bytes,
+            .fits_l2 = tile_bytes <= v161_l2sum_max_tile_bytes,
+        };
+    }
+
     pub fn moeV13Wanted() bool {
         const spec = if (std.c.getenv(v13_moe2cta_env)) |v| std.mem.span(v) else null;
         if (spec != null) return moeV13WantedFor(spec, null);
         const mast = if (std.c.getenv("TF_THOR_V13")) |v| std.mem.span(v) else null;
         return moeV13WantedFor(null, mast) or moeV15DnSumWanted() or moeV151DnSumB1Wanted() or
             moeV151DnSumBf16Wanted() or moeV16UpBankfixWanted() or moeV161DnL2SumWanted() or
-            moeV162DnL2SumDetWanted();
+            moeV162DnL2SumDetWanted() or moeV17UpV2Wanted() or moeV17L2PairWanted();
     }
 
     /// Native pre-packed decode toggle (`TF_THOR_V13_NATIVE_DECODE=0` disables unified native decode).
@@ -977,6 +1122,16 @@ pub const Thor = struct {
                                         t.v162_l2sum_cg = v162L2SumCgFrom(if (std.c.getenv(v162_l2sum_cg_env)) |lx| std.mem.span(lx) else null);
                                         t.v162_l2sum_cg_outer = v162L2SumCgOuterFrom(if (std.c.getenv(v162_l2sum_order_env)) |lx| std.mem.span(lx) else null);
                                         t.v162_l2sum_graph = v162L2SumGraphWantedFor(if (std.c.getenv(v162_l2sum_graph_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_up_v2_on = moeV17UpV2Wanted();
+                                        t.v17_up_xq_keep_mb = v17UpXqKeepMbFrom(if (std.c.getenv(v17_up_xq_keep_mb_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_l2_moe_pair_on = moeV17L2PairWanted();
+                                        t.v17_l2_moe_mode = v17L2MoeModeFrom(if (std.c.getenv(v17_l2_moe_mode_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_l2_moe_bands = v17L2MoeBandsFrom(if (std.c.getenv(v17_l2_moe_bands_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_l2_moe_cg = v17L2MoeCgFrom(if (std.c.getenv(v17_l2_moe_cg_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_l2_moe_cg_outer = v161L2SumCgOuterFrom(if (std.c.getenv(v17_l2_moe_order_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_l2_moe_graph = v162L2SumGraphWantedFor(if (std.c.getenv(v17_l2_moe_graph_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_l2_moe_pin = moeV151OptInFor(if (std.c.getenv(v17_l2_moe_pin_env)) |lx| std.mem.span(lx) else null);
+                                        t.v17_l2_discard = v162L2SumGraphWantedFor(if (std.c.getenv(v17_l2_discard_env)) |lx| std.mem.span(lx) else null);
                                         if (moeV13Wanted()) {
                                             if (t.mod.function("tf_thor_up_w4a4_v13")) |up13| {
                                                 if (t.mod.function("tf_thor_down_w4a4_y16_v13")) |dy16_13| {
@@ -1010,6 +1165,36 @@ pub const Thor = struct {
                                                         dsum_l2det_162 = ds162;
                                                     } else |_| {}
                                                     const i64_flush_162: ?Function = t.mod.function("tf_thor_i64_tile_to_bf16_zero_v162") catch null;
+                                                    var up17: ?Function = null;
+                                                    if (t.mod.function("tf_thor_up_w4a4_v17")) |fu17| {
+                                                        try fu17.allowDynamicShared(w4_up16_smem);
+                                                        up17 = fu17;
+                                                    } else |_| {}
+                                                    var dl2_f16_17: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_l2f16_v17")) |f| {
+                                                        try f.allowDynamicShared(w4_dn13_smem);
+                                                        dl2_f16_17 = f;
+                                                    } else |_| {}
+                                                    var dl2_p4f16_17: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_l2pair4_f16_v17")) |f| {
+                                                        try f.allowDynamicShared(w4_dn13_smem);
+                                                        dl2_p4f16_17 = f;
+                                                    } else |_| {}
+                                                    var dl2_p4bf16_17: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_l2pair4_bf16_v17")) |f| {
+                                                        try f.allowDynamicShared(w4_dn13_smem);
+                                                        dl2_p4bf16_17 = f;
+                                                    } else |_| {}
+                                                    var dl2_f32_17: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_l2f32_v17")) |f| {
+                                                        try f.allowDynamicShared(w4_dn13_smem);
+                                                        dl2_f32_17 = f;
+                                                    } else |_| {}
+                                                    const fl2_f16_17: ?Function = t.mod.function("tf_thor_fold_l2f16_bf16_v17") catch null;
+                                                    const fl2_p4f16_17: ?Function = t.mod.function("tf_thor_fold_l2pair4_f16_bf16_v17") catch null;
+                                                    const fl2_p4bf16_17: ?Function = t.mod.function("tf_thor_fold_l2pair4_bf16_bf16_v17") catch null;
+                                                    const fl2_f32_17: ?Function = t.mod.function("tf_thor_fold_l2f32_bf16_v17") catch null;
+                                                    const discard_17: ?Function = t.mod.function("tf_thor_v17_l2_discard") catch null;
                                                     t.w4_v13 = .{
                                                         .up_v13 = up13,
                                                         .down_y16_v13 = dy16_13,
@@ -1021,6 +1206,16 @@ pub const Thor = struct {
                                                         .f32_tile_to_bf16_zero_v161 = f32_flush_161,
                                                         .down_sum_l2det_v162 = dsum_l2det_162,
                                                         .i64_tile_to_bf16_zero_v162 = i64_flush_162,
+                                                        .up_v17 = up17,
+                                                        .down_l2f16_v17 = dl2_f16_17,
+                                                        .down_l2pair4_f16_v17 = dl2_p4f16_17,
+                                                        .down_l2pair4_bf16_v17 = dl2_p4bf16_17,
+                                                        .down_l2f32_v17 = dl2_f32_17,
+                                                        .fold_l2f16_v17 = fl2_f16_17,
+                                                        .fold_l2pair4_f16_v17 = fl2_p4f16_17,
+                                                        .fold_l2pair4_bf16_v17 = fl2_p4bf16_17,
+                                                        .fold_l2f32_v17 = fl2_f32_17,
+                                                        .l2_discard_v17 = discard_17,
                                                     };
                                                     var lib = d.lib;
                                                     t.stream_set_attr = lib.lookup(StreamSetAttr, "cuStreamSetAttribute");
@@ -1076,7 +1271,7 @@ pub const Thor = struct {
                 const cache = try std.heap.page_allocator.create(NativeCache);
                 cache.* = .{ .d = d };
                 t.native_cache = cache;
-                if (t.v162_dn_l2sum_det_on) {
+                if (t.v162_dn_l2sum_det_on or t.v17_l2_moe_pair_on) {
                     const gc = try std.heap.page_allocator.create(L2DetGraphCache);
                     gc.* = .{ .gpa = std.heap.c_allocator };
                     t.l2det_graphs = gc;
@@ -1204,6 +1399,35 @@ pub const Thor = struct {
             t.w4_v13.?.down_sum_l2det_v162 != null and
             t.w4_v13.?.f32_tile_zero_v161 != null and
             t.w4_v13.?.i64_tile_to_bf16_zero_v162 != null;
+    }
+
+    pub fn hasW4A4UpV17(t: *const Thor) bool {
+        return t.hasW4A4V13() and t.w4_v13.?.up_v17 != null;
+    }
+
+    pub fn hasW4A4L2PairV17(t: *const Thor) bool {
+        if (!t.hasW4A4V13()) return false;
+        const v13 = t.w4_v13.?;
+        if (v13.f32_tile_zero_v161 == null) return false;
+        return switch (t.v17_l2_moe_mode) {
+            .f16 => v13.down_l2f16_v17 != null and v13.fold_l2f16_v17 != null,
+            .pair4_f16 => v13.down_l2pair4_f16_v17 != null and v13.fold_l2pair4_f16_v17 != null,
+            .pair4_bf16 => v13.down_l2pair4_bf16_v17 != null and v13.fold_l2pair4_bf16_v17 != null,
+            .f32 => v13.down_l2f32_v17 != null and v13.fold_l2f32_v17 != null,
+        };
+    }
+
+    /// Lightweight 128B L2 dirty-line discard helper for dead scratch buffers (safe no-op if unaligned or absent).
+    pub fn discardL2(t: *const Thor, s: Stream, ptr: u64, bytes: usize) !void {
+        const v13 = t.w4_v13 orelse return;
+        const df = v13.l2_discard_v17 orelse return;
+        if (ptr == 0 or (ptr & 127) != 0 or bytes < 128) return;
+        const n_lines: u64 = @intCast(bytes >> 7);
+        var a: launch_.Args = .{};
+        a.add(ptr);
+        a.add(n_lines);
+        const blocks: u32 = @intCast(@min(@max(@as(usize, 1), @as(usize, @intCast((n_lines + 255) / 256))), t.sms * 8));
+        try launch_.launch(df, .{ .grid = .{ .x = blocks, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, s, &a);
     }
 
     /// True when unified native pre-packed decode kernels are loaded (safe to free legacy 17.3 GiB BLK=576 buffers!).
@@ -1418,14 +1642,25 @@ pub const Thor = struct {
     /// As `runW4A4SumV12`, selecting V15.1 native Blackwell BF16x2 REDG (`out_bf16=true`) or FP32 (`out_bf16=false`).
     pub fn runW4A4SumV12Mode(t: *const Thor, s: Stream, x_bf16: u64, l: experts.Layer, p: grouped.Plan, moe_act_scratch: u64, wts: u64, out_sum: u64, n: usize, slots: usize, items: usize, skip: i32, prequantized: bool, out_bf16: bool) !void {
         const nat = try t.getOrPackNative(s, l);
-        try t.runW4A4SumV12PackedMode(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, out_bf16);
+        try t.runW4A4SumV12PackedModeFold(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, out_bf16, 0, null);
+    }
+
+    /// V17 extension: runs UP (optionally overlapping async shared expert on side stream), joins `pre_dn_wait_event`
+    /// before S2, and folds `shared_bf16 * wts[slots-1]` directly into `out_sum` BF16 inside `tf_thor_i32_fold_bf16_v17`.
+    pub fn runW4A4SumV12ModeFold(t: *const Thor, s: Stream, x_bf16: u64, l: experts.Layer, p: grouped.Plan, moe_act_scratch: u64, wts: u64, out_sum: u64, n: usize, slots: usize, items: usize, skip: i32, prequantized: bool, out_bf16: bool, shared_bf16: u64, pre_dn_wait_event: ?Event) !void {
+        const nat = try t.getOrPackNative(s, l);
+        try t.runW4A4SumV12PackedModeFold(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, out_bf16, shared_bf16, pre_dn_wait_event);
     }
 
     pub fn runW4A4SumV12Packed(t: *const Thor, s: Stream, x_bf16: u64, l: experts.Layer, nat: *const NativeLayer, p: grouped.Plan, moe_act_scratch: u64, wts: u64, out_sum: u64, n: usize, slots: usize, items: usize, skip: i32, prequantized: bool) !void {
-        try t.runW4A4SumV12PackedMode(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, false);
+        try t.runW4A4SumV12PackedModeFold(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, false, 0, null);
     }
 
     pub fn runW4A4SumV12PackedMode(t: *const Thor, s: Stream, x_bf16: u64, l: experts.Layer, nat: *const NativeLayer, p: grouped.Plan, moe_act_scratch: u64, wts: u64, out_sum: u64, n: usize, slots: usize, items: usize, skip: i32, prequantized: bool, out_bf16: bool) !void {
+        try t.runW4A4SumV12PackedModeFold(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, out_bf16, 0, null);
+    }
+
+    pub fn runW4A4SumV12PackedModeFold(t: *const Thor, s: Stream, x_bf16: u64, l: experts.Layer, nat: *const NativeLayer, p: grouped.Plan, moe_act_scratch: u64, wts: u64, out_sum: u64, n: usize, slots: usize, items: usize, skip: i32, prequantized: bool, out_bf16: bool, shared_bf16: u64, pre_dn_wait_event: ?Event) !void {
         const v12 = t.w4_v12 orelse return error.OptionNotBuilt;
         const enc = t.rows_map orelse return error.OptionNotBuilt;
         const ctr = t.dyn_ctr orelse return error.OptionNotBuilt;
@@ -1448,12 +1683,13 @@ pub const Thor = struct {
             try launch_.launch(w4.quant, .{ .grid = .{ .x = qgrid, .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &qa);
         }
 
-        // 2. Native pre-packed UP: 2-CTA cluster UP-v16/UP-v13 (+ L2 pin) when V15/V15.1/V16.1/V16.2 DN_SUM is active, else V12 UP-B8.
-        const use_v162_l2det = out_bf16 and t.v162_dn_l2sum_det_on and t.hasW4A4SumL2DetV162();
-        const use_v161_l2sum = !use_v162_l2det and out_bf16 and t.v161_dn_l2sum_on and t.hasW4A4SumL2V161();
-        const use_v151_bf16 = !use_v162_l2det and !use_v161_l2sum and out_bf16 and t.hasW4A4SumBf16V151();
-        const v151_b1_mode = use_v151_bf16 or (!use_v162_l2det and !use_v161_l2sum and t.v151_dn_sum_b1_on);
-        const use_v15_sum = use_v162_l2det or use_v161_l2sum or use_v151_bf16 or ((t.v15_dn_sum_on or t.v151_dn_sum_b1_on) and t.hasW4A4V13() and t.w4_v13.?.down_sum_v15 != null);
+        // 2. Native pre-packed UP: 2-CTA cluster UP-v17/UP-v16/UP-v13 when V15/V15.1/V16.1/V16.2/V17 DN_SUM is active, else V12 UP-B8.
+        const use_v17_l2pair = out_bf16 and t.v17_l2_moe_pair_on and t.hasW4A4L2PairV17();
+        const use_v162_l2det = !use_v17_l2pair and out_bf16 and t.v162_dn_l2sum_det_on and t.hasW4A4SumL2DetV162();
+        const use_v161_l2sum = !use_v17_l2pair and !use_v162_l2det and out_bf16 and t.v161_dn_l2sum_on and t.hasW4A4SumL2V161();
+        const use_v151_bf16 = !use_v17_l2pair and !use_v162_l2det and !use_v161_l2sum and out_bf16 and t.hasW4A4SumBf16V151();
+        const v151_b1_mode = use_v151_bf16 or (!use_v17_l2pair and !use_v162_l2det and !use_v161_l2sum and t.v151_dn_sum_b1_on);
+        const use_v15_sum = use_v17_l2pair or use_v162_l2det or use_v161_l2sum or use_v151_bf16 or ((t.v15_dn_sum_on or t.v151_dn_sum_b1_on) and t.hasW4A4V13() and t.w4_v13.?.down_sum_v15 != null);
         {
             const nb = l.width / 32;
             const kg = l.dims / 32;
@@ -1461,8 +1697,11 @@ pub const Thor = struct {
             const tu = (tiles_up + 7) / 8;
             const units = items * tu;
             if (units > 0) {
-                const use_up16 = (use_v162_l2det or use_v161_l2sum) and t.v16_up_bankfix_on and t.w4_v13.?.up_v16 != null;
-                const up_l2_cap: usize = if (use_up16) t.v16_up_l2_pin_bytes else v13_l2_pin_bytes;
+                const use_up17 = use_v15_sum and t.v17_up_v2_on and t.hasW4A4UpV17();
+                const use_up16 = !use_up17 and (use_v17_l2pair or use_v162_l2det or use_v161_l2sum) and t.v16_up_bankfix_on and t.w4_v13.?.up_v16 != null;
+                const up_l2_cap: usize = if (use_up17) (t.v17_up_xq_keep_mb << 20) else if (use_up16) t.v16_up_l2_pin_bytes else v13_l2_pin_bytes;
+                // Scoped persisting L2 pin strictly for X_q[0..up_l2_cap] (cleared via defer before any cuBLASLt!),
+                // paired with up_v17 evict_first on X_q[up_l2_cap..] so unpinned X_q never thrashes W_up/XSF.
                 const up_l2_bytes = if (use_v15_sum) @min(n * (l.dims / 2), up_l2_cap) else 0;
                 if (up_l2_bytes > 0) t.setL2Window(s, sc.x_q, up_l2_bytes);
                 defer if (up_l2_bytes > 0) t.setL2Window(s, 0, 0);
@@ -1487,10 +1726,15 @@ pub const Thor = struct {
                 ua.add(try rowsMapFp4(enc, sc.x_q, l.dims / 2));
                 ua.add(nat.tmx_w_up);
                 ua.add(ctr.ptr);
+                if (use_up17) {
+                    const row_bytes = l.dims / 2;
+                    const xq_keep_rows: i32 = if (row_bytes == 0) 0 else @intCast(@min(n, (t.v17_up_xq_keep_mb << 20) / row_bytes));
+                    ua.add(xq_keep_rows);
+                }
                 if (use_v15_sum) {
                     const ugrid = clusterGridX(units, t.sms);
-                    const up_fn = if (use_up16) t.w4_v13.?.up_v16.? else t.w4_v13.?.up_v13;
-                    const up_smem: u32 = if (use_up16) w4_up16_smem else w4_up13_smem;
+                    const up_fn = if (use_up17) t.w4_v13.?.up_v17.? else if (use_up16) t.w4_v13.?.up_v16.? else t.w4_v13.?.up_v13;
+                    const up_smem: u32 = if (use_up17 or use_up16) w4_up16_smem else w4_up13_smem;
                     try launch_.launch(up_fn, .{
                         .grid = .{ .x = ugrid, .y = 1, .z = 1 },
                         .block = .{ .x = w4_up13_threads, .y = 1, .z = 1 },
@@ -1502,6 +1746,231 @@ pub const Thor = struct {
                     try launch_.launch(v12.up_v12, .{ .grid = .{ .x = ugrid, .y = 1, .z = 1 }, .block = .{ .x = w4_up12_threads, .y = 1, .z = 1 }, .shared = w4_up12_smem }, s, &ua);
                 }
             }
+        }
+
+        // Join overlapped async shared expert right after UP completes and before S2 fold consumes `shared_bf16`.
+        if (pre_dn_wait_event) |ev| try s.wait(ev);
+
+        // 3v17. V17-v2 Zero-Y16 Vectorized 128-bit REDG L2-Striped S2 + Scoped L2 Pin + Optional Deferred Shared Fold
+        if (use_v17_l2pair) {
+            const v13 = t.w4_v13.?;
+            const mode = t.v17_l2_moe_mode;
+            const dn_fn: Function = switch (mode) {
+                .f16 => v13.down_l2f16_v17.?,
+                .pair4_f16 => v13.down_l2pair4_f16_v17.?,
+                .pair4_bf16 => v13.down_l2pair4_bf16_v17.?,
+                .f32 => v13.down_l2f32_v17.?,
+            };
+            const fold_fn: Function = switch (mode) {
+                .f16 => v13.fold_l2f16_v17.?,
+                .pair4_f16 => v13.fold_l2pair4_f16_v17.?,
+                .pair4_bf16 => v13.fold_l2pair4_bf16_v17.?,
+                .f32 => v13.fold_l2f32_v17.?,
+            };
+            const pair_plan = l2PairV17Plan(n, l.dims, mode, t.v17_l2_moe_bands, t.v17_l2_moe_cg);
+            const band_tile: i32 = t.dn_band_tile;
+            const band_offs_ptr = bbuf.ptr;
+            const band_items_ptr = bbuf.ptr + 256;
+            const nb = l.dims / 32;
+            const kg = l.width / 32;
+            const tiles = nb / 4;
+            const tpu_i: i32 = @intCast(if (t.v17_l2_moe_cg_outer) (100 + pair_plan.tpu) else pair_plan.tpu);
+            const tmx_act = try rowsMapFp4Box128(enc, sc.act_q, l.width / 2, pairs);
+            const dgrid: u32 = clusterGridX(items, t.sms);
+            // Zero-VRAM alias inside unused 2nd half of s.moe_f32 [align256(n*dims*2) .. (n+1)*dims*4):
+            // pair_plan.tile_bytes <= min(16 MiB, n * dims * 2) for all n >= 2048.
+            const scratch_ptr = out_sum + align256(n * l.dims * 2);
+            const pin_bytes: usize = if (t.v17_l2_moe_pin) @min(pair_plan.tile_bytes, v161_l2sum_max_tile_bytes) else 0;
+            if (pin_bytes > 0) t.setL2Window(s, scratch_ptr, pin_bytes);
+            defer if (pin_bytes > 0) t.setL2Window(s, 0, 0);
+
+            const emitL2PairBody = struct {
+                fn go(
+                    th: *const Thor,
+                    st: Stream,
+                    v12_k: W4V12,
+                    v13_k: W4V13,
+                    dn_k: Function,
+                    fold_k: Function,
+                    plan_p: L2SumPlan,
+                    cg_outer: bool,
+                    do_disc: bool,
+                    p_in: grouped.Plan,
+                    l_in: experts.Layer,
+                    nat_in: *const NativeLayer,
+                    sc_in: W4Scratch,
+                    wts_p: u64,
+                    out_p: u64,
+                    shared_p: u64,
+                    scratch_p: u64,
+                    band_items_p: u64,
+                    band_offs_p: u64,
+                    ctr_p: u64,
+                    tmx_a: TensorMap,
+                    n_in: usize,
+                    slots_in: usize,
+                    items_in: usize,
+                    skip_in: i32,
+                    band_tile_in: i32,
+                    kg_in: usize,
+                    nb_in: usize,
+                    tiles_in: usize,
+                    tpu_arg: i32,
+                    dgrid_in: u32,
+                ) !void {
+                    {
+                        var ba: launch_.Args = .{};
+                        ba.add(p_in.items);
+                        ba.add(p_in.counts);
+                        ba.add(p_in.members);
+                        ba.add(@as(i32, @intCast(items_in)));
+                        ba.add(@as(i32, @intCast(l_in.experts)));
+                        ba.add(@as(i32, @intCast(n_in)));
+                        ba.add(@as(i32, @intCast(slots_in)));
+                        ba.add(skip_in);
+                        ba.add(@as(i32, @intCast(plan_p.bands)));
+                        ba.add(band_tile_in);
+                        ba.add(@as(i32, @intCast(max_band_items)));
+                        ba.add(band_items_p);
+                        ba.add(band_offs_p);
+                        try launch_.launch(v12_k.band_bounds, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, st, &ba);
+                    }
+                    if (plan_p.tile_bytes > 0) {
+                        const n_u4: u64 = @intCast(plan_p.tile_bytes / 16);
+                        var za: launch_.Args = .{};
+                        za.add(scratch_p);
+                        za.add(n_u4);
+                        const zblocks: u32 = @intCast(@min(@max(@as(usize, 1), @as(usize, @intCast((n_u4 + 255) / 256))), th.sms * 8));
+                        try launch_.launch(v13_k.f32_tile_zero_v161.?, .{
+                            .grid = .{ .x = zblocks, .y = 1, .z = 1 },
+                            .block = .{ .x = 256, .y = 1, .z = 1 },
+                        }, st, &za);
+                    }
+                    const total_epochs = plan_p.bands * plan_p.num_cgs;
+                    const act_q_stride: i32 = @intCast(l_in.width / 2);
+                    const disc_flag: i32 = if (do_disc) 1 else 0;
+                    for (0..total_epochs) |ep| {
+                        const b: usize = if (cg_outer) (ep % plan_p.bands) else (ep / plan_p.num_cgs);
+                        const cg: usize = if (cg_outer) (ep / plan_p.bands) else (ep % plan_p.num_cgs);
+                        const rr = bandRowRange(n_in, plan_p.bands, b);
+                        const band_rows = rr.hi - rr.lo;
+                        const col_lo = cg * plan_p.tpu * 128;
+                        const cur_nt = @min(plan_p.tpu, tiles_in - cg * plan_p.tpu);
+                        const tile_cols = cur_nt * 128;
+                        if (band_rows == 0 or tile_cols == 0) continue;
+                        const discard_act: i32 = if (do_disc and (cg + 1 == plan_p.num_cgs)) 1 else 0;
+                        {
+                            var da: launch_.Args = .{};
+                            da.add(sc_in.act_sf);
+                            da.add(@as(i32, @intCast(l_in.width / 16)));
+                            da.add(nat_in.w_dn_sfa.ptr);
+                            da.add(l_in.down_scale);
+                            da.add(@as(i32, @intCast(kg_in)));
+                            da.add(@as(i32, @intCast(nb_in)));
+                            da.add(band_items_p);
+                            da.add(band_offs_p);
+                            da.add(p_in.members);
+                            da.add(wts_p);
+                            da.add(@as(i32, @intCast(slots_in)));
+                            da.add(scratch_p);
+                            da.add(@as(i32, @intCast(n_in)));
+                            da.add(@as(i32, @intCast(l_in.dims)));
+                            da.add(@as(i32, @intCast(plan_p.bands)));
+                            da.add(tmx_a);
+                            da.add(nat_in.tmx_w_dn);
+                            da.add(ctr_p);
+                            da.add(tpu_arg);
+                            da.add(@as(i32, @intCast(cg)));
+                            da.add(@as(i32, @intCast(b)));
+                            da.add(sc_in.act_q);
+                            da.add(act_q_stride);
+                            da.add(discard_act);
+                            try launch_.launch(dn_k, .{
+                                .grid = .{ .x = dgrid_in, .y = 1, .z = 1 },
+                                .block = .{ .x = w4_dn13_threads, .y = 1, .z = 1 },
+                                .shared = w4_dn13_smem,
+                                .cluster = .{ .x = 2, .y = 1, .z = 1 },
+                            }, st, &da);
+                        }
+                        {
+                            const do_zero: i32 = if (ep + 1 < total_epochs) 1 else 0;
+                            var fa: launch_.Args = .{};
+                            fa.add(scratch_p);
+                            fa.add(out_p);
+                            fa.add(shared_p);
+                            fa.add(wts_p);
+                            fa.add(@as(i32, @intCast(slots_in)));
+                            fa.add(@as(i32, @intCast(rr.lo)));
+                            fa.add(@as(i32, @intCast(band_rows)));
+                            fa.add(@as(i32, @intCast(col_lo)));
+                            fa.add(@as(i32, @intCast(tile_cols)));
+                            fa.add(@as(i32, @intCast(l_in.dims)));
+                            fa.add(do_zero);
+                            fa.add(disc_flag);
+                            const fblocks: u32 = @intCast(@min(@max(@as(usize, 1), (band_rows + 7) / 8), th.sms * 8));
+                            try launch_.launch(fold_k, .{
+                                .grid = .{ .x = fblocks, .y = 1, .z = 1 },
+                                .block = .{ .x = 256, .y = 1, .z = 1 },
+                            }, st, &fa);
+                        }
+                    }
+                }
+            }.go;
+
+            if (t.v17_l2_moe_graph) if (t.l2det_graphs) |gcache| {
+                if ((graph_.captureStatus(s) catch .active) == .none) {
+                    const gkey: L2DetGraphKey = .{
+                        .stream = if (s.handle) |h| @intFromPtr(h) else 0,
+                        .act_q = sc.act_q,
+                        .w_dn_sfa = nat.w_dn_sfa.ptr,
+                        .dn_scale = l.down_scale,
+                        .items_ptr = p.items,
+                        .counts_ptr = p.counts,
+                        .members_ptr = p.members,
+                        .wts = wts,
+                        .out_sum = out_sum,
+                        .n = @intCast(n),
+                        .dims = @intCast(l.dims),
+                        .width = @intCast(l.width),
+                        .experts = @intCast(l.experts),
+                        .items = @intCast(items),
+                        .band_tile = band_tile,
+                        .skip = skip,
+                        .slots = @intCast(slots),
+                        .bands = @intCast(pair_plan.bands),
+                        .tpu = @intCast(pair_plan.tpu),
+                        .cg_outer = t.v17_l2_moe_cg_outer,
+                        .shared_bf16 = shared_bf16,
+                        .is_v17 = true,
+                        .v17_mode = @intFromEnum(mode),
+                        .v17_discard = t.v17_l2_discard,
+                    };
+                    if (gcache.map.get(gkey)) |exec| {
+                        try exec.launchOn(s);
+                        return;
+                    }
+                    if (gcache.map.count() >= max_l2det_graphs) gcache.clear(s);
+                    if (graph_.beginCapture(s, .thread_local)) |_| {
+                        const emit_ok = if (emitL2PairBody(t, s, v12, v13, dn_fn, fold_fn, pair_plan, t.v17_l2_moe_cg_outer, t.v17_l2_discard, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid)) true else |_| false;
+                        if (graph_.endCapture(s)) |captured| {
+                            var g = captured;
+                            defer g.deinit();
+                            if (emit_ok) {
+                                if (g.instantiate()) |exec| {
+                                    var owned = exec;
+                                    errdefer owned.deinit();
+                                    try gcache.map.put(gcache.gpa, gkey, owned);
+                                    try owned.launchOn(s);
+                                    return;
+                                } else |_| {}
+                            }
+                        } else |_| {}
+                    } else |_| {}
+                }
+            };
+
+            try emitL2PairBody(t, s, v12, v13, dn_fn, fold_fn, pair_plan, t.v17_l2_moe_cg_outer, t.v17_l2_discard, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid);
+            return;
         }
 
         // 3a. V16.2 Strictly Deterministic Q23.40 int64 L2-Resident Tile + Graphed Epoch Loop (0 host launch gaps, 0 redundant memset!)
@@ -1940,10 +2409,13 @@ pub const Thor = struct {
             const tu = (tiles_up + 7) / 8;
             const units = items * tu;
             if (units > 0) {
-                const use_up16 = t.v16_up_bankfix_on and v13.up_v16 != null;
-                const up_fn = if (use_up16) v13.up_v16.? else v13.up_v13;
-                const up_smem: u32 = if (use_up16) w4_up16_smem else w4_up13_smem;
-                const l2_cap: usize = if (use_up16) t.v16_up_l2_pin_bytes else v13_l2_pin_bytes;
+                const use_up17 = t.v17_up_v2_on and v13.up_v17 != null;
+                const use_up16 = !use_up17 and t.v16_up_bankfix_on and v13.up_v16 != null;
+                const up_fn = if (use_up17) v13.up_v17.? else if (use_up16) v13.up_v16.? else v13.up_v13;
+                const up_smem: u32 = if (use_up17 or use_up16) w4_up16_smem else w4_up13_smem;
+                const l2_cap: usize = if (use_up17) (t.v17_up_xq_keep_mb << 20) else if (use_up16) t.v16_up_l2_pin_bytes else v13_l2_pin_bytes;
+                // Scoped persisting L2 pin strictly for X_q[0..l2_cap] (cleared via defer before any cuBLASLt!),
+                // paired with up_v17 evict_first on X_q[l2_cap..] so unpinned X_q never thrashes W_up/XSF.
                 const l2_bytes = @min(n * (l.dims / 2), l2_cap);
                 if (l2_bytes > 0) t.setL2Window(s, sc.x_q, l2_bytes);
                 defer if (l2_bytes > 0) t.setL2Window(s, 0, 0);
@@ -1968,6 +2440,11 @@ pub const Thor = struct {
                 ua.add(try rowsMapFp4(enc, sc.x_q, l.dims / 2));
                 ua.add(nat.tmx_w_up);
                 ua.add(ctr.ptr);
+                if (use_up17) {
+                    const row_bytes = l.dims / 2;
+                    const xq_keep_rows: i32 = if (row_bytes == 0) 0 else @intCast(@min(n, (t.v17_up_xq_keep_mb << 20) / row_bytes));
+                    ua.add(xq_keep_rows);
+                }
                 const ugrid = clusterGridX(units, t.sms);
                 try launch_.launch(up_fn, .{
                     .grid = .{ .x = ugrid, .y = 1, .z = 1 },
@@ -2754,4 +3231,37 @@ test "v16.2 deterministic Q23.40 int64 L2-sum: opt-in gating, auto-scaling, alia
     comptime {
         _ = &Thor.hasW4A4SumL2DetV162;
     }
+}
+
+test "V17 MoE UP V2 and L2-Pair 128-bit REDG opt-in gating, OFF invariance, and L2 tile budgets" {
+    const t = std.testing;
+    try t.expect(!Thor.moeV17UpV2WantedFor(null));
+    try t.expect(!Thor.moeV17UpV2WantedFor("0"));
+    try t.expect(Thor.moeV17UpV2WantedFor("1"));
+    try t.expect(!Thor.moeV17L2PairWantedFor(null));
+    try t.expect(!Thor.moeV17L2PairWantedFor("0"));
+    try t.expect(Thor.moeV17L2PairWantedFor("1"));
+    try t.expectEqual(@as(usize, 16), Thor.v17UpXqKeepMbFrom(null));
+    try t.expectEqual(@as(usize, 0), Thor.v17UpXqKeepMbFrom("0"));
+    try t.expectEqual(@as(usize, 24), Thor.v17UpXqKeepMbFrom("32"));
+    try t.expectEqual(Thor.V17L2Mode.f16, Thor.v17L2MoeModeFrom(null));
+    try t.expectEqual(Thor.V17L2Mode.pair4_f16, Thor.v17L2MoeModeFrom("pair4_f16"));
+    try t.expectEqual(Thor.V17L2Mode.pair4_bf16, Thor.v17L2MoeModeFrom("pair4_bf16"));
+    try t.expectEqual(Thor.V17L2Mode.f32, Thor.v17L2MoeModeFrom("f32"));
+
+    // 32K f16 auto-plan: B=2, C=4 (8 epochs total!), 16384 x 512 x 2B = 16 MiB L2 tile!
+    const p32_f16 = Thor.l2PairV17Plan(32768, 2048, .f16, 0, 0);
+    try t.expectEqual(@as(usize, 2), p32_f16.bands);
+    try t.expectEqual(@as(usize, 4), p32_f16.num_cgs);
+    try t.expectEqual(@as(usize, 16 << 20), p32_f16.tile_bytes);
+    try t.expect(p32_f16.fits_l2);
+    // 32K pair4_bf16 auto-plan: B=4, C=8 -> 8192 x 256 x 8B = 16 MiB L2 tile!
+    const p32_p4 = Thor.l2PairV17Plan(32768, 2048, .pair4_bf16, 0, 0);
+    try t.expectEqual(@as(usize, 4), p32_p4.bands);
+    try t.expectEqual(@as(usize, 8), p32_p4.num_cgs);
+    try t.expectEqual(@as(usize, 16 << 20), p32_p4.tile_bytes);
+    try t.expect(p32_p4.fits_l2);
+    // 2K memcheck safety bound: tile_bytes <= n*dims*2 (8 MiB) for all modes!
+    const p2_p4 = Thor.l2PairV17Plan(2048, 2048, .pair4_bf16, 0, 0);
+    try t.expect(p2_p4.tile_bytes <= 2048 * 2048 * 2);
 }
