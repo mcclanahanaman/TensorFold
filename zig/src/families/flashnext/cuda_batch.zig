@@ -261,6 +261,89 @@ pub fn shouldUseMediaW4A4(has_media: bool, lanes_len: usize, world: usize, min_m
     return n >= min_m and n < cuda.thor_experts.Thor.w4a4_min_rows;
 }
 
+/// V17-B1 opt-in bit-exact Layer-39 dead-tail skip (`TF_THOR_V17_SKIP_L39_TAIL=1`, default OFF).
+/// Populates byte-identical KV/indexer/pooled cache for all `n` rows on Layer 39, then runs post-KV attention,
+/// O-proj, HC-Attn/HC-MoE, and MoE+Shared ONLY on the trailing live rows required by logits / active drafter
+/// (`0` on unread non-final chunks, `1` on `.last` without HC4 drafter, `2048` on `.last`/`.none` under Q4-DSpark-16).
+/// Auto-disabled whenever `logits == .all` (`flashnext-score-35b` / `prompt_logprobs`), multi-lane, multi-rank,
+/// training (`keep`/`moe_add`), non-prompt, `n < 16`, or `need * 2 > n`.
+/// V17-B3b opt-in L2-strip-tiled + uint4-vectorized Layer-1 PLE (`TF_THOR_V17_PLE_FUSE=1`, default OFF, bit-exact).
+pub const v17_ple_fuse_env = "TF_THOR_V17_PLE_FUSE";
+const v17_ple_strip_rows: usize = 1024;
+
+pub fn v17PleFuseEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+fn v17PleFuseEnabled() bool {
+    return v17PleFuseEnabledFor(if (std.c.getenv(v17_ple_fuse_env)) |v| std.mem.span(v) else null);
+}
+
+const V17PleCache = struct {
+    mod_handle: u64 = 0,
+    gate_fn: ?cuda.Function = null,
+    conv_fn: ?cuda.Function = null,
+};
+var v17_ple_cache: V17PleCache = .{};
+
+fn resolveV17Ple(hc_mod: cuda.Module) ?struct { gate: cuda.Function, conv: cuda.Function } {
+    const h: u64 = if (hc_mod.handle) |ptr| @intFromPtr(ptr) else 0;
+    if (h == 0) return null;
+    if (v17_ple_cache.mod_handle == h) {
+        if (v17_ple_cache.gate_fn) |gf| if (v17_ple_cache.conv_fn) |cf| return .{ .gate = gf, .conv = cf };
+        return null;
+    }
+    const gf = hc_mod.function("tf_thor_ple_gate_vec_v17") catch null;
+    const cf = hc_mod.function("tf_thor_ple_conv_vec_v17") catch null;
+    v17_ple_cache = .{ .mod_handle = h, .gate_fn = gf, .conv_fn = cf };
+    if (gf) |g_ok| if (cf) |c_ok| return .{ .gate = g_ok, .conv = c_ok };
+    return null;
+}
+
+pub const v17_skip_l39_tail_env = "TF_THOR_V17_SKIP_L39_TAIL";
+
+pub fn v17SkipL39TailEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+fn v17SkipL39TailEnabled() bool {
+    return v17SkipL39TailEnabledFor(if (std.c.getenv(v17_skip_l39_tail_env)) |v| std.mem.span(v) else null);
+}
+
+pub fn v17L39LiveTailRows(
+    enabled: bool,
+    is_last_layer: bool,
+    is_linear: bool,
+    single_rank: bool,
+    lanes_len: usize,
+    prefill_last: bool,
+    prompt: bool,
+    has_keep: bool,
+    has_moe_add: bool,
+    logits: Logits,
+    has_streams: bool,
+    taps_on: bool,
+    wants_hc4: bool,
+    pos0: usize,
+    n: usize,
+    mtp_prefill_max: usize,
+) ?usize {
+    if (!enabled or !is_last_layer or is_linear or !single_rank or lanes_len != 0 or prefill_last) return null;
+    if (!prompt or has_keep or has_moe_add or logits == .all or n < 16) return null;
+    const head_mod = @import("cuda_batch_head.zig");
+    const streams_need: usize = if (has_streams)
+        head_mod.streamsTailRows(logits, true, false, 0, taps_on, wants_hc4, pos0, n, mtp_prefill_max)
+    else
+        0;
+    const logits_need: usize = if (logits == .last) 1 else 0;
+    const need = @max(streams_need, logits_need);
+    if (need == 0) return 0;
+    if (need * 2 > n) return null;
+    return need;
+}
+
 const MediaRopeLutCache = struct {
     mod_handle: u64 = 0,
     func: ?cuda.Function = null,
@@ -394,6 +477,8 @@ pub fn Pass(comptime Tri: type) type {
         y16: bool = false,
         /// V16.6-B2: true while `thor_attn.kv_state.rope_cos/sin` holds this chunk's M-RoPE LUT (always cleared on chunk exit).
         media_rope_ready: bool = false,
+        /// V17-B1: when Layer-39 dead-tail skip compacts `[n - need .. n) -> [0 .. need)`, records original chunk `n`.
+        l39_orig_rows: usize = 0,
         split: enum { full, pre_ple, post_ple } = .full,
         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
@@ -526,6 +611,27 @@ pub fn Pass(comptime Tri: type) type {
                 }
                 if (self.ownGlue("_ple_gate")) |g| {
                     if (self.ownGlue("_ple_conv") != null and g.hasPleVec()) {
+                        if (v17PleFuseEnabled() and dims == 2048 and streams == 4) {
+                            if (resolveV17Ple(g.hc)) |vp| {
+                                var r0: usize = 0;
+                                while (r0 < n) {
+                                    const m = @min(v17_ple_strip_rows, n - r0);
+                                    var ga: cuda.Args = .{};
+                                    for ([_]u64{ s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss }) |v| ga.add(v);
+                                    ga.add(eps);
+                                    ga.add(cint(r0));
+                                    try cuda.launch.launch(vp.gate, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 128 } }, self.stream, &ga);
+                                    var ca: cuda.Args = .{};
+                                    for ([_]u64{ s.ple_vals, s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow }) |v| ca.add(v);
+                                    for ([_]c_int{ cint(r0), cint(m), cint(n), cint(dims), cint(cuts_arr[0]), cint(cuts_arr[1]) }) |v| ca.add(v);
+                                    try cuda.launch.launch(vp.conv, .{ .grid = .{ .x = @intCast(cdiv(m, 64)), .y = @intCast(dims / 256) }, .block = .{ .x = 256 } }, self.stream, &ca);
+                                    r0 += m;
+                                }
+                                try marks.tails(self);
+                                try self.shiftWindow(self.seq.tail.ptr, s.ple_nrow, wide, n, ple_tail_n, wide);
+                                return;
+                            }
+                        }
                         try g.pleGateVec(self.stream, s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, eps, n, dims, streams);
                         try g.pleConvVec(self.stream, s.ple_vals, s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, n, dims, cuts_arr[0], cuts_arr[1]);
                         try marks.tails(self);
@@ -775,12 +881,61 @@ pub fn Pass(comptime Tri: type) type {
         pub fn attnRowsCache(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt) !void {
             return @import("cuda_batch_cache.zig").rows(self, lw, ai, pa, n, at);
         }
+        /// V17-B1: Bit-exact Layer-39 dead-tail attention — populates byte-identical KV/indexer/pooled cache
+        /// for all `n` rows, then runs QSA/attn/gate/o_proj ONLY on the trailing `need` live rows (`0`, `1`, or `2048`).
+        fn attnBlockTail(self: *Self, lw: *const Layer, ai: usize, need: usize) !void {
+            const s = self.s;
+            const n = self.rows;
+            const pa = s.proj;
+            const h = lw.heads;
+            const pn = h.projN();
+            const qr = h.q * head_dim * 2;
+            _ = try self.lane(s.mixed, s.xsm, lw.proj, pa, s.dummy, n, 1);
+            if (need == 0) {
+                _ = try self.attnRowsGateFrom(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao }, 0, n);
+                return;
+            }
+            const tail_r0 = ((n - need) / att_rows) * att_rows;
+            const can_fuse_gate = self.seq.kv_nvfp4 and h.eql(.full) and
+                (lw.out.native != null or lw.out.exl3 != null) and
+                self.ownGlue("_attn_gate") != null and
+                self.k.thor_attn != null and self.k.thor_attn.?.useFusedGate();
+            const gate_done = try self.attnRowsGateFrom(lw, ai, pa, n, .{ .pos = s.pos, .q = s.q, .iq = s.iq, .ao = s.ao }, if (can_fuse_gate) s.gated else 0, tail_r0);
+            if (!gate_done) {
+                try self.tri.attnGate(
+                    s.ao + tail_r0 * qr,
+                    pa + tail_r0 * pn * 2,
+                    s.gated + tail_r0 * qr,
+                    s.gxs_attn + tail_r0 * (h.q * head_dim / 32) * 4,
+                    n - tail_r0,
+                    pn,
+                    h.q,
+                    head_dim,
+                );
+            }
+            // Compact exact trailing `need` rows `[n - need .. n) -> [0 .. need)` (guaranteed non-overlapping: `need * 2 <= n`).
+            const src_r0 = n - need;
+            try self.copy(s.gated, s.gated + src_r0 * qr, need * qr);
+            try self.copy(s.gxs_attn, s.gxs_attn + src_r0 * (h.q * head_dim / 32) * 4, need * (h.q * head_dim / 32) * 4);
+            try self.copy(s.h, s.h + src_r0 * wide * 2, need * wide * 2);
+            try self.copy(s.inj, s.inj + src_r0 * streams * 2, need * streams * 2);
+            self.l39_orig_rows = n;
+            self.rows = need;
+            self.zero_slices = zs.usable(self.s.part_zero, 0, false, lw.out.native != null or lw.out.exl3 != null) and
+                (!zs.usesRht4Slices(lw.out.native, need, s.cap) or thorTakesF32Out(self.k, self.stream, need, lw.out));
+            self.out_slices = try split_lane.out(self, s.gated, s.gxs_attn, lw);
+        }
+
         /// `n` rows of attention and all of its proposal outputs; the default full path.
         pub fn attnRows(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt) !void {
             _ = try self.attnRowsGate(lw, ai, pa, n, at, 0);
         }
 
         fn attnRowsGate(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt, gated_out: u64) !bool {
+            return self.attnRowsGateFrom(lw, ai, pa, n, at, gated_out, 0);
+        }
+
+        fn attnRowsGateFrom(self: *Self, lw: *const Layer, ai: usize, pa: u64, n: usize, at: RowsAt, gated_out: u64, start_g0: usize) !bool {
             const s = self.s;
             const h = lw.heads;
             const qr = h.q * head_dim * 2; // a row's queries, and its attention output
@@ -795,10 +950,11 @@ pub fn Pass(comptime Tri: type) type {
             const thor_sel_mod = @import("cuda_thor_select.zig");
 
             // prompt rows: selections for up to fused_rows rows, then one fused launch (chunks merged in the program)
-            const fused = n > att_rows and self.tri.fusedAttentionOwned();
+            const tail_span = n - start_g0;
+            const fused = tail_span > att_rows and self.tri.fusedAttentionOwned();
             const use_compact = fused and self.seq.kv_nvfp4 and h.eql(.full) and
                 self.k.thor_attn != null and self.k.thor_attn.?.useCompactSelect() and
-                self.k.thor_select != null and n >= thor_sel_mod.min_rows;
+                self.k.thor_select != null and tail_span >= thor_sel_mod.min_rows;
             const group: usize = if (!fused) att_rows else if (use_compact) self.k.thor_attn.?.fusedRows() else parts.fused_rows;
 
             // Chunk-shared RoPE LUT + direct HK-major KV / FP8 Q emission for NVFP4 text prompt passes.
@@ -806,7 +962,7 @@ pub fn Pass(comptime Tri: type) type {
             if (self.seq.kv_nvfp4 and self.seq.media == null and self.lanes.len == 0 and h.eql(.full)) {
                 if (self.k.thor_attn) |ta| {
                     if (ta.canUseRopeLut(n)) {
-                        const tail_rem = n % group;
+                        const tail_rem = tail_span % group;
                         const all_tc = fused and (tail_rem == 0 or tail_rem >= thor_attn_mod.tc_min_rows) and
                             thor_attn_mod.keyLimit(self.pos0 + n, self.seq.cap) <= ta.bf16_kv_max_keys;
                         if (try ta.prepKv4Lut(
@@ -885,7 +1041,7 @@ pub fn Pass(comptime Tri: type) type {
                                     st.rope_valid = false;
                                     self.media_rope_ready = false;
                                 }
-                                const tail_rem = n % group;
+                                const tail_rem = tail_span % group;
                                 const all_tc = fused and (tail_rem == 0 or tail_rem >= thor_attn_mod.tc_min_rows) and
                                     thor_attn_mod.keyLimit(self.pos0 + n, self.seq.cap) <= ta.bf16_kv_max_keys;
                                 if (try ta.prepKv4Lut(
@@ -925,7 +1081,7 @@ pub fn Pass(comptime Tri: type) type {
             if (!prep_done) try self.attnRowsCache(lw, ai, pa, n, at);
 
             const want_gate = gated_out != 0 and fused;
-            var g0: usize = 0;
+            var g0: usize = start_g0;
             while (g0 < n) : (g0 += group) {
                 const gm = @min(group, n - g0);
                 const g_compact = use_compact and gm >= thor_attn_mod.tc_min_rows;
@@ -982,7 +1138,7 @@ pub fn Pass(comptime Tri: type) type {
                         const layer_lim = self.pos0 + n;
                         const g_gate_p: u64 = if (want_gate) pa + g0 * pn * 2 else 0;
                         const g_gated: u64 = if (want_gate) gated_out + g0 * qr else 0;
-                        const epiq_out_w: ?cuda.qmmf.Weight = if (want_gate and gated_out == s.gated and self.m.collective == null and lw.dense_cut == null and lw.out.exl3 == null) lw.out.native else null;
+                        const epiq_out_w: ?cuda.qmmf.Weight = if (start_g0 == 0 and want_gate and gated_out == s.gated and self.m.collective == null and lw.dense_cut == null and lw.out.exl3 == null) lw.out.native else null;
                         const res = try ta.runKv4Opt(self.stream, q0, kc, vc, p0, o0, g_gated, base_ids, base_nk, base_spr, gm, h.kv, keys, self.seq.cap, pg, sel_idw_arg, g_gate_p, pn, g0, layer_lim, epiq_out_w);
                         var path: []const u8 = "thor_kv4";
                         if (res == .not_handled) {
@@ -1408,6 +1564,18 @@ pub fn Pass(comptime Tri: type) type {
         }
 
         /// One chunk of rows at positions pos0.. through every layer and the head.
+        /// V17-B4 Tier-2: decompress in-place Block-32 INT8 `s.h` back to BF16 using idle `s.proj` staging.
+        fn decompressI8HIfActive(self: *Self, n: usize) !void {
+            if (self.k.thor_hc) |th| {
+                if (th.i8HRows() > 0) {
+                    const s = self.s;
+                    try th.decompressHFromI8(self.stream, s.h, s.proj, n);
+                    try self.copy(s.h, s.proj, n * wide * 2);
+                    th.setI8HRows(0);
+                }
+            }
+        }
+
         pub fn chunk(self: *Self, ids: []const u32, pos0: usize, logits_host: ?[]u8) !void {
             const s = self.s;
             const n = ids.len;
@@ -1433,6 +1601,15 @@ pub fn Pass(comptime Tri: type) type {
             self.pending_moe_bf16 = false;
             self.shared_direct = false;
             self.y16 = false;
+            self.l39_orig_rows = 0;
+            if (self.k.thor_hc) |th| th.setI8HRows(0);
+            defer {
+                if (self.k.thor_hc) |th| th.setI8HRows(0);
+                if (self.l39_orig_rows != 0) {
+                    self.rows = self.l39_orig_rows;
+                    self.l39_orig_rows = 0;
+                }
+            }
             self.media_rope_ready = false;
             defer if (self.media_rope_ready) {
                 if (self.k.thor_attn) |ta| if (ta.kv_state) |st| {
@@ -1456,6 +1633,12 @@ pub fn Pass(comptime Tri: type) type {
                 }
                 try @import("cuda_media.zig").inject(self.seq.media, self.lanes, self.stream, s.h, self.pos0, n);
             }
+            const taps_mod = @import("cuda_batch_taps.zig");
+            const use_i8_h = self.lanes.len == 0 and self.m.collective == null and
+                self.hooks.prompt and self.hooks.keep == null and self.hooks.moe_add == null and
+                !self.prefill_last and self.split == .full and n >= 256 and
+                s.slots == wt.slots and (!taps_mod.on() or taps_mod.plan.mode == .mixed) and
+                self.k.thor_hc != null and self.k.thor_hc.?.canV17I8H();
             const l0: usize = if (self.split == .post_ple) ple_layer else 0;
             for (self.m.layers[l0..], l0..) |*lw, layer| {
                 const keep: LayerKeep = if (self.hooks.keep) |kp| kp.layers[layer] else .{};
@@ -1489,6 +1672,30 @@ pub fn Pass(comptime Tri: type) type {
                     }
                     if (self.pending != null) try self.writeback(0, n);
                     try self.pleBlock(lw, ids);
+                    if (use_i8_h) {
+                        const thor_hc_mod = @import("cuda_thor_hc.zig");
+                        const th = self.k.thor_hc.?;
+                        try th.compressHToI8(self.stream, s.h, s.proj, n);
+                        try self.copy(s.h, s.proj, thor_hc_mod.i8TotalBytes(n));
+                        th.setI8HRows(n);
+                    }
+                }
+                if (self.k.thor_hc) |th| {
+                    if (th.i8HRows() > 0) {
+                        const thor_hc_mod = @import("cuda_thor_hc.zig");
+                        const is_last_layer = (layer + 1 == self.m.layers.len);
+                        const pend_ok = self.pending == null or
+                            ((self.pending_f32 or self.y16) and self.shared_direct and th.peekSharedBf16());
+                        const w_ok = lw.attn_hc.down.native != null and lw.attn_hc.up.native != null and
+                            th.canPingPong(lw.attn_hc.down.native.?);
+                        const attn_i8_ok = !is_last_layer and pend_ok and w_ok and
+                            !hc.fuses(self, lw.attn_hc, n, keep.attn_hc) and
+                            thor_hc_mod.ThorHc.takes(n, s.cap * wide * 2);
+                        if (!attn_i8_ok) {
+                            if (!is_last_layer) std.log.info("v17_i8_h: early decompress L{d} attn (pend_ok={} w_ok={} y16={} f32={} sh_dir={} sh_bf16={})", .{ layer, pend_ok, w_ok, self.y16, self.pending_f32, self.shared_direct, th.peekSharedBf16() });
+                            try self.decompressI8HIfActive(n);
+                        }
+                    }
                 }
                 if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
@@ -1501,24 +1708,63 @@ pub fn Pass(comptime Tri: type) type {
                 }
                 try @import("cuda_batch_taps.zig").capture(self, layer, n);
                 self.zero_slices = zs.usable(self.s.part_zero, keep.mix_branch, self.m.collective != null, lw.out.native != null or lw.out.exl3 != null) and (!zs.usesRht4Slices(lw.out.native, n, s.cap) or thorTakesF32Out(self.k, self.stream, n, lw.out));
+                const l39_tail = v17L39LiveTailRows(
+                    v17SkipL39TailEnabled(),
+                    layer + 1 == self.m.layers.len,
+                    lw.linear,
+                    self.m.collective == null,
+                    self.lanes.len,
+                    self.prefill_last,
+                    self.hooks.prompt,
+                    self.hooks.keep != null,
+                    self.hooks.moe_add != null,
+                    self.hooks.logits,
+                    self.hooks.streams != 0,
+                    @import("cuda_batch_taps.zig").on(),
+                    @import("cuda_lanes_taps.zig").wants_hc4,
+                    self.pos0,
+                    n,
+                    @import("cuda_batch_head.zig").mtpPrefillMax(),
+                );
                 if (lw.linear) {
                     try self.gdnBlock(lw, layer, wt.linearIndex(layer), keep);
+                } else if (l39_tail) |tail_need| {
+                    try self.attnBlockTail(lw, wt.attnIndex(layer), tail_need);
+                    if (tail_need == 0) {
+                        self.zero_slices = false;
+                        break;
+                    }
                 } else {
                     try self.attnBlockKeep(lw, wt.attnIndex(layer), keep);
                 }
-                if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
+                const row_n = self.rows;
+                if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, row_n * dims, self.out_slices);
                 const zero = self.zero_slices;
-                const sl = zs.slices(zero, s.cap, n, self.out_slices);
+                const sl = zs.slices(zero, s.cap, row_n, self.out_slices);
                 self.zero_slices = false;
                 if (layer + 1 == self.m.layers.len and self.unreadTail()) break;
-                if (hc.fuses(self, lw.mlp_hc, n, keep.mlp_hc)) {
-                    try hc.writebackNormSlices(self, lw.mlp_hc, sl.stride, n, sl.count, zero);
-                    try hc.readoutNative(self, lw.mlp_hc, 0, n);
-                } else if (try thor_pass.wbAndReadoutSlices(self, lw, sl.stride, n, sl.count, zero, keep.mlp_hc)) {
+                if (self.k.thor_hc) |th| {
+                    if (th.i8HRows() > 0) {
+                        const thor_hc_mod = @import("cuda_thor_hc.zig");
+                        const w_ok = lw.mlp_hc.down.native != null and lw.mlp_hc.up.native != null and
+                            th.canPingPong(lw.mlp_hc.down.native.?);
+                        const mlp_i8_ok = row_n == n and (sl.count == 1 or zero) and th.peekPartBf16() and w_ok and
+                            !hc.fuses(self, lw.mlp_hc, row_n, keep.mlp_hc) and
+                            thor_hc_mod.ThorHc.takes(row_n, s.cap * wide * 2);
+                        if (!mlp_i8_ok) {
+                            std.log.info("v17_i8_h: early decompress L{d} mlp (count={d} zero={} part_bf16={} w_ok={})", .{ layer, sl.count, zero, th.peekPartBf16(), w_ok });
+                            try self.decompressI8HIfActive(n);
+                        }
+                    }
+                }
+                if (hc.fuses(self, lw.mlp_hc, row_n, keep.mlp_hc)) {
+                    try hc.writebackNormSlices(self, lw.mlp_hc, sl.stride, row_n, sl.count, zero);
+                    try hc.readoutNative(self, lw.mlp_hc, 0, row_n);
+                } else if (try thor_pass.wbAndReadoutSlices(self, lw, sl.stride, row_n, sl.count, zero, keep.mlp_hc)) {
                     // L2-hot stripped wb_slices -> mlp_hc.down -> mlp_hc.upmix[_dual]
                 } else {
-                    if (!try thor_pass.writebackSlices(self, sl.stride, n, sl.count, zero)) try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
-                    try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
+                    if (!try thor_pass.writebackSlices(self, sl.stride, row_n, sl.count, zero)) try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, row_n, dims, streams, 4, 1, 1, sl.count);
+                    try self.readoutKeep(lw.mlp_hc, 0, row_n, keep.mlp_hc);
                 }
                 try self.moeBlockKeep(lw, keep);
                 try self.moeAdds(layer, keep);
@@ -1834,4 +2080,40 @@ test "V16.6-B4 media-only W4A4 MoE threshold env gating, scratch fit at n=256..1
         const avail = pairs * wt.moe_w * 2;
         try t.expect(need <= avail);
     }
+}
+
+
+test "V17-B1 Layer-39 dead-tail skip: default OFF, auto-disabled on .all/score, exact 0/1/2048 tail sizing" {
+    const t = std.testing;
+    try t.expect(!v17SkipL39TailEnabledFor(null));
+    try t.expect(!v17SkipL39TailEnabledFor("0"));
+    try t.expect(!v17SkipL39TailEnabledFor("off"));
+    try t.expect(v17SkipL39TailEnabledFor("1"));
+    try t.expect(v17SkipL39TailEnabledFor("true"));
+    try t.expect(v17SkipL39TailEnabledFor("ON"));
+
+    // Disabled by default
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(false, true, false, true, 0, false, true, false, false, .last, false, false, false, 0, 32768, 4096));
+    // Auto-disabled on flashnext-score-35b / prompt_logprobs (.all), non-last layer, linear, keep, multi-lane, small M
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .all, false, false, false, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, false, false, true, 0, false, true, false, false, .last, false, false, false, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, true, true, 0, false, true, false, false, .last, false, false, false, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, true, false, .last, false, false, false, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 2, false, true, false, false, .last, false, false, false, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, false, false, false, 0, 15, 4096));
+
+    // Non-final chunk (.none), no HC4 drafter => 0 post-KV rows (100% skip)
+    try t.expectEqual(@as(?usize, 0), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .none, false, false, false, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, 0), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .none, true, true, false, 0, 32768, 4096));
+
+    // Final chunk (.last), no drafter or DFlash2 => 1 live row
+    try t.expectEqual(@as(?usize, 1), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, false, false, false, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, 1), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, true, true, false, 0, 32768, 4096));
+
+    // Q4-DSpark-16 (taps_on + wants_hc4): long prompts keep exact 2048 trailing HC4 rows; short prompts <= 4097 stay full
+    try t.expectEqual(@as(?usize, 2048), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, true, true, true, 0, 32564, 4096));
+    try t.expectEqual(@as(?usize, 2048), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .none, true, true, true, 0, 32768, 4096));
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, true, true, true, 0, 4096, 4096));
+    // Overlap guard: n = 3000 with need = 2048 (pos0 = 8192) => 2048 * 2 > 3000 => null (safe full path)
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, true, true, true, 8192, 3000, 4096));
 }
