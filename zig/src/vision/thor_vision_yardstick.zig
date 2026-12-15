@@ -144,6 +144,7 @@ pub fn main(init: std.process.Init) !u8 {
     var reps: usize = 5;
     var per_req_alloc: bool = false;
     var force_cpu_prep: bool = false;
+    var profile_rep: bool = false;
     var save_golden: ?[]const u8 = null;
     var check_golden: ?[]const u8 = null;
 
@@ -172,6 +173,8 @@ pub fn main(init: std.process.Init) !u8 {
             per_req_alloc = true;
         } else if (std.mem.eql(u8, a, "--cpu-prep")) {
             force_cpu_prep = true;
+        } else if (std.mem.eql(u8, a, "--profile-rep")) {
+            profile_rep = true;
         } else if (std.mem.eql(u8, a, "--save-golden") and ai + 1 < args.len) {
             ai += 1;
             save_golden = args[ai];
@@ -258,7 +261,13 @@ pub fn main(init: std.process.Init) !u8 {
         const rep_alloc_ms = try gpa.alloc(f64, reps);
         defer gpa.free(rep_alloc_ms);
 
+        const ProfFn = *const fn () callconv(.c) cuda.abi.Result;
+        const prof_start = if (profile_rep) driver.lib.lookup(ProfFn, "cuProfilerStart") else null;
+        const prof_stop = if (profile_rep) driver.lib.lookup(ProfFn, "cuProfilerStop") else null;
         for (0..reps) |r| {
+            if (profile_rep and r == 0) {
+                if (prof_start) |f| _ = f();
+            }
             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
             if (per_req_alloc) {
                 var tmp_out = try cuda.DeviceBuffer.alloc(&driver, out_bytes);
@@ -281,6 +290,9 @@ pub fn main(init: std.process.Init) !u8 {
                 const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
                 rep_ms[r] = @as(f64, @floatFromInt(t1 - t0)) / 1e6;
                 rep_alloc_ms[r] = 0.0;
+            }
+            if (profile_rep and r == 0) {
+                if (prof_stop) |f| _ = f();
             }
         }
 
