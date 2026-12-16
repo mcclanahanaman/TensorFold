@@ -770,7 +770,11 @@ pub const NvDec = struct {
             .ulMaxNumDecodeSurfaces = @max(sl.num_decode_surfaces, 20),
             .ulClockRate = 0,
             .ulErrorThreshold = 100,
-            .ulMaxDisplayDelay = 2,
+            .ulMaxDisplayDelay = if (blk_d: {
+                const raw = std.c.getenv("TF_THOR_V191_VIDEO_POOL_FAST") orelse break :blk_d false;
+                const sp = std.mem.span(raw);
+                break :blk_d std.mem.eql(u8, sp, "1") or std.ascii.eqlIgnoreCase(sp, "true");
+            }) 0 else 2,
             .pUserData = &sess,
             .pfnSequenceCallback = onSequence,
             .pfnDecodePicture = onDecode,

@@ -95,6 +95,10 @@ pub fn v19LruFastEnabled() bool {
     return parseBoolEnv(envSlice("TF_THOR_V19_VIDEO_LRU_FAST"));
 }
 
+pub fn v191PoolFastEnabled() bool {
+    return parseBoolEnv(envSlice("TF_THOR_V191_VIDEO_POOL_FAST"));
+}
+
 pub fn maxBatchPatches() usize {
     return parseMaxBatchPatches(envSlice("TF_THOR_V166_MAX_PATCHES"));
 }
@@ -1001,7 +1005,7 @@ pub const Media = struct {
 
         if (lru != null and lru_cap_bytes > 0) {
             try m.encodeWithLru(a, enc, images, from, pool, lru.?, lru_cap_bytes, patch_limit, lock_global_lru);
-            try enc.stream.synchronize();
+            if (!v191PoolFastEnabled()) try enc.stream.synchronize();
             return m;
         }
 
