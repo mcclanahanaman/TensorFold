@@ -361,6 +361,22 @@ pub const v19_pool_dir_env = "TF_THOR_V19_DSPARK24_POOL_DIR";
 pub const v19_force_domain_env = "TF_THOR_V19_DSPARK24_FORCE_DOMAIN";
 pub const v19_tree_m_env = "TF_THOR_V19_TREE_M";
 pub const v19_max_depth_env = "TF_THOR_V19_DSPARK24_MAX_DEPTH";
+// V19.1 opt-in Solo Prose & Concurrency levers (ALL strictly default OFF = 0 -> Step-0 invariance):
+pub const v191_conf_hard_m_env = "TF_THOR_V191_CONF_HARD_M";
+pub const v191_conf_tau_env = "TF_THOR_V191_CONF_TAU";
+pub const v191_conf_pcut_env = "TF_THOR_V191_CONF_PCUT";
+pub const v191_conf_min_m_env = "TF_THOR_V191_CONF_MIN_M";
+pub const v191_draft_adapt_env = "TF_THOR_V191_DRAFT_ADAPT";
+pub const v191_fix_sink_env = "TF_THOR_V191_FIX_SINK";
+pub const v191_lazy_kv_zero_env = "TF_THOR_V191_LAZY_KV_ZERO";
+pub const v191_batch_vocab32k_env = "TF_THOR_V191_BATCH_VOCAB32K";
+pub const v191_drain_conf_m_env = "TF_THOR_V191_DRAIN_CONF_M";
+pub const v191_solo_hold_graph_env = "TF_THOR_V191_SOLO_HOLD_GRAPH";
+pub const v191_prose_mtp_env = "TF_THOR_V191_PROSE_MTP";
+pub const v191_prose_mtp_ema_env = "TF_THOR_V191_PROSE_MTP_EMA";
+pub const v191_prose_mtp_depth_env = "TF_THOR_V191_PROSE_MTP_DEPTH";
+pub const v191_prose_mtp_hard_env = "TF_THOR_V191_PROSE_MTP_HARD";
+pub const v191_prose_mtp_min_rounds_env = "TF_THOR_V191_PROSE_MTP_MIN_ROUNDS";
 
 pub fn parseBoolEnv(raw: ?[]const u8) bool {
     const s = raw orelse return false;
@@ -719,6 +735,114 @@ pub fn selectConfidenceHorizon(
         best_m = max_m;
     }
     return best_m;
+}
+
+pub const v191_bucket_horizons = [_]u32{ 3, 4, 5, 6, 8, 10, 12, 16 };
+
+pub fn parseV191ConfHardMode(raw: ?[]const u8) u8 {
+    const str = raw orelse return 0;
+    const t = std.mem.trim(u8, str, " \t\r\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return 0;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "hard")) return 1;
+    if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "hybrid")) return 2;
+    if (std.mem.eql(u8, t, "3") or std.ascii.eqlIgnoreCase(t, "bucket")) return 3;
+    return 0;
+}
+
+pub fn parseV191ProseMtpMode(raw: ?[]const u8) u8 {
+    const str = raw orelse return 0;
+    const t = std.mem.trim(u8, str, " \t\r\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return 0;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "auto")) return 1;
+    if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "force")) return 2;
+    if (std.mem.eql(u8, t, "3") or std.ascii.eqlIgnoreCase(t, "think")) return 3;
+    return 0;
+}
+
+/// V19.1 True Hard-Cut Confidence-Adaptive Verify Width (`TF_THOR_V191_CONF_HARD_M`):
+/// - mode 1 (`hard`): stops at first step `k` where cumulative calibrated survival `< tau` (or raw `p_k < p_cut`),
+///   clamped to `[min_m, limit_depth + 1]`, and forces exact `M = keep_d + 1` via `surv_out[0..keep_d] = 1.0, [keep_d..] = 0.0`.
+/// - mode 2 (`hybrid`): applies `min_m` floor + hard-cut ceiling at `tau`, keeping calibrated `surv` inside `[min_m-1 .. keep_d)`.
+/// - mode 3 (`bucket`): selects cost-optimal `M in {3,4,5,6,8,10,12,16}` (>= `min_m`) maximizing `E[tok(M)] / (verify_ms(M)+draft_ms)`
+///   and pins exact `M` via `surv_out[0..keep_d] = 1.0, [keep_d..] = 0.0` (zero `lone_costs` drift / graph thrash).
+pub fn selectHardCutHorizon(
+    conf_probs: []const f32,
+    limit_depth: u32,
+    window_costs: []const Cost,
+    draft_ms: f64,
+    temp: f32,
+    mode: u8,
+    tau: f64,
+    p_cut: f64,
+    min_m_in: u32,
+    surv_out: []f64,
+) u32 {
+    const n_eff: usize = @min(@min(conf_probs.len, @as(usize, limit_depth)), max_depth);
+    if (n_eff == 0) {
+        @memset(surv_out, 0.0);
+        return 1;
+    }
+    var surv: [max_block]f64 = @splat(0.0);
+    var prod: f64 = 1.0;
+    for (0..n_eff) |j| {
+        const q = calibrateConfProb(conf_probs[j], temp);
+        prod *= q;
+        surv[j] = prod;
+    }
+    const max_m: u32 = @intCast(n_eff + 1);
+    const min_m: u32 = @min(@max(@as(u32, 2), min_m_in), max_m);
+    const min_d: usize = @intCast(min_m - 1);
+
+    var chosen_m: u32 = min_m;
+    if (mode == 3) {
+        var best_tps: f64 = -1.0;
+        for (v191_bucket_horizons) |cand| {
+            if (cand < min_m or cand > max_m) continue;
+            var expected: f64 = 1.0;
+            for (0..cand - 1) |j| expected += surv[j];
+            const step_ms = @max(0.1, lookupWindowMs(window_costs, cand) + draft_ms);
+            const tps = expected / step_ms;
+            if (tps > best_tps) {
+                best_tps = tps;
+                chosen_m = cand;
+            }
+        }
+        if (best_tps < 0.0) chosen_m = max_m;
+    } else {
+        var cut_d: usize = n_eff;
+        for (0..n_eff) |j| {
+            const raw_p: f64 = @floatCast(conf_probs[j]);
+            if (surv[j] < tau or (p_cut > 0.0 and raw_p < p_cut)) {
+                cut_d = j;
+                break;
+            }
+        }
+        const keep_d = @max(min_d, @min(cut_d, n_eff));
+        chosen_m = @intCast(keep_d + 1);
+    }
+
+    const keep_d: usize = @min(n_eff, @as(usize, chosen_m -| 1));
+    const out_lim = @min(surv_out.len, n_eff);
+    for (0..out_lim) |j| {
+        if (j >= keep_d) {
+            surv_out[j] = 0.0;
+        } else if (mode == 2) {
+            surv_out[j] = if (j < min_d) 1.0 else surv[j];
+        } else {
+            surv_out[j] = 1.0;
+        }
+    }
+    for (out_lim..surv_out.len) |j| surv_out[j] = 0.0;
+    return chosen_m;
+}
+
+/// V19.1 adaptive solo draft depth: when rolling `chosen_m` stays low (e.g. high-entropy prose),
+/// draft 7 tokens (`bs=8`, `lm_head_q3_bf16_m8`) instead of 15 (`bs=16`) to cut draft latency ~2x,
+/// expanding immediately back to full `req_depth` on any high-confidence spike (`last_chosen_m >= 7`).
+pub fn chooseSoloDraftDepth(req_depth: u32, adapt_on: bool, ema_chosen_m: f64, last_chosen_m: u32) u32 {
+    if (!adapt_on or req_depth <= 7) return req_depth;
+    if (ema_chosen_m <= 6.5 and last_chosen_m <= 6) return 7;
+    return req_depth;
 }
 
 /// Build the exact 5-token rolling history `{t5, t4, t3, t2, anchor}` for WideEngram-56 + Markov.
@@ -1167,7 +1291,7 @@ pub const HoldGraphKey = struct {
 };
 
 pub fn isHoldGraphCanonicalB(b_cnt: usize) bool {
-    return b_cnt == 2 or b_cnt == 4 or b_cnt == 8 or b_cnt == 16 or b_cnt == 24 or b_cnt == 32 or b_cnt == 48 or b_cnt == 64;
+    return b_cnt == 1 or b_cnt == 2 or b_cnt == 4 or b_cnt == 8 or b_cnt == 16 or b_cnt == 24 or b_cnt == 32 or b_cnt == 48 or b_cnt == 64;
 }
 
 /// Warmup runs before capturing a `holdBatch` CUDA graph:
@@ -1876,6 +2000,9 @@ const Mx8State = struct {
         try state.prewarmShape(stream, .mx8, h_dim, h_dim, state.layers[0].w_o.qPtr(), state.layers[0].w_o.sfPtr(), probe_y.ptr, mx_ms);
         try state.prewarmShape(stream, .mx8, 2 * inter, h_dim, state.layers[0].w_gu.qPtr(), state.layers[0].w_gu.sfPtr(), probe_y.ptr, mx_ms);
         try state.prewarmShape(stream, .mx8, h_dim, inter, state.layers[0].w_dn.qPtr(), state.layers[0].w_dn.sfPtr(), probe_y.ptr, mx_ms);
+        if (ds.v191_batch_vocab32k and v_sub > 32768) {
+            try state.prewarmShape(stream, .mx8, 32768, h_dim, state.lm_head.qPtr(), state.lm_head.sfPtr(), probe_y.ptr, mx_ms);
+        }
         try state.prewarmShape(stream, .mx8, v_sub, h_dim, state.lm_head.qPtr(), state.lm_head.sfPtr(), probe_y.ptr, mx_ms);
 
         // BF16 conv_proj [512, 2048]
@@ -2324,11 +2451,20 @@ const StreamState = struct {
     /// V19 DSpark-24 assigned pool specialist (0=deep, 1=think, 2=webpy, 3=go) & optional --tree-m 16 proposal.
     specialist_idx: u8 = 0,
     held_tree: TreeProposal16 = .{},
+    /// V19.1 per-stream adaptive draft depth, warm-cache sink guard, and solo MTP router state.
+    sink_pins_valid: bool = false,
+    ema_chosen_m: f64 = 16.0,
+    solo_dspark_rounds: u32 = 0,
+    solo_dspark_kept_sum: u64 = 0,
+    solo_ema_kept: f64 = 2.5,
+    use_mtp_solo: bool = false,
 };
 
 const Stats = struct {
     asked: [max_block]u64 = @splat(0),
     kept: [max_block]u64 = @splat(0),
+    chosen_m_hist: [max_block + 2]u64 = @splat(0),
+    mtp_solo_rounds: u64 = 0,
     last: std.AutoHashMapUnmanaged(*lanes.Stream, u32) = .empty,
 };
 
@@ -2491,6 +2627,22 @@ pub const DSpark16 = struct {
     v19_max_depth: u32 = 15,
     mk_vocab: u32 = 32768,
     pool_extra: [3]?SpecialistBundle = .{ null, null, null }, // indices 0->think, 1->webpy, 2->go
+    // V19.1 opt-in prose & concurrency levers (all strictly default OFF = 0 -> Step-0 invariance)
+    v191_conf_hard_m: u8 = 0,
+    v191_conf_tau: f64 = 0.18,
+    v191_conf_pcut: f64 = 0.0,
+    v191_conf_min_m: u32 = 4,
+    v191_draft_adapt: bool = false,
+    v191_fix_sink: bool = false,
+    v191_lazy_kv_zero: bool = false,
+    v191_batch_vocab32k: bool = false,
+    v191_drain_conf_m: bool = false,
+    v191_solo_hold_graph: bool = false,
+    v191_prose_mtp: u8 = 0,
+    v191_prose_mtp_ema: f64 = 1.25,
+    v191_prose_mtp_depth: u32 = 5,
+    v191_prose_mtp_hard: bool = false,
+    v191_prose_mtp_min_rounds: u32 = 8,
     stats: Stats = .{},
     vtable: lanes.drafter.Drafter.VTable = undefined,
 
@@ -2610,6 +2762,9 @@ pub const DSpark16 = struct {
         errdefer out_buf.free();
         var dlogits_buf = try cuda.DeviceBuffer.alloc(self.d, h.ids.len * 2);
         errdefer dlogits_buf.free();
+        const mtp_layout = mtp.Draft.Layout.of(.full);
+        var best_buf = try cuda.DeviceBuffer.alloc(self.d, @import("cuda_mtp_draft.zig").bestBytes(mtp_layout.rows));
+        errdefer best_buf.free();
         const host = try self.gpa.alloc(u16, h.ids.len);
         errdefer self.gpa.free(host);
 
@@ -2632,10 +2787,10 @@ pub const DSpark16 = struct {
             .out = out_buf,
             .logits = empty,
             .dlogits = dlogits_buf,
-            .best = empty,
+            .best = best_buf,
             .saved = empty,
             .spare = @splat(empty),
-            .layout = mtp.Draft.Layout.of(.full),
+            .layout = mtp_layout,
             .host = host,
         };
         return &st.mtp_draft.?;
@@ -2662,6 +2817,7 @@ pub const DSpark16 = struct {
 
     fn freeStreamState(self: *DSpark16, st: *StreamState, allow_pool: bool) void {
         if (st.mtp_draft) |*dr| {
+            dr.best.free();
             dr.dlogits.free();
             dr.out.free();
             dr.streams.free();
@@ -2883,7 +3039,7 @@ pub const DSpark16 = struct {
         const kv_q3_off: u64 = 64 * 16 * 3 * 32 * 16; // rows 2048..2559 of [2560, 2048]
         const kv_s3_off: u64 = 64 * 16 * 32 * 4;
         const layer_kv_bytes = self.layerKvBytes();
-        const use_sink = w.photon_sink_pins > 0 and self.k.prep_qkv_rope_ring_sink != null;
+        const use_sink = w.photon_sink_pins > 0 and self.k.prep_qkv_rope_ring_sink != null and (!self.v191_fix_sink or st.sink_pins_valid);
 
         var done: usize = 0;
         while (done < effective) {
@@ -3041,10 +3197,11 @@ pub const DSpark16 = struct {
         const total: usize = if (it.rows) |r| r.len else it.features.rows;
         if (total == 0) return;
         const w = self.weightsFor(st.specialist_idx);
+        if (it.start == 0) st.sink_pins_valid = true;
 
         // PHOTON R-pinned ring (R=32): on long prompt chunks starting below R, pin [0..R) first,
         // then absorb only the final W_loc = ring_cap - R rows (zero intra-ring overwrite of sink slots!).
-        if (w.photon_sink_pins > 0 and it.rows == null and total > ring_cap) {
+        if (w.photon_sink_pins > 0 and (!self.v191_fix_sink or st.sink_pins_valid) and it.rows == null and total > ring_cap) {
             const sp: usize = @intCast(w.photon_sink_pins);
             const w_loc: usize = ring_cap - sp;
             const prefix_n: usize = if (it.start < sp) @min(total, sp - @as(usize, @intCast(it.start))) else 0;
@@ -3071,7 +3228,7 @@ pub const DSpark16 = struct {
         const hkv: usize = self.cfg.num_kv_heads;
         const qkv_dim: usize = (hq + 2 * hkv) * self.cfg.head_dim;
         const layer_kv_bytes = self.layerKvBytes();
-        const use_sink = w.photon_sink_pins > 0 and self.k.attn_splitk_ring_sink != null;
+        const use_sink = w.photon_sink_pins > 0 and self.k.attn_splitk_ring_sink != null and (!self.v191_fix_sink or st.sink_pins_valid);
 
         // Embed lookup (target BF16 embed_tokens) + Layer 0 input_layernorm
         try self.run(self.k.embed_rmsnorm, .{ bs, 1, 1 }, .{ 256, 1, 1 }, .{
@@ -3495,11 +3652,12 @@ pub const DSpark16 = struct {
     fn holdOne(self: *DSpark16, it: lanes.drafter.Hold) !void {
         const st = self.streams.getPtr(it.stream) orelse return error.UnknownStream;
         const w = self.weightsFor(st.specialist_idx);
-        const depth: u32 = @min(it.depth, self.v19_max_depth);
-        if (depth == 0) {
+        const req_depth: u32 = @min(it.depth, self.v19_max_depth);
+        if (req_depth == 0) {
             st.held_depth = 0;
             return;
         }
+        const depth: u32 = chooseSoloDraftDepth(req_depth, self.v191_draft_adapt, st.ema_chosen_m, st.chosen_m);
         const bs: usize = @as(usize, depth) + 1;
         const anchor_pos: i64 = @intCast(it.position -| 1);
 
@@ -3582,19 +3740,40 @@ pub const DSpark16 = struct {
 
         @memcpy(st.held_toks[0..depth], out_toks_pin);
         @memcpy(st.held_conf[0..depth], out_conf_pin);
-        st.held_depth = depth;
+        for (depth..req_depth) |j| {
+            st.held_toks[j] = it.pending;
+            st.held_conf[j] = 0.0;
+            st.held_probs[j] = 0.0;
+        }
+        st.held_depth = req_depth;
 
-        // Compute temperature-calibrated cumulative survival probabilities for lanes.allocateDrafts.
-        const chosen_m = selectConfidenceHorizon(
-            st.held_conf[0..depth],
-            depth,
-            self.costs[0..self.n_costs],
-            self.draft_ms,
-            temp,
-            st.held_probs[0..depth],
-        );
+        // Compute calibrated survival probabilities (or V19.1 hard-cut exact verify width M) for lanes.allocateDrafts.
+        const chosen_m: u32 = if (self.v191_conf_hard_m != 0)
+            selectHardCutHorizon(
+                st.held_conf[0..depth],
+                depth,
+                self.costs[0..self.n_costs],
+                self.draft_ms,
+                temp,
+                self.v191_conf_hard_m,
+                self.v191_conf_tau,
+                self.v191_conf_pcut,
+                self.v191_conf_min_m,
+                st.held_probs[0..depth],
+            )
+        else
+            selectConfidenceHorizon(
+                st.held_conf[0..depth],
+                depth,
+                self.costs[0..self.n_costs],
+                self.draft_ms,
+                temp,
+                st.held_probs[0..depth],
+            );
         st.chosen_m = chosen_m;
-        if (self.conf_m_mode == 2) {
+        st.ema_chosen_m = 0.6 * st.ema_chosen_m + 0.4 * @as(f64, @floatFromInt(chosen_m));
+        if (chosen_m < self.stats.chosen_m_hist.len) self.stats.chosen_m_hist[chosen_m] += 1;
+        if (self.v191_conf_hard_m == 0 and self.conf_m_mode == 2) {
             const keep_drafts: usize = @min(@as(usize, depth), @as(usize, chosen_m -| 1));
             for (keep_drafts..depth) |j| st.held_probs[j] = 0.0;
         }
@@ -4030,8 +4209,10 @@ pub const DSpark16 = struct {
             });
         }
 
-        // 4. Batched 32K lm_head (V15-C3 MXFP8 tcgen05 when m_pred >= min_m, else Q3) + WideEngram-56 + INT8 DP4A Markov
-        const v_sub: usize = self.cfg.draft_vocab_size;
+        // 4. Batched lm_head (V15-C3 MXFP8 tcgen05 when m_pred >= min_m, else Q3) + WideEngram-56 + INT8 DP4A Markov.
+        // V19.1 (`TF_THOR_V191_BATCH_VOCAB32K=1`): slice exact 32K hot-vocab prefix of 98K DSpark-24 on B>=2 (3x less DRAM!).
+        const v_sub_full: usize = self.cfg.draft_vocab_size;
+        const v_sub: usize = if (self.v191_batch_vocab32k and v_sub_full > 32768 and b_cnt >= 2) 32768 else v_sub_full;
         const n_blks: usize = (v_sub + 255) / 256;
         const red_threads: usize = ((n_blks + 31) / 32) * 32;
 
@@ -4251,7 +4432,8 @@ pub const DSpark16 = struct {
         for (items, 0..) |it, bi| {
             const st = self.streams.getPtr(it.stream) orelse return error.UnknownStream;
             states[bi] = st;
-            const d_b: u32 = @min(it.depth, self.v19_max_depth);
+            const req_d: u32 = @min(it.depth, self.v19_max_depth);
+            const d_b: u32 = if (b_cnt == 1) chooseSoloDraftDepth(req_d, self.v191_draft_adapt, st.ema_chosen_m, st.chosen_m) else req_d;
             depths[bi] = d_b;
             max_d = @max(max_d, d_b);
         }
@@ -4348,7 +4530,7 @@ pub const DSpark16 = struct {
         try self.stream.synchronize();
 
         const eff_uniform_min_b: usize = self.adaptive_depth.effectiveUniformMinB(@intCast(self.uniform_min_b));
-        const uniform = useUniformDepth(self.mode, eff_uniform_min_b, b_cnt);
+        const uniform = useUniformDepth(self.mode, eff_uniform_min_b, b_cnt) and !(self.v191_drain_conf_m and b_cnt <= 8);
         for (0..b_cnt) |bi| {
             const st = states[bi];
             const d_b = depths[bi];
@@ -4357,25 +4539,47 @@ pub const DSpark16 = struct {
                 continue;
             }
             const base = bi * max_d;
+            const req_d_b: u32 = @min(items[bi].depth, self.v19_max_depth);
             @memcpy(st.held_toks[0..d_b], out_toks_pin[base..][0..d_b]);
             @memcpy(st.held_conf[0..d_b], out_conf_pin[base..][0..d_b]);
-            st.held_depth = d_b;
+            for (d_b..req_d_b) |j| {
+                st.held_toks[j] = items[bi].pending;
+                st.held_conf[j] = 0.0;
+                st.held_probs[j] = 0.0;
+            }
+            st.held_depth = req_d_b;
             if (uniform) {
                 // V14-W15B: uniform depth across wide batched DSpark16 lanes (bypass variable conf_m early-stop
                 // so every lane verifies the same depth -> 1 constant SharedKey CUDA graph shape!).
                 @memset(st.held_probs[0..d_b], 1.0);
                 st.chosen_m = d_b + 1;
             } else {
-                const chosen_m = selectConfidenceHorizon(
-                    st.held_conf[0..d_b],
-                    d_b,
-                    self.costs[0..self.n_costs],
-                    self.draft_ms,
-                    temps[bi],
-                    st.held_probs[0..d_b],
-                );
+                const chosen_m: u32 = if (self.v191_conf_hard_m != 0)
+                    selectHardCutHorizon(
+                        st.held_conf[0..d_b],
+                        d_b,
+                        self.costs[0..self.n_costs],
+                        self.draft_ms,
+                        temps[bi],
+                        self.v191_conf_hard_m,
+                        self.v191_conf_tau,
+                        self.v191_conf_pcut,
+                        self.v191_conf_min_m,
+                        st.held_probs[0..d_b],
+                    )
+                else
+                    selectConfidenceHorizon(
+                        st.held_conf[0..d_b],
+                        d_b,
+                        self.costs[0..self.n_costs],
+                        self.draft_ms,
+                        temps[bi],
+                        st.held_probs[0..d_b],
+                    );
                 st.chosen_m = chosen_m;
-                if (self.conf_m_mode == 2) {
+                st.ema_chosen_m = 0.6 * st.ema_chosen_m + 0.4 * @as(f64, @floatFromInt(chosen_m));
+                if (b_cnt == 1 and chosen_m < self.stats.chosen_m_hist.len) self.stats.chosen_m_hist[chosen_m] += 1;
+                if (self.v191_conf_hard_m == 0 and self.conf_m_mode == 2) {
                     const keep_drafts: usize = @min(@as(usize, d_b), @as(usize, chosen_m -| 1));
                     for (keep_drafts..d_b) |j| st.held_probs[j] = 0.0;
                 }
@@ -4439,7 +4643,10 @@ pub const DSpark16 = struct {
             }
             const d_req: u32 = @min(h_it.depth, self.v19_max_depth);
             req_depths[i] = d_req;
-            const cap_d = lanes_draft.hybridMtpDepthCap(n, d_req, mtp_ladder_raw);
+            const cap_d = if (n == 1 and self.v191_prose_mtp != 0)
+                @min(d_req, self.v191_prose_mtp_depth)
+            else
+                lanes_draft.hybridMtpDepthCap(n, d_req, mtp_ladder_raw);
             ds[i] = d;
             counts[i] = @min(cap_d, mtp.max_chain);
             positions[i] = h_it.position;
@@ -4448,16 +4655,29 @@ pub const DSpark16 = struct {
             outs[i] = &st.mtp_chain;
         }
 
-        try self.mtpOps().draftMany(
-            ds[0..n],
-            nexts[0..n],
-            rows[0..n],
-            counts[0..n],
-            positions[0..n],
-            sms[0..n],
-            stops[0..n],
-            outs[0..n],
-        );
+        if (n == 1 and self.v191_prose_mtp != 0) {
+            try self.mtpOps().draft(
+                ds[0],
+                nexts[0],
+                rows[0],
+                positions[0],
+                counts[0],
+                sms[0],
+                stops[0],
+                outs[0],
+            );
+        } else {
+            try self.mtpOps().draftMany(
+                ds[0..n],
+                nexts[0..n],
+                rows[0..n],
+                counts[0..n],
+                positions[0..n],
+                sms[0..n],
+                stops[0..n],
+                outs[0..n],
+            );
+        }
 
         for (holds, 0..) |h_it, i| {
             const st = states[i];
@@ -4470,6 +4690,15 @@ pub const DSpark16 = struct {
                 h_it.pending,
                 req_depths[i],
             );
+            if (n == 1 and self.v191_prose_mtp != 0) {
+                self.stats.mtp_solo_rounds += 1;
+                if (self.v191_prose_mtp_hard) {
+                    const kd: usize = @min(@as(usize, pk.held_depth), @as(usize, pk.chosen_m -| 1));
+                    @memset(st.held_probs[0..kd], 1.0);
+                    @memset(st.held_probs[kd..pk.held_depth], 0.0);
+                }
+                if (pk.chosen_m < self.stats.chosen_m_hist.len) self.stats.chosen_m_hist[pk.chosen_m] += 1;
+            }
             st.held_depth = pk.held_depth;
             st.chosen_m = pk.chosen_m;
             st.sync.onFinishMtp();
@@ -4494,14 +4723,48 @@ pub const DSpark16 = struct {
         holds: []const lanes.drafter.Hold,
     ) !void {
         for (absorbs) |it| {
-            if (!it.prompt) if (self.stats.last.fetchRemove(it.stream)) |asked| {
-                const depth = @min(asked.value, max_depth);
-                self.stats.asked[depth] += 1;
-                self.stats.kept[depth] += (if (it.rows) |r| r.len else it.features.rows) -| 1;
-            };
+            if (!it.prompt) {
+                const kept_d: usize = (if (it.rows) |r| r.len else it.features.rows) -| 1;
+                if (self.stats.last.fetchRemove(it.stream)) |asked| {
+                    const depth = @min(asked.value, max_depth);
+                    self.stats.asked[depth] += 1;
+                    self.stats.kept[depth] += kept_d;
+                }
+                if (self.v191_prose_mtp != 0 and absorbs.len == 1) {
+                    if (self.streams.getPtr(it.stream)) |st| {
+                        if (!st.use_mtp_solo) {
+                            st.solo_dspark_rounds += 1;
+                            st.solo_dspark_kept_sum += kept_d;
+                            st.solo_ema_kept = 0.65 * st.solo_ema_kept + 0.35 * @as(f64, @floatFromInt(kept_d));
+                        }
+                    }
+                }
+            }
         }
         for (holds) |it| {
             self.stats.last.put(self.gpa, it.stream, it.depth) catch {};
+        }
+
+        // V19.1 Native 248K MTP Solo Prose Hybrid Router (`TF_THOR_V191_PROSE_MTP=1|2|3`, default OFF):
+        if (self.v191_prose_mtp != 0 and holds.len == 1 and self.streams.count() == 1 and self.mtp_head != null and self.mtp_glue != null) {
+            if (self.streams.getPtr(holds[0].stream)) |st| {
+                const long_gen = holds[0].stream.max_new >= 128;
+                if (long_gen) {
+                    if (self.v191_prose_mtp == 2) {
+                        st.use_mtp_solo = true;
+                    } else if (self.v191_prose_mtp == 3 and st.specialist_idx == @intFromEnum(PoolDomain.think)) {
+                        st.use_mtp_solo = true;
+                    } else if (!st.use_mtp_solo and st.solo_dspark_rounds >= self.v191_prose_mtp_min_rounds) {
+                        const mean_kept = @as(f64, @floatFromInt(st.solo_dspark_kept_sum)) / @as(f64, @floatFromInt(st.solo_dspark_rounds));
+                        if (mean_kept < self.v191_prose_mtp_ema) {
+                            st.use_mtp_solo = true;
+                        }
+                    }
+                }
+                if (st.use_mtp_solo) {
+                    if (try self.draftRoundMtp(absorbs, holds)) return;
+                }
+            }
         }
 
         const route = planRoundDispatch(
@@ -4520,6 +4783,15 @@ pub const DSpark16 = struct {
                 try self.absorbBatch(bk, absorbs);
             } else {
                 for (absorbs) |it| try self.absorbOne(it);
+            }
+            // V19.1 SoloHoldGraph (`TF_THOR_V191_SOLO_HOLD_GRAPH=1`): route single-specialist B=1 through CUDA-graphed holdBatch(1)
+            if (self.v191_solo_hold_graph and holds.len == 1) {
+                if (self.streams.getPtr(holds[0].stream)) |st| {
+                    if (st.specialist_idx == 0) {
+                        try self.holdBatch(bk, holds);
+                        return;
+                    }
+                }
             }
             const Runner = struct {
                 s: *DSpark16,
@@ -4563,7 +4835,7 @@ pub const DSpark16 = struct {
             .hybrid_mtp => .{ eff_depth, 7, 3, 3, 3, s.c64_depth },
             .batched_dspark => .{ eff_depth, 7, 5, 4, 4, s.c64_depth },
         };
-        const stream_bytes = s.streamKvBytes() + if (s.mtp_head != null) s.mtpLeanStreamBytes() else 0;
+        const stream_bytes = s.streamKvBytes() + if (s.mtp_head != null and s.mode == .hybrid_mtp) s.mtpLeanStreamBytes() else 0;
         return .{
             .draft_kv = .{ .bytes = stream_bytes, .dtype = .bf16, .scope = .stream },
             .fixed_block = true,
@@ -4575,7 +4847,7 @@ pub const DSpark16 = struct {
             .stream_bytes = stream_bytes,
             .window_costs = s.costs[0..s.n_costs],
             .lane_costs = s.costs[0..s.n_costs],
-            .chances = s.conf_m_mode != 0,
+            .chances = s.conf_m_mode != 0 or s.v191_conf_hard_m != 0 or s.v191_prose_mtp != 0,
             .confidence_floor = null,
             .slack = eff_depth,
             .copy_first = true,
@@ -4614,7 +4886,9 @@ pub const DSpark16 = struct {
             self.freeStreamState(gop.value_ptr, false);
             _ = self.streams.remove(s);
         }
-        try gop.value_ptr.kv_ring.fill8(0, self.stream.handle);
+        if (!self.v191_lazy_kv_zero) {
+            try gop.value_ptr.kv_ring.fill8(0, self.stream.handle);
+        }
         if (self.mtp_head != null) {
             gop.value_ptr.mtp_last_h = try cuda.DeviceBuffer.alloc(self.d, wt.wide * 2);
         }
@@ -4702,9 +4976,12 @@ pub const DSpark16 = struct {
                                     // Warm MTP KV cache during prefill only when >= 2 streams are active and prompt <= mtp_prefill_max
                                     // (0.0 ms & 0 B overhead on solo B=1 and long 32K prefill!).
                                     var mtp_warmed = false;
-                                    if (it.follow.len > 0 and self.streams.count() >= 2 and it.start + it.follow.len <= self.mtp_prefill_max) {
+                                    const warm_multi = self.streams.count() >= 2 and it.start + it.follow.len <= self.mtp_prefill_max;
+                                    const warm_solo_prose = self.v191_prose_mtp != 0 and self.streams.count() == 1 and
+                                        it.stream.max_new >= 128 and it.start + it.follow.len <= 512;
+                                    if (it.follow.len > 0 and (warm_multi or warm_solo_prose)) {
                                         const d = try self.ensureMtpDraft(st);
-                                        if (d.len == it.start and d.len + it.follow.len <= d.cap) {
+                                        if ((d.len == it.start or (warm_solo_prose and d.len == 0)) and d.len + it.follow.len <= d.cap) {
                                             try self.mtpOps().forwardHead(d, it.follow, norm.buffer + norm.byte_offset, false);
                                             mtp_warmed = true;
                                         }
@@ -4739,9 +5016,12 @@ pub const DSpark16 = struct {
                     st.mtp_last_valid = true;
                 }
                 var mtp_warmed = false;
-                if (it.follow.len > 0 and self.streams.count() >= 2 and it.start + it.follow.len <= self.mtp_prefill_max) {
+                const warm_multi = self.streams.count() >= 2 and it.start + it.follow.len <= self.mtp_prefill_max;
+                const warm_solo_prose = self.v191_prose_mtp != 0 and self.streams.count() == 1 and
+                    it.stream.max_new >= 128 and it.start + it.follow.len <= 512;
+                if (it.follow.len > 0 and (warm_multi or warm_solo_prose)) {
                     const d = try self.ensureMtpDraft(st);
-                    if (d.len == it.start and d.len + it.follow.len <= d.cap) {
+                    if ((d.len == it.start or (warm_solo_prose and d.len == 0)) and d.len + it.follow.len <= d.cap) {
                         if (it.follow.len <= mtp.piece_rows) {
                             m_ds[nm] = d;
                             m_nexts[nm] = it.follow;
@@ -4817,6 +5097,14 @@ pub const DSpark16 = struct {
             if (asked != 0) std.log.info("flashnext(dspark16): holds of {d} drafts: {d} verified, {d:.2} drafts kept a round", .{
                 depth, asked, @as(f64, @floatFromInt(kept)) / @as(f64, @floatFromInt(asked)),
             });
+        }
+        if (self.v191_conf_hard_m != 0 or self.v191_prose_mtp != 0) {
+            for (self.stats.chosen_m_hist, 0..) |cnt, m| {
+                if (cnt != 0) std.log.info("flashnext(v191): chosen verify M={d}: {d} rounds", .{ m, cnt });
+            }
+            if (self.stats.mtp_solo_rounds > 0) {
+                std.log.info("flashnext(v191): solo native 248K MTP rounds: {d}", .{self.stats.mtp_solo_rounds});
+            }
         }
         if (self.kv_ring_pool.items.len > 0) {
             cuda.completion.drain(self.d, self.stream, "flashnext(dspark16): kv_ring_pool close did not drain");
@@ -5388,10 +5676,27 @@ pub fn open(
     const mtp_confidence = parseEnvF64("TF_THOR_V14_MTP_CONF", mtp.default_confidence);
     const mtp_prefill_max: usize = @intCast(parseEnvU32("TF_THOR_V14_MTP_PREFILL_MAX", 4096, 0, 65536));
 
-    // Phase 1A hybrid mode: load built-in Batched MTP head + native Glue so B >= mtp_min_b routes seamlessly.
+    const v191_conf_hard_m = parseV191ConfHardMode(if (std.c.getenv(v191_conf_hard_m_env)) |v| std.mem.span(v) else null);
+    const v191_conf_tau = @max(0.01, @min(0.95, parseEnvF64(v191_conf_tau_env, 0.18)));
+    const v191_conf_pcut = @max(0.0, @min(0.95, parseEnvF64(v191_conf_pcut_env, 0.0)));
+    const v191_conf_min_m = parseEnvU32(v191_conf_min_m_env, 4, 2, max_block);
+    const v191_draft_adapt = if (std.c.getenv(v191_draft_adapt_env)) |v| parseBoolEnv(std.mem.span(v)) else (v191_conf_hard_m != 0);
+    const v191_lazy_kv_zero = parseBoolEnv(if (std.c.getenv(v191_lazy_kv_zero_env)) |v| std.mem.span(v) else null) or
+        lanes.proposer.slot_sam.gateEnabled();
+    const v191_fix_sink = if (std.c.getenv(v191_fix_sink_env)) |v| parseBoolEnv(std.mem.span(v)) else (v191_conf_hard_m != 0 or v191_lazy_kv_zero);
+    const v191_batch_vocab32k = parseBoolEnv(if (std.c.getenv(v191_batch_vocab32k_env)) |v| std.mem.span(v) else null);
+    const v191_drain_conf_m = parseBoolEnv(if (std.c.getenv(v191_drain_conf_m_env)) |v| std.mem.span(v) else null);
+    const v191_solo_hold_graph = parseBoolEnv(if (std.c.getenv(v191_solo_hold_graph_env)) |v| std.mem.span(v) else null);
+    const v191_prose_mtp = parseV191ProseMtpMode(if (std.c.getenv(v191_prose_mtp_env)) |v| std.mem.span(v) else null);
+    const v191_prose_mtp_ema = @max(0.5, @min(5.0, parseEnvF64(v191_prose_mtp_ema_env, 1.25)));
+    const v191_prose_mtp_depth = parseEnvU32(v191_prose_mtp_depth_env, 5, 1, max_depth);
+    const v191_prose_mtp_hard = parseBoolEnv(if (std.c.getenv(v191_prose_mtp_hard_env)) |v| std.mem.span(v) else null);
+    const v191_prose_mtp_min_rounds = parseEnvU32(v191_prose_mtp_min_rounds_env, 8, 1, 64);
+
+    // Phase 1A hybrid mode OR V19.1 Solo Prose 248K MTP router: load built-in MTP head + native Glue.
     var mtp_head: ?*mtp.Head = null;
     var mtp_glue: ?Glue = null;
-    if (mode == .hybrid_mtp and engine.collective == null) {
+    if ((mode == .hybrid_mtp or v191_prose_mtp != 0) and engine.collective == null) {
         if (mtp.Head.init(gpa, io, engine.driver, engine.stream, engine.model_dir, engine.widths)) |h| {
             if (engine.batch_k.native_lane.thor) |tl| {
                 @import("cuda_thor_lane.zig").attachMtp(gpa, io, tl, engine.driver, stream, h) catch |err| {
@@ -5477,6 +5782,21 @@ pub fn open(
         else
             @min(@as(u32, 15), cfg.block_size -| 1),
         .mk_vocab = mk8.header.vocab_size,
+        .v191_conf_hard_m = v191_conf_hard_m,
+        .v191_conf_tau = v191_conf_tau,
+        .v191_conf_pcut = v191_conf_pcut,
+        .v191_conf_min_m = v191_conf_min_m,
+        .v191_draft_adapt = v191_draft_adapt,
+        .v191_fix_sink = v191_fix_sink,
+        .v191_lazy_kv_zero = v191_lazy_kv_zero,
+        .v191_batch_vocab32k = v191_batch_vocab32k,
+        .v191_drain_conf_m = v191_drain_conf_m,
+        .v191_solo_hold_graph = v191_solo_hold_graph,
+        .v191_prose_mtp = v191_prose_mtp,
+        .v191_prose_mtp_ema = v191_prose_mtp_ema,
+        .v191_prose_mtp_depth = v191_prose_mtp_depth,
+        .v191_prose_mtp_hard = v191_prose_mtp_hard,
+        .v191_prose_mtp_min_rounds = v191_prose_mtp_min_rounds,
     };
 
     // V19 Lever A: load sibling DSpark-24 specialists (`think`, `webpy`, `go`) with `st_same()` zero-copy WideEngram-56 aliasing!
@@ -5568,6 +5888,12 @@ pub fn open(
         "flashnext(thor): Q4-DSpark-16 loaded ({d}L 3-bit Had-32, fc_hc4={}, WideEngram-56={}, INT8 DP4A Markov {d}x{d}, block={d}, conf_m={d}, 2pass={d}, v14_mode={s}, mtp_min_b={d}, mtp_ready={}, batch_k={}, dev_taps={}, c64_d={d}, uniform_b={d}, v15_mx8={}, v15_adaptive_d={}, v165_mma_topk={}, v165_kv_pool={})",
         .{ cfg.num_layers, fc_hc4 != null, has_engram56, mk8.header.vocab_size, mk8.header.rank, cfg.block_size, self.conf_m_mode, pass2_u, @tagName(mode), mtp_min_b, mtp_head != null, bk != null, taps.devReady(), c64_depth, uniform_min_b, self.mx8 != null, adaptive_depth.enabled, v165_mma_topk and (if (bk) |b| b.dp4a_score_topk_batch_v165 != null else false), kv_pool_enabled },
     );
+    if (v191_conf_hard_m != 0 or v191_batch_vocab32k or v191_prose_mtp != 0 or v191_solo_hold_graph or v191_drain_conf_m or v191_fix_sink or v191_lazy_kv_zero) {
+        std.log.info(
+            "flashnext(thor): V19.1 active (conf_hard_m={d}, tau={d:.2}, pcut={d:.2}, min_m={d}, draft_adapt={}, fix_sink={}, lazy_kv_zero={}, batch_v32k={}, drain_conf_m={}, solo_graph={}, prose_mtp={d}, mtp_ema={d:.2}, mtp_d={d}, mtp_hard={})",
+            .{ v191_conf_hard_m, v191_conf_tau, v191_conf_pcut, v191_conf_min_m, v191_draft_adapt, v191_fix_sink, v191_lazy_kv_zero, v191_batch_vocab32k, v191_drain_conf_m, v191_solo_hold_graph, v191_prose_mtp, v191_prose_mtp_ema, v191_prose_mtp_depth, v191_prose_mtp_hard },
+        );
+    }
 
     return .{
         .drafter = .{ .kind = "Q4-DSpark-16", .ptr = self, .vtable = &self.vtable },
@@ -6751,4 +7077,59 @@ test "V19 Lever A: DSpark-24 env flags, 98K config, ALDRISE prompt classifier, s
         if (tree.tokens[ni] == 9991) found_graft = true;
     }
     try t.expect(found_graft);
+}
+
+test "V19.1 CONF_HARD_M horizon cuts low-entropy prose cleanly while keeping full M=16 on high-confidence code" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 0), parseV191ConfHardMode(null));
+    try t.expectEqual(@as(u8, 0), parseV191ConfHardMode("0"));
+    try t.expectEqual(@as(u8, 1), parseV191ConfHardMode("1"));
+    try t.expectEqual(@as(u8, 2), parseV191ConfHardMode("hybrid"));
+    try t.expectEqual(@as(u8, 3), parseV191ConfHardMode("bucket"));
+    try t.expectEqual(@as(u8, 0), parseV191ProseMtpMode(null));
+    try t.expectEqual(@as(u8, 1), parseV191ProseMtpMode("1"));
+    try t.expectEqual(@as(u8, 2), parseV191ProseMtpMode("force"));
+    try t.expectEqual(@as(u8, 3), parseV191ProseMtpMode("think"));
+
+    const costs = [_]Cost{
+        .{ .width = 1, .ms = 13.72 },
+        .{ .width = 4, .ms = 17.05 },
+        .{ .width = 8, .ms = 21.08 },
+        .{ .width = 12, .ms = 24.00 },
+        .{ .width = 16, .ms = 25.74 },
+    };
+
+    // High-entropy prose: survival drops < 0.18 around step 3 -> mode 1 hard-cuts to M=4 (3 drafts), probs=[1,1,1,0...]
+    const prose_p = [_]f32{ 0.62, 0.55, 0.48, 0.35, 0.30, 0.25, 0.20, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.15 };
+    var surv: [15]f64 = undefined;
+    const m_prose = selectHardCutHorizon(&prose_p, 15, &costs, 2.0, 0.0, 1, 0.18, 0.0, 4, &surv);
+    try t.expectEqual(@as(u32, 4), m_prose);
+    try t.expectEqual(@as(f64, 1.0), surv[0]);
+    try t.expectEqual(@as(f64, 1.0), surv[2]);
+    try t.expectEqual(@as(f64, 0.0), surv[3]);
+    try t.expectEqual(@as(f64, 0.0), surv[14]);
+
+    // Lower min_m=3 with higher tau=0.25 cuts to M=3 (2 drafts)
+    const m_prose3 = selectHardCutHorizon(&prose_p, 15, &costs, 2.0, 0.0, 1, 0.25, 0.0, 3, &surv);
+    try t.expectEqual(@as(u32, 3), m_prose3);
+    try t.expectEqual(@as(f64, 1.0), surv[1]);
+    try t.expectEqual(@as(f64, 0.0), surv[2]);
+
+    // High-confidence code: stays high all the way to step 15 -> full M=16 (15 drafts)
+    const code_p = [_]f32{ 0.99, 0.98, 0.97, 0.96, 0.96, 0.95, 0.95, 0.94, 0.94, 0.93, 0.93, 0.92, 0.92, 0.91, 0.91 };
+    const m_code = selectHardCutHorizon(&code_p, 15, &costs, 2.0, 0.0, 1, 0.18, 0.0, 4, &surv);
+    try t.expectEqual(@as(u32, 16), m_code);
+    try t.expectEqual(@as(f64, 1.0), surv[14]);
+
+    // Mode 3 bucketed cost-optimal selects clean bucket in {3,4,5,6,8,10,12,16}
+    const m_b_prose = selectHardCutHorizon(&prose_p, 15, &costs, 2.0, 0.0, 3, 0.18, 0.0, 3, &surv);
+    try t.expect(m_b_prose >= 3 and m_b_prose <= 6);
+    const m_b_code = selectHardCutHorizon(&code_p, 15, &costs, 2.0, 0.0, 3, 0.18, 0.0, 4, &surv);
+    try t.expectEqual(@as(u32, 16), m_b_code);
+
+    // Adaptive draft depth: drops to 7 when EMA & last are low, expands immediately to 15 on spike
+    try t.expectEqual(@as(u32, 15), chooseSoloDraftDepth(15, false, 4.0, 4));
+    try t.expectEqual(@as(u32, 7), chooseSoloDraftDepth(15, true, 4.2, 4));
+    try t.expectEqual(@as(u32, 15), chooseSoloDraftDepth(15, true, 4.2, 7));
+    try t.expectEqual(@as(u32, 15), chooseSoloDraftDepth(15, true, 12.0, 6));
 }

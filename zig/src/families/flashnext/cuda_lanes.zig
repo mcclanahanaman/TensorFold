@@ -557,6 +557,8 @@ pub fn Namespace(comptime Tri: type) type {
                 if (ids.len == 0 or ids.len + s.max_new > self.context) return error.PromptTooLong;
                 const gop = try self.lanes.getOrPut(self.gpa, s);
                 if (gop.found_existing) dropLane(self, gop.value_ptr);
+                lanes.proposer.slot_sam.setActiveStreams(self.lanes.count());
+                lanes.proposer.syncStreamLimits(s.proposer, ids.len, s.max_new);
                 const drafting = self.head != null and s.drafts;
                 // without the head's drafts, one row a stream a round: only a drafted window can rewind its states
                 if (!drafting) {
@@ -746,6 +748,7 @@ pub fn Namespace(comptime Tri: type) type {
         pub fn release(p: *anyopaque) void {
             const own: *Cuda = @ptrCast(@alignCast(p));
             cuda.completion.drain(own.engine.driver, own.stream, "flashnext: release did not drain");
+            lanes.proposer.slot_sam.setActiveStreams(0);
             var it = own.lanes.valueIterator();
             while (it.next()) |l| dropLane(own, l);
             own.lanes.deinit(own.gpa);
@@ -1390,6 +1393,7 @@ pub fn Namespace(comptime Tri: type) type {
         fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
             const self = of(ptr);
             if (self.lanes.fetchRemove(s)) |kv| {
+                lanes.proposer.slot_sam.setActiveStreams(self.lanes.count());
                 var l = kv.value;
                 // its rounds drain first, or the process ends: a failed wait never frees what the GPU may still use.
                 // Under V15.1 (`TF_THOR_V151_C64_ZERO_GAP=1`) or V16.4 (`TF_THOR_V164_DRAFT_POOL=1`), clean single-rank
