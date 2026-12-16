@@ -9,6 +9,7 @@ const lt = cuda.cublaslt;
 const DeviceBuffer = cuda.DeviceBuffer;
 const weights = @import("qwen_cuda_weights.zig");
 const nvjpeg_mod = @import("qwen_cuda_nvjpeg.zig");
+const nvdec_mod = @import("qwen_cuda_nvdec.zig");
 
 /// What every Qwen3.5/3.8 tower shares (vision_config); its width, heads, depth and MLP are the checkpoint's.
 pub const patch = weights.patch;
@@ -213,6 +214,18 @@ const V166Flags = struct {
     lt_autotune: bool = false,
 };
 
+const V19Flags = struct {
+    nvdec: bool = false,
+    overlap: bool = false,
+    lru_fast: bool = false,
+    rope_attn: bool = false,
+    fc1_tc: bool = false,
+    l2_opt: bool = false,
+    discard_l2: u8 = 0,
+    vit_graph: bool = false,
+    attn_fp8: bool = false, // Separate opt-in flag TF_THOR_V19_VIT_ATTN_FP8=1
+};
+
 const Fns = struct {
     embed: cuda.Function,
     layernorm: cuda.Function,
@@ -247,6 +260,18 @@ const FastFns = struct {
     tc_attn_v2: ?cuda.Function = null,
     tc_attn_v2_mx8: ?cuda.Function = null,
     tc_v2_smem: u32 = 0,
+    // V19 kernels (all opt-in, 0 B stack / 0 B spills on sm_110a)
+    nv12_resize_h_u8: ?cuda.Function = null,
+    nv12_resize_patchify_bf16: ?cuda.Function = null,
+    res_ln_v3: ?cuda.Function = null,
+    res_ln_mx8_v3: ?cuda.Function = null,
+    discard_l2: ?cuda.Function = null,
+    tc_attn_v3_rope: ?cuda.Function = null,
+    tc_attn_v3_rope_mx8: ?cuda.Function = null,
+    tc_attn_v3_rope_fp8_mx8: ?cuda.Function = null,
+    tc_v3_fp8_smem: u32 = 0,
+    fc1_gelu_mx8_tc: ?cuda.Function = null,
+    fc1_tc_smem: u32 = 0,
 };
 
 const LtPlanKey = struct { m: u64, n: u64, k: u64, mx8: bool, gelu: bool };
@@ -484,6 +509,7 @@ const PosCache = struct {
     d_wts: u64 = 0,
     d_tiles: u64 = 0,
     tile_count: usize = 0,
+    last_use: u64 = 0,
 
     fn matches(pc: *const PosCache, grids: []const Grid, n: usize, strip_m: usize) bool {
         if (pc.buf == null or pc.n != n or pc.strip_m != strip_m or pc.grids.len != grids.len) return false;
@@ -501,6 +527,119 @@ const PosCache = struct {
     }
 };
 
+/// 8-slot LRU pool of GPU-resident PosCaches so multi-shape requests keep stable addresses for ViT CUDA Graphs.
+const PosCachePool = struct {
+    slots: [8]PosCache = @splat(.{}),
+    tick: u64 = 0,
+
+    fn find(p: *PosCachePool, grids: []const Grid, n: usize, strip_m: usize) ?*const PosCache {
+        for (&p.slots) |*sl| {
+            if (sl.matches(grids, n, strip_m)) {
+                p.tick += 1;
+                sl.last_use = p.tick;
+                return sl;
+            }
+        }
+        return null;
+    }
+
+    fn pickEvictSlot(p: *PosCachePool) usize {
+        for (p.slots, 0..) |sl, i| {
+            if (sl.buf == null) return i;
+        }
+        var best: usize = 0;
+        var oldest = p.slots[0].last_use;
+        for (p.slots[1..], 1..) |sl, i| {
+            if (sl.last_use < oldest) {
+                oldest = sl.last_use;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    fn deinit(p: *PosCachePool, gpa: std.mem.Allocator) void {
+        for (&p.slots) |*sl| sl.deinit(gpa);
+        p.tick = 0;
+    }
+};
+
+const VitGraphKey = struct {
+    n: usize,
+    tile_count: usize,
+    d_hw: u64,
+    d_tiles: u64,
+    scratch_after_px: u64,
+    mode_bits: u32,
+};
+
+const VitGraphEntry = struct {
+    valid: bool = false,
+    key: VitGraphKey = undefined,
+    warmed: bool = false,
+    exec: ?cuda.graph.Exec = null,
+    last_use: u64 = 0,
+};
+
+const VitGraphCache = struct {
+    slots: [8]VitGraphEntry = @splat(.{}),
+    tick: u64 = 0,
+
+    fn find(c: *VitGraphCache, key: VitGraphKey) ?*VitGraphEntry {
+        for (&c.slots) |*sl| {
+            if (sl.valid and std.meta.eql(sl.key, key)) {
+                c.tick += 1;
+                sl.last_use = c.tick;
+                return sl;
+            }
+        }
+        return null;
+    }
+
+    fn insert(c: *VitGraphCache, key: VitGraphKey) *VitGraphEntry {
+        var idx: usize = 0;
+        var found_empty = false;
+        for (c.slots, 0..) |sl, i| {
+            if (!sl.valid) {
+                idx = i;
+                found_empty = true;
+                break;
+            }
+        }
+        if (!found_empty) {
+            var oldest = c.slots[0].last_use;
+            for (c.slots[1..], 1..) |sl, i| {
+                if (sl.last_use < oldest) {
+                    oldest = sl.last_use;
+                    idx = i;
+                }
+            }
+            if (c.slots[idx].exec) |*ex| ex.deinit();
+        }
+        c.tick += 1;
+        c.slots[idx] = .{ .valid = true, .key = key, .warmed = true, .exec = null, .last_use = c.tick };
+        return &c.slots[idx];
+    }
+
+    fn invalidateByHw(c: *VitGraphCache, d_hw: u64) void {
+        if (d_hw == 0) return;
+        for (&c.slots) |*sl| {
+            if (sl.valid and sl.key.d_hw == d_hw) {
+                if (sl.exec) |*ex| ex.deinit();
+                sl.* = .{};
+            }
+        }
+    }
+
+    fn deinit(c: *VitGraphCache) void {
+        for (&c.slots) |*sl| {
+            if (sl.exec) |*ex| ex.deinit();
+            sl.* = .{};
+        }
+        c.tick = 0;
+    }
+};
+
 /// The tower's weights and one call's scratch in one allocation, its kernels; `encode` turns patches into model rows.
 pub const Tower = struct {
     gpa: std.mem.Allocator,
@@ -514,9 +653,16 @@ pub const Tower = struct {
     lib: lt.Library,
     lt_cache: ?LtCache = null,
     nvjpeg: ?nvjpeg_mod.NvJpeg = null,
+    nvdec: ?nvdec_mod.NvDec = null,
     gpu_prep_enabled: bool = false,
     v166: V166Flags = .{},
-    pos_cache: PosCache = .{},
+    v19: V19Flags = .{},
+    pos_cache: PosCachePool = .{},
+    vit_graphs: VitGraphCache = .{},
+    stream_media: ?cuda.Stream = null,
+    media_scratch: ?DeviceBuffer = null,
+    chunk_evs: [32]cuda.abi.Event = @splat(null),
+    chunk_evs_init: bool = false,
     max_batch_patches: usize = max_patches,
     scratch_cap: usize = 0,
     fc2_k_pad: usize = 0,
@@ -541,6 +687,7 @@ pub const Tower = struct {
     fc2_w: u64 = 0,
     fc2_b: u64 = 0,
     inv: u64 = 0,
+    rope_cs: u64 = 0,
     norm_lut: u64 = 0,
 
     pub fn gpuPrepOn(t: *const Tower) bool {
@@ -594,6 +741,30 @@ pub const Tower = struct {
             .ln_fix = envOn("TF_THOR_V166_VIT_LN_FIX"),
             .lt_autotune = envOn("TF_THOR_V166_VIT_LT_AUTOTUNE"),
         };
+        const v19_l2 = envOn("TF_THOR_V19_VIDEO_L2_OPT");
+        const v19_disc: u8 = blk_d: {
+            if (std.c.getenv("TF_THOR_V19_VIDEO_DISCARD_L2")) |raw| {
+                const s_d = std.mem.span(raw);
+                break :blk_d @intCast(@min(@as(usize, 2), std.fmt.parseInt(usize, s_d, 10) catch 0));
+            }
+            break :blk_d if (v19_l2) @as(u8, 1) else @as(u8, 0);
+        };
+        t.v19 = .{
+            .nvdec = envOn("TF_THOR_V19_VIDEO_NVDEC"),
+            .overlap = envOn("TF_THOR_V19_VIDEO_OVERLAP"),
+            .lru_fast = envOn("TF_THOR_V19_VIDEO_LRU_FAST"),
+            .rope_attn = envOn("TF_THOR_V19_VIDEO_ROPE_ATTN"),
+            .fc1_tc = envOn("TF_THOR_V19_VIDEO_FC1_TC"),
+            .l2_opt = v19_l2,
+            .discard_l2 = v19_disc,
+            .vit_graph = envOn("TF_THOR_V19_VIDEO_VIT_GRAPH"),
+            .attn_fp8 = envOn("TF_THOR_V19_VIT_ATTN_FP8"),
+        };
+        t.fast.nv12_resize_h_u8 = t.mod.function("tf_qv_nv12_resize_h_u8") catch null;
+        t.fast.nv12_resize_patchify_bf16 = t.mod.function("tf_qv_nv12_resize_patchify_bf16") catch null;
+        t.fast.res_ln_v3 = t.mod.function("tf_qv_res_ln_v3") catch null;
+        t.fast.res_ln_mx8_v3 = t.mod.function("tf_qv_res_ln_mx8_v3") catch null;
+        t.fast.discard_l2 = t.mod.function("tf_qv_discard_l2") catch null;
         if (cap == 110 and !envOff("TF_THOR_VISION_TC")) {
             const tc_name = if (c.headDim() == 64) "tf_qv_attention64_tc" else "tf_qv_attention72_tc";
             const smem: u32 = if (c.headDim() == 64) (2 * 16384 + 2 * 16384 + 2 * 32768 + 256) else (2 * 32768 + 2 * 32768 + 2 * 32768 + 256);
@@ -621,6 +792,37 @@ pub const Tower = struct {
                     } else |_| {}
                 }
             }
+            if (t.v19.rope_attn or t.v19.attn_fp8) {
+                const v3_name = if (c.headDim() == 64) "tf_qv_attention64_tc_v3_rope" else "tf_qv_attention72_tc_v3_rope";
+                const v3_mx8_name = if (c.headDim() == 64) "tf_qv_attention64_tc_v3_rope_mx8" else "tf_qv_attention72_tc_v3_rope_mx8";
+                const v3_smem: u32 = if (c.headDim() == 64) (2 * 8192 + 2 * 8192 + 2 * 16384 + 256) else (2 * 16384 + 2 * 16384 + 2 * 16384 + 256);
+                t.fast.tc_v2_smem = v3_smem;
+                if (t.mod.function(v3_name)) |fn_v3| {
+                    if (fn_v3.allowDynamicShared(v3_smem)) t.fast.tc_attn_v3_rope = fn_v3 else |_| {}
+                } else |_| {}
+                if (t.mod.function(v3_mx8_name)) |fn_v3m| {
+                    if (fn_v3m.allowDynamicShared(v3_smem)) t.fast.tc_attn_v3_rope_mx8 = fn_v3m else |_| {}
+                } else |_| {}
+                if (t.v19.attn_fp8) {
+                    const v3_fp8_name = if (c.headDim() == 64) "tf_qv_attention64_tc_v3_rope_fp8_mx8" else "tf_qv_attention72_tc_v3_rope_fp8_mx8";
+                    const fp8_smem: u32 = 50688 + 256;
+                    if (t.mod.function(v3_fp8_name)) |fn_fp8| {
+                        if (fn_fp8.allowDynamicShared(fp8_smem)) {
+                            t.fast.tc_attn_v3_rope_fp8_mx8 = fn_fp8;
+                            t.fast.tc_v3_fp8_smem = fp8_smem;
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
+            if (t.v19.fc1_tc) {
+                const fc1_smem: u32 = 101376 + 256;
+                if (t.mod.function("tf_qv_fc1_gelu_mx8_tc")) |fn_fc1| {
+                    if (fn_fc1.allowDynamicShared(fc1_smem)) {
+                        t.fast.fc1_gelu_mx8_tc = fn_fc1;
+                        t.fast.fc1_tc_smem = fc1_smem;
+                    } else |_| {}
+                } else |_| {}
+            }
         }
         t.max_batch_patches = maxBatchPatchesFromEnv();
         t.scratch_cap = scratchBytes(c, t.max_batch_patches);
@@ -631,6 +833,15 @@ pub const Tower = struct {
         var inv: [72 / 4]f32 = undefined;
         invFreq(inv[0 .. c.headDim() / 4], c.headDim());
         t.inv = try t.put(std.mem.sliceAsBytes(inv[0 .. c.headDim() / 4]));
+        var rope_cs_host: [256 * 18 * 2]f32 = @splat(0);
+        for (0..256) |coord| {
+            for (0..c.headDim() / 4) |j| {
+                const ang: f32 = @as(f32, @floatFromInt(coord)) * inv[j];
+                rope_cs_host[(coord * 18 + j) * 2 + 0] = @cos(ang);
+                rope_cs_host[(coord * 18 + j) * 2 + 1] = @sin(ang);
+            }
+        }
+        t.rope_cs = try t.put(std.mem.sliceAsBytes(&rope_cs_host));
         const norm_f32 = core.picture.normalize.table(.fused, c.rescale, c.mean, c.std);
         var norm_bf16: [3 * 256]u16 = undefined;
         for (0..3) |ch| for (0..256) |v| {
@@ -650,6 +861,52 @@ pub const Tower = struct {
         // Hardware nvJPEG active in --mxfp8 mode (or explicit TF_THOR_NVJPEG=1); --exact stays bit-exact libturbojpeg + bit-exact GPU resize.
         if (t.gpu_prep_enabled and (t.mx8_on or envOn("TF_THOR_NVJPEG")) and !envOff("TF_THOR_NVJPEG")) {
             t.nvjpeg = nvjpeg_mod.NvJpeg.open();
+        }
+        if (t.gpu_prep_enabled and t.v19.nvdec and t.fast.nv12_resize_patchify_bf16 != null and t.fast.nv12_resize_h_u8 != null) {
+            t.nvdec = nvdec_mod.NvDec.open(d);
+        }
+        if (t.gpu_prep_enabled and t.v19.overlap) {
+            t.stream_media = cuda.Stream.init(d, true) catch null;
+            if (t.stream_media != null) {
+                t.media_scratch = DeviceBuffer.alloc(d, 24 << 20) catch null;
+                if (t.media_scratch != null) {
+                    var ok_ev = true;
+                    for (&t.chunk_evs) |*ev| {
+                        var eh: cuda.abi.Event = null;
+                        if (d.check(d.api.cuEventCreate(&eh, cuda.abi.event_disable_timing), "cuEventCreate(v19_chunk)")) |_| {
+                            ev.* = eh;
+                        } else |_| {
+                            ok_ev = false;
+                            break;
+                        }
+                    }
+                    t.chunk_evs_init = ok_ev;
+                    if (!ok_ev) {
+                        for (&t.chunk_evs) |*ev| {
+                            if (ev.*) |eh| {
+                                _ = d.api.cuEventDestroy_v2(eh);
+                                ev.* = null;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (t.v19.nvdec or t.v19.overlap or t.v19.rope_attn or t.v19.fc1_tc or t.v19.l2_opt or t.v19.vit_graph or t.v19.attn_fp8) {
+            std.log.info(
+                "qwen vision V19: nvdec={} overlap={} lru_fast={} rope_attn={} fc1_tc={} l2_opt={} discard={d} graph={} attn_fp8={}",
+                .{
+                    t.nvdec != null,
+                    t.stream_media != null and t.media_scratch != null and t.chunk_evs_init,
+                    t.v19.lru_fast,
+                    t.v19.rope_attn and t.fast.tc_attn_v3_rope != null,
+                    t.v19.fc1_tc and t.fast.fc1_gelu_mx8_tc != null and t.fc2_k_pad != 0,
+                    t.v19.l2_opt,
+                    t.v19.discard_l2,
+                    t.v19.vit_graph,
+                    t.v19.attn_fp8 and t.fast.tc_attn_v3_rope_fp8_mx8 != null,
+                },
+            );
         }
         if (t.fast.tc_attn != null or t.fast.tc_attn_v2 != null) {
             std.log.info(
@@ -681,8 +938,12 @@ pub const Tower = struct {
         const hd = c.headDim();
         const hd_mx_pad: usize = (hd + 31) & ~@as(usize, 31);
         const proj_hp_k = align128(c.heads * hd_mx_pad);
-        const want_fc2_pad = t.v166.fc2_mx8 and !mx8Eligible(hidden, inter) and mx8EligiblePadded(hidden, inter) and t.fast.gelu_quant_mxfp8 != null;
-        const want_proj_hp = t.v166.attn_mx8 and t.fast.tc_attn_v2_mx8 != null and
+        const want_fc2_any = t.v166.fc2_mx8 or (t.v19.fc1_tc and t.fast.fc1_gelu_mx8_tc != null);
+        const want_fc2_pad = want_fc2_any and !mx8Eligible(hidden, inter) and mx8EligiblePadded(hidden, inter) and
+            (t.fast.gelu_quant_mxfp8 != null or t.fast.fc1_gelu_mx8_tc != null);
+        const want_attn_mx8_any = (t.v166.attn_mx8 and t.fast.tc_attn_v2_mx8 != null) or
+            ((t.v19.rope_attn or t.v19.attn_fp8) and (t.fast.tc_attn_v3_rope_mx8 != null or t.fast.tc_attn_v3_rope_fp8_mx8 != null));
+        const want_proj_hp = want_attn_mx8_any and
             (c.heads * hd_mx_pad == proj_hp_k) and mx8Eligible(hidden, proj_hp_k) and
             (hd_mx_pad != hd) and t.fast.quant_mxfp8_headpad != null;
 
@@ -741,7 +1002,7 @@ pub const Tower = struct {
                 cur += sz.sf;
                 try t.launchQuantMx8HeadPad(t.fast.quant_mxfp8_headpad.?, b.proj_w, wq, wsf, hidden, c.heads, hd);
                 t.mx8_blocks[i].proj_hp = .{ .q = wq, .sf = wsf };
-            } else if (t.v166.attn_mx8 and t.fast.tc_attn_v2_mx8 != null and hd_mx_pad == hd and t.mx8_blocks[i].proj.q != 0) {
+            } else if (want_attn_mx8_any and hd_mx_pad == hd and t.mx8_blocks[i].proj.q != 0) {
                 t.mx8_blocks[i].proj_hp = t.mx8_blocks[i].proj;
             }
             t.mx8_blocks[i].fc1 = try quantOne(t, qfn, &cur, b.fc1_w, inter, hidden, false);
@@ -752,10 +1013,10 @@ pub const Tower = struct {
         try t.s.synchronize();
         t.mx8_buf = buf;
         t.mx8_on = true;
-        if (want_fc2_pad or (t.v166.fc2_mx8 and mx8Eligible(hidden, inter))) {
+        if (want_fc2_pad or (want_fc2_any and mx8Eligible(hidden, inter))) {
             t.fc2_k_pad = align128(inter);
         }
-        if (want_proj_hp or (t.v166.attn_mx8 and t.fast.tc_attn_v2_mx8 != null and hd_mx_pad == hd and c.depth > 0 and t.mx8_blocks[0].proj_hp.q != 0)) {
+        if (want_proj_hp or (want_attn_mx8_any and hd_mx_pad == hd and c.depth > 0 and t.mx8_blocks[0].proj_hp.q != 0)) {
             t.proj_hp_k = proj_hp_k;
         }
     }
@@ -786,9 +1047,18 @@ pub const Tower = struct {
     }
 
     fn useLnV2(t: *const Tower) bool {
-        return t.v166.ln_fix and t.c.hidden <= 1280 and (t.c.hidden % 128 == 0) and
+        return (t.v166.ln_fix or t.v19.l2_opt) and t.c.hidden <= 1280 and (t.c.hidden % 128 == 0) and
             t.fast.layernorm_v2 != null and t.fast.res_ln_v2 != null and
             t.fast.ln_mx8_v2 != null and t.fast.res_ln_mx8_v2 != null;
+    }
+
+    fn launchDiscardL2(t: *Tower, ptr: u64, nbytes: usize) !void {
+        if (t.v19.discard_l2 < 2 or nbytes < 128) return;
+        const dfn = t.fast.discard_l2 orelse return;
+        const nlines = nbytes >> 7;
+        if (nlines == 0) return;
+        const blocks = @min(@as(usize, 4096), (nlines + 255) / 256);
+        try t.go(dfn, blocks, 1, 256, .{ ptr, @as(i64, @intCast(nbytes)) });
     }
 
     fn launchLn(t: *Tower, x: u64, w: u64, b: u64, y: u64, m: usize) !void {
@@ -800,7 +1070,10 @@ pub const Tower = struct {
     }
 
     fn launchResLn(t: *Tower, acc: u64, x: u64, w: u64, b: u64, y: u64, m: usize) !void {
-        if (t.useLnV2()) {
+        if (t.v19.l2_opt and t.fast.res_ln_v3 != null and t.c.hidden <= 1280 and (t.c.hidden % 128 == 0)) {
+            const disc: i32 = if (t.v19.discard_l2 >= 1) 1 else 0;
+            try t.go(t.fast.res_ln_v3.?, (m + 7) / 8, 1, 256, .{ acc, x, w, b, y, int(m), int(t.c.hidden), eps, disc });
+        } else if (t.useLnV2()) {
             try t.go(t.fast.res_ln_v2.?, (m + 7) / 8, 1, 256, .{ acc, x, w, b, y, int(m), int(t.c.hidden), eps });
         } else if (t.fast.res_ln) |f_rln| {
             try t.go(f_rln, m, 1, 256, .{ acc, x, w, b, y, int(t.c.hidden), eps });
@@ -823,7 +1096,10 @@ pub const Tower = struct {
 
     fn launchResLnMx8(t: *Tower, acc: u64, x: u64, w: u64, b: u64, out_q: u64, out_sf: u64, m: usize) !void {
         const rp = align128(m);
-        if (t.useLnV2()) {
+        if (t.v19.l2_opt and t.fast.res_ln_mx8_v3 != null and t.c.hidden <= 1280 and (t.c.hidden % 128 == 0)) {
+            const disc: i32 = if (t.v19.discard_l2 >= 1) 1 else 0;
+            try t.go(t.fast.res_ln_mx8_v3.?, (rp + 7) / 8, 1, 256, .{ acc, x, w, b, out_q, out_sf, int(m), int(t.c.hidden), eps, disc });
+        } else if (t.useLnV2()) {
             try t.go(t.fast.res_ln_mx8_v2.?, (rp + 7) / 8, 1, 256, .{ acc, x, w, b, out_q, out_sf, int(m), int(t.c.hidden), eps });
         } else {
             try t.go(t.fast.res_ln_mx8.?, rp, 1, 256, .{ acc, x, w, b, out_q, out_sf, int(m), int(t.c.hidden), eps });
@@ -831,7 +1107,20 @@ pub const Tower = struct {
     }
 
     pub fn deinit(t: *Tower) void {
+        t.vit_graphs.deinit();
         t.pos_cache.deinit(t.gpa);
+        if (t.chunk_evs_init) {
+            for (&t.chunk_evs) |*ev| {
+                if (ev.*) |eh| {
+                    _ = t.d.api.cuEventDestroy_v2(eh);
+                    ev.* = null;
+                }
+            }
+            t.chunk_evs_init = false;
+        }
+        if (t.media_scratch) |*ms| ms.free();
+        if (t.stream_media) |*sm| sm.deinit();
+        if (t.nvdec) |*nd| nd.deinit();
         if (t.nvjpeg) |*nj| nj.deinit();
         if (t.lt_cache) |*lc| lc.deinit();
         if (t.mx8_buf) |*mb| mb.free();
@@ -851,7 +1140,7 @@ pub const Tower = struct {
         var n: usize = a(hidden * patch_width * 2) + a(hidden * 2) + a(grid_side * grid_side * hidden * 2);
         n += c.depth * (4 * a(hidden * 2) + a(3 * hidden * hidden * 2) + a(3 * hidden * 2) + a(hidden * hidden * 2) + a(hidden * 2) + a(intermediate * hidden * 2) + a(intermediate * 2) + a(hidden * intermediate * 2) + a(hidden * 2));
         n += 2 * a(hidden * 2) + a(merged * merged * 2) + a(merged * 2) + a(out_hidden * merged * 2) + a(out_hidden * 2);
-        return n + a(c.headDim() / 4 * 4) + a(3 * 256 * 2);
+        return n + a(c.headDim() / 4 * 4) + a(256 * 18 * 8) + a(3 * 256 * 2);
     }
 
     /// The scratch one tower call of `n` patches needs, in bytes (the patches' bf16 copy included).
@@ -884,16 +1173,19 @@ pub const Tower = struct {
         return p;
     }
 
-    fn upload(t: *Tower, dst: u64, bytes: []const u8) !void {
+    fn uploadOn(t: *Tower, stream: cuda.Stream, dst: u64, bytes: []const u8) !void {
         if (bytes.len == 0) return;
-        // Chunk uploads to <= 16 MB so copy_source always reuses its 64 MB pinned staging pool (zero cuMemHostAlloc syscalls).
         const max_chunk: usize = 16 << 20;
         var off: usize = 0;
         while (off < bytes.len) {
             const chunk = @min(max_chunk, bytes.len - off);
-            try cuda.copy_source.enqueue(t.d, dst + off, bytes[off..][0..chunk], t.s);
+            try cuda.copy_source.enqueue(t.d, dst + off, bytes[off..][0..chunk], stream);
             off += chunk;
         }
+    }
+
+    fn upload(t: *Tower, dst: u64, bytes: []const u8) !void {
+        return t.uploadOn(t.s, dst, bytes);
     }
 
     const Tile4 = extern struct { s0: i32, len: i32, qoff: i32, pad: i32 };
@@ -916,6 +1208,10 @@ pub const Tower = struct {
     };
 
     fn uploadTaps(t: *Tower, tap_base: u64, tap_cap: usize, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, cache: *GpuTaps) !void {
+        return t.uploadTapsOn(t.s, tap_base, tap_cap, src_w, src_h, dst_w, dst_h, cache);
+    }
+
+    fn uploadTapsOn(t: *Tower, stream: cuda.Stream, tap_base: u64, tap_cap: usize, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32, cache: *GpuTaps) !void {
         if (cache.src_w == src_w and cache.src_h == src_h and cache.dst_w == dst_w and cache.dst_h == dst_h) return;
         var cur: u64 = tap_base;
         const lim: u64 = tap_base + tap_cap;
@@ -936,12 +1232,12 @@ pub const Tower = struct {
             defer t.gpa.free(tmp);
             next_cache.h_first = try allocDev(&cur, lim, @as(usize, dst_w) * 4);
             for (tmp, ht.first) |*o, v| o.* = @intCast(v);
-            try t.upload(next_cache.h_first, std.mem.sliceAsBytes(tmp));
+            try t.uploadOn(stream, next_cache.h_first, std.mem.sliceAsBytes(tmp));
             next_cache.h_count = try allocDev(&cur, lim, @as(usize, dst_w) * 4);
             for (tmp, ht.count) |*o, v| o.* = @intCast(v);
-            try t.upload(next_cache.h_count, std.mem.sliceAsBytes(tmp));
+            try t.uploadOn(stream, next_cache.h_count, std.mem.sliceAsBytes(tmp));
             next_cache.h_weights = try allocDev(&cur, lim, ht.weights.len * 4);
-            try t.upload(next_cache.h_weights, std.mem.sliceAsBytes(ht.weights));
+            try t.uploadOn(stream, next_cache.h_weights, std.mem.sliceAsBytes(ht.weights));
             next_cache.h_size = @intCast(ht.size);
             next_cache.h_bits = @intCast(ht.bits);
         }
@@ -952,12 +1248,12 @@ pub const Tower = struct {
             defer t.gpa.free(tmp);
             next_cache.v_first = try allocDev(&cur, lim, @as(usize, dst_h) * 4);
             for (tmp, vt.first) |*o, v| o.* = @intCast(v);
-            try t.upload(next_cache.v_first, std.mem.sliceAsBytes(tmp));
+            try t.uploadOn(stream, next_cache.v_first, std.mem.sliceAsBytes(tmp));
             next_cache.v_count = try allocDev(&cur, lim, @as(usize, dst_h) * 4);
             for (tmp, vt.count) |*o, v| o.* = @intCast(v);
-            try t.upload(next_cache.v_count, std.mem.sliceAsBytes(tmp));
+            try t.uploadOn(stream, next_cache.v_count, std.mem.sliceAsBytes(tmp));
             next_cache.v_weights = try allocDev(&cur, lim, vt.weights.len * 4);
-            try t.upload(next_cache.v_weights, std.mem.sliceAsBytes(vt.weights));
+            try t.uploadOn(stream, next_cache.v_weights, std.mem.sliceAsBytes(vt.weights));
             next_cache.v_size = @intCast(vt.size);
             next_cache.v_bits = @intCast(vt.bits);
         }
@@ -980,9 +1276,29 @@ pub const Tower = struct {
         tap_cap: usize,
         tap_cache: *GpuTaps,
     ) !void {
+        return t.gpuResizePatchifyOn(t.s, d_src0, d_src1, src_stride, src_w, src_h, gh, gw, d_px_out, d_mid_base, mid_cap, tap_base, tap_cap, tap_cache);
+    }
+
+    fn gpuResizePatchifyOn(
+        t: *Tower,
+        stream: cuda.Stream,
+        d_src0: u64,
+        d_src1: u64,
+        src_stride: usize,
+        src_w: u32,
+        src_h: u32,
+        gh: u32,
+        gw: u32,
+        d_px_out: u64,
+        d_mid_base: u64,
+        mid_cap: usize,
+        tap_base: u64,
+        tap_cap: usize,
+        tap_cache: *GpuTaps,
+    ) !void {
         const dst_w: u32 = gw * patch;
         const dst_h: u32 = gh * patch;
-        try t.uploadTaps(tap_base, tap_cap, src_w, src_h, dst_w, dst_h, tap_cache);
+        try t.uploadTapsOn(stream, tap_base, tap_cap, src_w, src_h, dst_w, dst_h, tap_cache);
         var mid0 = d_src0;
         var mid1 = d_src1;
         var mid_stride: usize = src_stride;
@@ -998,20 +1314,95 @@ pub const Tower = struct {
             {
                 var a: cuda.Args = .{};
                 inline for (.{ d_src0, int(src_stride), int(src_h), mid0, int(dst_w), tap_cache.h_first, tap_cache.h_count, tap_cache.h_weights, tap_cache.h_size, tap_cache.h_bits }) |arg| a.add(arg);
-                try cuda.launch.launch(hfn, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 32, .y = 8 } }, t.s, &a);
+                try cuda.launch.launch(hfn, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 32, .y = 8 } }, stream, &a);
             }
             if (d_src1 != d_src0) {
                 mid1 = d_mid_base + one_mid;
                 var a: cuda.Args = .{};
                 inline for (.{ d_src1, int(src_stride), int(src_h), mid1, int(dst_w), tap_cache.h_first, tap_cache.h_count, tap_cache.h_weights, tap_cache.h_size, tap_cache.h_bits }) |arg| a.add(arg);
-                try cuda.launch.launch(hfn, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 32, .y = 8 } }, t.s, &a);
+                try cuda.launch.launch(hfn, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 32, .y = 8 } }, stream, &a);
             } else {
                 mid1 = mid0;
             }
         }
         const vfn = t.fast.resize_v_patchify_bf16.?;
         const n_patches: usize = @as(usize, gh) * gw;
-        try t.go(vfn, n_patches, 1, 256, .{ mid0, int(mid_stride), mid1, int(mid_stride), d_px_out, int(gh), int(gw), tap_cache.v_first, tap_cache.v_count, tap_cache.v_weights, tap_cache.v_size, tap_cache.v_bits, t.norm_lut });
+        var va: cuda.Args = .{};
+        inline for (.{ mid0, int(mid_stride), mid1, int(mid_stride), d_px_out, int(gh), int(gw), tap_cache.v_first, tap_cache.v_count, tap_cache.v_weights, tap_cache.v_size, tap_cache.v_bits, t.norm_lut }) |arg| va.add(arg);
+        try cuda.launch.launch(vfn, .{ .grid = .{ .x = @intCast(n_patches), .y = 1 }, .block = .{ .x = 256 } }, stream, &va);
+    }
+
+    fn gpuNv12ResizePatchifyOn(
+        t: *Tower,
+        stream: cuda.Stream,
+        f0: nvdec_mod.MappedNv12,
+        f1: nvdec_mod.MappedNv12,
+        gh: u32,
+        gw: u32,
+        d_px_out: u64,
+        d_mid_base: u64,
+        mid_cap: usize,
+        tap_base: u64,
+        tap_cap: usize,
+        tap_cache: *GpuTaps,
+    ) !void {
+        const dst_w: u32 = gw * patch;
+        const dst_h: u32 = gh * patch;
+        const src_w = f0.width;
+        const src_h = f0.height;
+        try t.uploadTapsOn(stream, tap_base, tap_cap, src_w, src_h, dst_w, dst_h, tap_cache);
+        if (dst_w == src_w) {
+            // 1-pass direct NV12 -> vertical filter (or 1:1) -> BF16 patches (ZERO intermediate RGB traffic!).
+            const fn_nv12 = t.fast.nv12_resize_patchify_bf16.?;
+            const n_patches: usize = @as(usize, gh) * gw;
+            var a: cuda.Args = .{};
+            inline for (.{
+                f0.y_ptr, f0.uv_ptr, int(f0.pitch), int(f0.pitch),
+                f1.y_ptr, f1.uv_ptr, int(f1.pitch), int(f1.pitch),
+                int(src_w), int(src_h), int(f0.color_space), int(f0.full_range),
+                d_px_out, int(gh), int(gw),
+                tap_cache.v_first, tap_cache.v_count, tap_cache.v_weights, tap_cache.v_size, tap_cache.v_bits,
+                t.norm_lut,
+            }) |arg| a.add(arg);
+            try cuda.launch.launch(fn_nv12, .{ .grid = .{ .x = @intCast(n_patches), .y = 1 }, .block = .{ .x = 256 } }, stream, &a);
+            return;
+        }
+        // 2-pass NV12 -> horizontal bicubic RGB -> vertical bicubic BF16 patches.
+        const one_mid = aligned(@as(usize, dst_w) * src_h * 3);
+        const same = (f1.y_ptr == f0.y_ptr and f1.uv_ptr == f0.uv_ptr);
+        const need_mid = if (same) one_mid else 2 * one_mid;
+        if (need_mid > mid_cap) return error.ArenaExhausted;
+        const mid0 = d_mid_base;
+        const mid1 = if (same) mid0 else d_mid_base + one_mid;
+        const mid_stride: usize = @as(usize, dst_w) * 3;
+        const gx: u32 = (dst_w + 31) / 32;
+        const gy: u32 = (src_h + 7) / 8;
+        const hfn = t.fast.nv12_resize_h_u8.?;
+        {
+            var a: cuda.Args = .{};
+            inline for (.{ f0.y_ptr, f0.uv_ptr, int(f0.pitch), int(f0.pitch), int(src_w), int(src_h), int(f0.color_space), int(f0.full_range), mid0, int(dst_w), tap_cache.h_first, tap_cache.h_count, tap_cache.h_weights, tap_cache.h_size, tap_cache.h_bits }) |arg| a.add(arg);
+            try cuda.launch.launch(hfn, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 32, .y = 8 } }, stream, &a);
+        }
+        if (!same) {
+            var a: cuda.Args = .{};
+            inline for (.{ f1.y_ptr, f1.uv_ptr, int(f1.pitch), int(f1.pitch), int(src_w), int(src_h), int(f1.color_space), int(f1.full_range), mid1, int(dst_w), tap_cache.h_first, tap_cache.h_count, tap_cache.h_weights, tap_cache.h_size, tap_cache.h_bits }) |arg| a.add(arg);
+            try cuda.launch.launch(hfn, .{ .grid = .{ .x = gx, .y = gy }, .block = .{ .x = 32, .y = 8 } }, stream, &a);
+        }
+        const vfn = t.fast.resize_v_patchify_bf16.?;
+        const n_patches: usize = @as(usize, gh) * gw;
+        var va: cuda.Args = .{};
+        inline for (.{ mid0, int(mid_stride), mid1, int(mid_stride), d_px_out, int(gh), int(gw), tap_cache.v_first, tap_cache.v_count, tap_cache.v_weights, tap_cache.v_size, tap_cache.v_bits, t.norm_lut }) |arg| va.add(arg);
+        try cuda.launch.launch(vfn, .{ .grid = .{ .x = @intCast(n_patches), .y = 1 }, .block = .{ .x = 256 } }, stream, &va);
+    }
+
+    fn effectiveOuterM(t: *const Tower) usize {
+        if (t.v166.outer_m > 0) return t.v166.outer_m;
+        if (t.v19.l2_opt) return 880;
+        return 0;
+    }
+
+    fn overlapReady(t: *const Tower) bool {
+        return t.v19.overlap and t.stream_media != null and t.media_scratch != null and t.chunk_evs_init;
     }
 
     /// Images' patches (fp32, merge order) to merged bf16 [sum(h * w) / 4, out_hidden] at `out`, each image on its own.
@@ -1065,6 +1456,294 @@ pub const Tower = struct {
         const prep_cap = @as(usize, @intCast(tap_base - prep_base));
 
         errdefer @import("qwen_completion.zig").drain(t.d, t.s);
+
+        // V19 Stage A1 + A2: Hardware Blackwell NVDEC Pool + 2-Stream Overlap (for TFNVDEC1 clip pairs).
+        var all_nvdec_same_clip = (images.len > 0);
+        var nvdec_clip_ptr: u64 = 0;
+        var nvdec_clip_len: u64 = 0;
+        for (images) |im| {
+            if (im.raw) |raw| switch (raw) {
+                .rgb => |rb| {
+                    if (rb.stride == 0) {
+                        if (nvdec_mod.readPairHeader(rb.frame0)) |ph| {
+                            if (nvdec_clip_ptr == 0) {
+                                nvdec_clip_ptr = ph.clip_ptr;
+                                nvdec_clip_len = ph.clip_len;
+                            } else if (nvdec_clip_ptr != ph.clip_ptr) {
+                                all_nvdec_same_clip = false;
+                            }
+                            continue;
+                        }
+                    }
+                    all_nvdec_same_clip = false;
+                },
+                .jpeg => all_nvdec_same_clip = false,
+            } else {
+                all_nvdec_same_clip = false;
+            }
+        }
+        if (all_nvdec_same_clip and nvdec_clip_ptr != 0 and nvdec_clip_len >= @sizeOf(nvdec_mod.ClipHeader)) {
+            const clip_blob = @as([*]const u8, @ptrFromInt(nvdec_clip_ptr))[0..@intCast(nvdec_clip_len)];
+            const eff_outer = t.effectiveOuterM();
+            const can_overlap = t.overlapReady() and eff_outer > 0 and n > eff_outer;
+            const pair_reqs = try gpa.alloc(nvdec_mod.PairReq, images.len);
+            defer gpa.free(pair_reqs);
+            const pair_px_offs = try gpa.alloc(usize, images.len);
+            defer gpa.free(pair_px_offs);
+            var po: usize = 0;
+            for (images, 0..) |im, i| {
+                const ph = nvdec_mod.readPairHeader(im.raw.?.rgb.frame0).?;
+                pair_reqs[i] = .{ .frame0_idx = ph.frame0_idx, .frame1_idx = ph.frame1_idx, .pair_slot = i };
+                pair_px_offs[i] = po;
+                po += @as(usize, im.gh) * im.gw;
+            }
+
+            // Build outer ViT chunk table for Stage A2 2-stream overlap.
+            const ChunkSpan = struct { g0: usize, g1: usize, chunk_n: usize, patch_off: usize };
+            var chunks_buf: [32]ChunkSpan = undefined;
+            var n_chunks: usize = 0;
+            if (can_overlap) {
+                var g0: usize = 0;
+                var cpo: usize = 0;
+                while (g0 < grids.len and n_chunks < 32) {
+                    var g1 = g0;
+                    var cn: usize = 0;
+                    while (g1 < grids.len) {
+                        const gl = @as(usize, grids[g1].h) * grids[g1].w;
+                        if (g1 > g0 and cn + gl > eff_outer) break;
+                        cn += gl;
+                        g1 += 1;
+                    }
+                    chunks_buf[n_chunks] = .{ .g0 = g0, .g1 = g1, .chunk_n = cn, .patch_off = cpo };
+                    n_chunks += 1;
+                    cpo += cn;
+                    g0 = g1;
+                }
+            }
+            const use_overlap = can_overlap and n_chunks >= 2 and chunks_buf[n_chunks - 1].g1 == grids.len;
+
+            var nvdec_ok = false;
+            if (t.nvdec) |*nd| {
+                const media_s = if (use_overlap) t.stream_media.? else t.s;
+                const m_tap_cap: usize = 4 << 20;
+                const m_work_base = if (use_overlap) t.media_scratch.?.ptr else prep_base;
+                const m_tap_base = if (use_overlap) (t.media_scratch.?.ptr + t.media_scratch.?.len - m_tap_cap) else tap_base;
+                const m_work_cap: usize = @intCast(m_tap_base - m_work_base);
+                const d_px_all_end = t.scratch + aligned(n * patch_width * 2);
+
+                const CbCtx = struct {
+                    tw: *Tower,
+                    media_s: cuda.Stream,
+                    images: []const lanes.stream.Image,
+                    grids: []const Grid,
+                    pair_px_offs: []const usize,
+                    d_px: u64,
+                    d_px_all_end: u64,
+                    out: u64,
+                    work_base: u64,
+                    work_cap: usize,
+                    tap_base: u64,
+                    tap_cap: usize,
+                    tap_cache: GpuTaps = .{},
+                    use_overlap: bool,
+                    chunks: []const ChunkSpan,
+                    next_chunk: usize = 0,
+
+                    fn onPair(raw_ctx: *anyopaque, pair_slot: usize, f0: nvdec_mod.MappedNv12, f1: nvdec_mod.MappedNv12) anyerror!void {
+                        const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+                        const im = self.images[pair_slot];
+                        const dst_px = self.d_px + self.pair_px_offs[pair_slot] * patch_width * 2;
+                        try self.tw.gpuNv12ResizePatchifyOn(
+                            self.media_s, f0, f1, im.gh, im.gw, dst_px,
+                            self.work_base, self.work_cap, self.tap_base, self.tap_cap, &self.tap_cache,
+                        );
+                        if (self.use_overlap and self.next_chunk < self.chunks.len) {
+                            const ch = self.chunks[self.next_chunk];
+                            if (pair_slot + 1 == ch.g1) {
+                                const ev = self.tw.chunk_evs[self.next_chunk];
+                                try self.tw.d.check(self.tw.d.api.cuEventRecord(ev, self.media_s.handle), "cuEventRecord(nvdec_chunk)");
+                                try self.tw.d.check(self.tw.d.api.cuStreamWaitEvent(self.tw.s.handle, ev, 0), "cuStreamWaitEvent(vit_chunk)");
+                                const d_px_chunk = self.d_px + ch.patch_off * patch_width * 2;
+                                const out_chunk = self.out + (ch.patch_off / (merge * merge)) * self.tw.c.out_hidden * 2;
+                                try self.tw.runTowerCore(ch.chunk_n, self.grids[ch.g0..ch.g1], d_px_chunk, self.d_px_all_end, out_chunk, false);
+                                self.next_chunk += 1;
+                            }
+                        }
+                    }
+                };
+                var cb_ctx: CbCtx = .{
+                    .tw = t,
+                    .media_s = media_s,
+                    .images = images,
+                    .grids = grids,
+                    .pair_px_offs = pair_px_offs,
+                    .d_px = d_px,
+                    .d_px_all_end = d_px_all_end,
+                    .out = out,
+                    .work_base = m_work_base,
+                    .work_cap = m_work_cap,
+                    .tap_base = m_tap_base,
+                    .tap_cap = m_tap_cap,
+                    .use_overlap = use_overlap,
+                    .chunks = chunks_buf[0..n_chunks],
+                };
+                if (nd.decodeClip(clip_blob, images[0].raw.?.rgb.width, images[0].raw.?.rgb.height, pair_reqs, media_s, &cb_ctx, CbCtx.onPair)) |_| {
+                    if (use_overlap) {
+                        while (cb_ctx.next_chunk < cb_ctx.chunks.len) : (cb_ctx.next_chunk += 1) {
+                            const ch = cb_ctx.chunks[cb_ctx.next_chunk];
+                            const ev = t.chunk_evs[cb_ctx.next_chunk];
+                            try t.d.check(t.d.api.cuEventRecord(ev, media_s.handle), "cuEventRecord(nvdec_tail)");
+                            try t.d.check(t.d.api.cuStreamWaitEvent(t.s.handle, ev, 0), "cuStreamWaitEvent(vit_tail)");
+                            const d_px_chunk = d_px + ch.patch_off * patch_width * 2;
+                            const out_chunk = out + (ch.patch_off / (merge * merge)) * t.c.out_hidden * 2;
+                            try t.runTowerCore(ch.chunk_n, grids[ch.g0..ch.g1], d_px_chunk, d_px_all_end, out_chunk, false);
+                        }
+                        try t.s.synchronize();
+                    } else {
+                        try t.runTower(n, grids, out);
+                    }
+                    nvdec_ok = true;
+                } else |e| {
+                    std.log.warn("qwen vision V19 NVDEC fallback to CPU FFmpeg ({s})", .{@errorName(e)});
+                    _ = media_s.synchronize() catch {};
+                    _ = t.s.synchronize() catch {};
+                }
+            }
+            if (nvdec_ok) return;
+
+            // Bulletproof CPU FFmpeg fallback via ClipHeader.fallback_fn!
+            const ch_hdr = nvdec_mod.readClipHeader(clip_blob) orelse return error.UnsupportedQwenVision;
+            if (ch_hdr.fallback_fn == 0 or ch_hdr.mp4_ptr == 0 or ch_hdr.mp4_len == 0) return error.UnsupportedQwenVision;
+            const FallbackFn = *const fn ([*]const u8, usize, [*]const u32, usize, [*]u8, u32, u32) callconv(.c) c_int;
+            const fb: FallbackFn = @ptrFromInt(ch_hdr.fallback_fn);
+            const first_ph = nvdec_mod.readPairHeader(images[0].raw.?.rgb.frame0).?;
+            const dist = @as([*]const u32, @ptrFromInt(first_ph.distinct_ptr))[0..first_ph.distinct_len];
+            const fw = images[0].raw.?.rgb.width;
+            const fh = images[0].raw.?.rgb.height;
+            const fbytes: usize = @as(usize, fw) * fh * 3;
+            const rgb_all = try gpa.alloc(u8, fbytes * dist.len);
+            defer gpa.free(rgb_all);
+            if (fb(@ptrFromInt(ch_hdr.mp4_ptr), @intCast(ch_hdr.mp4_len), dist.ptr, dist.len, rgb_all.ptr, fw, fh) != 0) {
+                return error.UnsupportedQwenVision;
+            }
+            var tap_cache: GpuTaps = .{};
+            const work_cap = @as(usize, @intCast(tap_base - prep_base));
+            for (images, 0..) |im, i| {
+                const pr = pair_reqs[i];
+                const s0 = std.mem.indexOfScalar(u32, dist, pr.frame0_idx) orelse return error.UnsupportedQwenVision;
+                const s1 = std.mem.indexOfScalar(u32, dist, pr.frame1_idx) orelse return error.UnsupportedQwenVision;
+                const f0_bytes = aligned(fbytes);
+                const f1_bytes = if (s1 == s0) 0 else f0_bytes;
+                if (f0_bytes + f1_bytes >= work_cap) return error.ArenaExhausted;
+                const d_src0 = prep_base;
+                try t.upload(d_src0, rgb_all[s0 * fbytes ..][0..fbytes]);
+                const d_src1 = if (s1 == s0) d_src0 else blk_f1: {
+                    const p1 = prep_base + f0_bytes;
+                    try t.upload(p1, rgb_all[s1 * fbytes ..][0..fbytes]);
+                    break :blk_f1 p1;
+                };
+                try t.gpuResizePatchify(d_src0, d_src1, @as(usize, fw) * 3, fw, fh, im.gh, im.gw, d_px + pair_px_offs[i] * patch_width * 2, prep_base + f0_bytes + f1_bytes, work_cap - (f0_bytes + f1_bytes), tap_base, tap_cap, &tap_cache);
+            }
+            return t.runTower(n, grids, out);
+        }
+
+        // V19 Stage A2: 2-Stream Overlap for multi-frame nvJPEG batches (`jpg_16f_640` / `jpg_16f_1024`).
+        {
+            var all_jpeg = (images.len >= 4);
+            for (images) |im| {
+                if (im.raw == null or im.raw.? != .jpeg) {
+                    all_jpeg = false;
+                    break;
+                }
+            }
+            const eff_outer = t.effectiveOuterM();
+            if (all_jpeg and t.overlapReady() and eff_outer > 0 and n > eff_outer and t.nvjpeg != null) {
+                const media_s = t.stream_media.?;
+                const ms = t.media_scratch.?;
+                const m_tap_cap: usize = 4 << 20;
+                const m_tap_base = ms.ptr + ms.len - m_tap_cap;
+                const m_work_base = ms.ptr;
+                const m_work_cap: usize = @intCast(m_tap_base - m_work_base);
+                const d_px_all_end = t.scratch + aligned(n * patch_width * 2);
+                var tap_cache: GpuTaps = .{};
+                var nj = &t.nvjpeg.?;
+                var j_bytes: std.ArrayList([]const u8) = .empty;
+                defer j_bytes.deinit(gpa);
+                var j_devs: std.ArrayList(u64) = .empty;
+                defer j_devs.deinit(gpa);
+                var j_pitches: std.ArrayList(usize) = .empty;
+                defer j_pitches.deinit(gpa);
+
+                var g0: usize = 0;
+                var patch_off: usize = 0;
+                var ci: usize = 0;
+                while (g0 < grids.len) : (ci += 1) {
+                    var g1 = g0;
+                    var chunk_n: usize = 0;
+                    while (g1 < grids.len) {
+                        const gl = @as(usize, grids[g1].h) * grids[g1].w;
+                        if (g1 > g0 and chunk_n + gl > eff_outer) break;
+                        chunk_n += gl;
+                        g1 += 1;
+                    }
+                    // Wait for previous chunk's nvJPEG+resize on media_s before reusing nvJPEG state & media_scratch
+                    // (overlaps 100% with previous chunk's ViT running concurrently on t.s -> zero race, bit-exact!).
+                    if (ci > 0) {
+                        const prev_ev = t.chunk_evs[(ci - 1) % t.chunk_evs.len];
+                        try t.d.check(t.d.api.cuEventSynchronize(prev_ev), "cuEventSynchronize(jpg_prev)");
+                    }
+                    // Decode chunk JPEGs into disjoint media_scratch on media_s.
+                    j_bytes.clearRetainingCapacity();
+                    j_devs.clearRetainingCapacity();
+                    j_pitches.clearRetainingCapacity();
+                    var j_cur = m_work_base;
+                    var fit_batch = true;
+                    const max_mid_reserve: usize = 4 << 20;
+                    for (images[g0..g1]) |im| {
+                        const jb = im.raw.?.jpeg;
+                        const rgb_b = aligned(@as(usize, jb.width) * jb.height * 3);
+                        if (j_cur + rgb_b + max_mid_reserve > m_tap_base) {
+                            fit_batch = false;
+                            break;
+                        }
+                        try j_bytes.append(gpa, jb.bytes);
+                        try j_devs.append(gpa, j_cur);
+                        try j_pitches.append(gpa, @as(usize, jb.width) * 3);
+                        j_cur += rgb_b;
+                    }
+                    const batch_ok = fit_batch and j_bytes.items.len >= 2 and nj.decodeBatch(gpa, j_bytes.items, j_devs.items, j_pitches.items, media_s);
+                    var p_off_local = patch_off;
+                    for (images[g0..g1], 0..) |im, k| {
+                        const jb = im.raw.?.jpeg;
+                        const im_patches: usize = @as(usize, im.gh) * im.gw;
+                        const d_px_dst = d_px + p_off_local * patch_width * 2;
+                        if (batch_ok) {
+                            try t.gpuResizePatchifyOn(media_s, j_devs.items[k], j_devs.items[k], j_pitches.items[k], jb.width, jb.height, im.gh, im.gw, d_px_dst, j_cur, @intCast(m_tap_base - j_cur), m_tap_base, m_tap_cap, &tap_cache);
+                        } else {
+                            const rgb_b = aligned(@as(usize, jb.width) * jb.height * 3);
+                            if (rgb_b >= m_work_cap) return error.ArenaExhausted;
+                            if (!nj.decodeOne(jb.bytes, m_work_base, @as(usize, jb.width) * 3, media_s)) {
+                                var dec = try core.picture.decode(t.io, gpa, jb.bytes);
+                                defer dec.deinit(gpa);
+                                try t.uploadOn(media_s, m_work_base, dec.pixels);
+                            }
+                            try t.gpuResizePatchifyOn(media_s, m_work_base, m_work_base, @as(usize, jb.width) * 3, jb.width, jb.height, im.gh, im.gw, d_px_dst, m_work_base + rgb_b, m_work_cap - rgb_b, m_tap_base, m_tap_cap, &tap_cache);
+                        }
+                        p_off_local += im_patches;
+                    }
+                    const ev = t.chunk_evs[ci % t.chunk_evs.len];
+                    try t.d.check(t.d.api.cuEventRecord(ev, media_s.handle), "cuEventRecord(jpg_chunk)");
+                    try t.d.check(t.d.api.cuStreamWaitEvent(t.s.handle, ev, 0), "cuStreamWaitEvent(jpg_vit)");
+                    const d_px_chunk = d_px + patch_off * patch_width * 2;
+                    const out_chunk = out + (patch_off / (merge * merge)) * t.c.out_hidden * 2;
+                    try t.runTowerCore(chunk_n, grids[g0..g1], d_px_chunk, d_px_all_end, out_chunk, false);
+                    patch_off += chunk_n;
+                    g0 = g1;
+                }
+                try t.s.synchronize();
+                return;
+            }
+        }
 
         // If 2+ items are raw JPEGs and hardware nvJPEG is active, batch-decode all JPEGs directly into GPU VRAM!
         const jpg_dev = try gpa.alloc(u64, images.len);
@@ -1210,7 +1889,7 @@ pub const Tower = struct {
     fn runTower(t: *Tower, n: usize, grids: []const Grid, out: u64) !void {
         const c = t.c;
         const d_px_all_end = t.scratch + aligned(n * patch_width * 2);
-        const outer_m = t.v166.outer_m;
+        const outer_m = t.effectiveOuterM();
         if (outer_m > 0 and n > outer_m and grids.len > 1) {
             errdefer @import("qwen_completion.zig").drain(t.d, t.s);
             var g0: usize = 0;
@@ -1304,9 +1983,9 @@ pub const Tower = struct {
         }
     }
 
-    fn ensurePosCache(t: *Tower, n: usize, grids: []const Grid, strip_active: bool, strip_m: usize) !void {
+    fn ensurePosCache(t: *Tower, n: usize, grids: []const Grid, strip_active: bool, strip_m: usize) !*const PosCache {
         const eff_strip: usize = if (strip_active) strip_m else 0;
-        if (t.pos_cache.matches(grids, n, eff_strip)) return;
+        if (t.pos_cache.find(grids, n, eff_strip)) |hit| return hit;
         const gpa = t.gpa;
         const hw = try gpa.alloc(i32, n * 2);
         defer gpa.free(hw);
@@ -1345,8 +2024,13 @@ pub const Tower = struct {
         // Drain uploads before freeing temporary host buffers so cached pointers are immediately safe across chunks.
         try t.s.synchronize();
 
-        t.pos_cache.deinit(gpa);
-        t.pos_cache = .{
+        const slot_idx = t.pos_cache.pickEvictSlot();
+        if (t.pos_cache.slots[slot_idx].d_hw != 0) {
+            t.vit_graphs.invalidateByHw(t.pos_cache.slots[slot_idx].d_hw);
+        }
+        t.pos_cache.slots[slot_idx].deinit(gpa);
+        t.pos_cache.tick += 1;
+        t.pos_cache.slots[slot_idx] = .{
             .buf = dev,
             .grids = grids_copy,
             .groups = groups_copy,
@@ -1357,7 +2041,9 @@ pub const Tower = struct {
             .d_wts = d_wts,
             .d_tiles = d_tiles,
             .tile_count = tiles_list.items.len,
+            .last_use = t.pos_cache.tick,
         };
+        return &t.pos_cache.slots[slot_idx];
     }
 
     fn runTowerCore(t: *Tower, n: usize, grids: []const Grid, d_px: u64, scratch_after_px: u64, out: u64, do_sync: bool) !void {
@@ -1371,7 +2057,13 @@ pub const Tower = struct {
         const merged = c.merged();
         const strip_m = t.v166.strip_m;
         const strip_active = (strip_m > 0 and n > strip_m);
-        const use_attn_v2 = (t.v166.attn_v2 and t.fast.tc_attn_v2 != null and t.fast.qkv_rope_bf16_v2 != null);
+        var max_grid_dim: usize = 0;
+        for (grids) |g| max_grid_dim = @max(max_grid_dim, @max(g.h, g.w));
+        const use_v3_rope = (!strip_active and max_grid_dim <= 256 and (t.v19.rope_attn or t.v19.attn_fp8) and t.fast.tc_attn_v3_rope != null);
+        const use_v3_mx8 = (use_v3_rope and t.mx8_on and n >= 128 and t.fast.tc_attn_v3_rope_mx8 != null and
+            t.proj_hp_k != 0 and c.depth > 0 and t.mx8_blocks[0].proj_hp.q != 0);
+        const use_v3_fp8 = (use_v3_mx8 and t.v19.attn_fp8 and t.fast.tc_attn_v3_rope_fp8_mx8 != null);
+        const use_attn_v2 = (!use_v3_rope and t.v166.attn_v2 and t.fast.tc_attn_v2 != null and t.fast.qkv_rope_bf16_v2 != null);
         const qkv_stride: usize = if (use_attn_v2 and head_dim == 72) 80 else head_dim;
         const use_attn_mx8 = (use_attn_v2 and t.v166.attn_mx8 and t.mx8_on and t.fast.tc_attn_v2_mx8 != null and
             t.proj_hp_k != 0 and c.depth > 0 and t.mx8_blocks[0].proj_hp.q != 0);
@@ -1389,9 +2081,10 @@ pub const Tower = struct {
         var groups_list: std.ArrayList(StripGroup) = .empty;
         defer groups_list.deinit(gpa);
 
-        const use_pos_cache = t.v166.lt_autotune;
+        const use_pos_cache = t.v166.lt_autotune or t.v19.vit_graph or t.v19.l2_opt;
+        var pos_entry: ?*const PosCache = null;
         if (use_pos_cache) {
-            try t.ensurePosCache(n, grids, strip_active, strip_m);
+            pos_entry = try t.ensurePosCache(n, grids, strip_active, strip_m);
         } else {
             hw_owned = try gpa.alloc(i32, n * 2);
             idx_owned = try gpa.alloc(i32, n * 4);
@@ -1412,18 +2105,19 @@ pub const Tower = struct {
         const x = take_(&cur, n * hidden * 2);
         const h = take_(&cur, n * hidden * 2);
         const acc = take_(&cur, acc_len);
-        const qkv_plane = n * heads * qkv_stride * 2;
+        // V19 Stage B1: fused 2D RoPE attention reads QKV directly from `acc`, deleting q/k/v buffers!
+        const qkv_plane = if (use_v3_rope) 0 else (n * heads * qkv_stride * 2);
         const q = take_(&cur, qkv_plane);
         const k = take_(&cur, qkv_plane);
         const v = take_(&cur, qkv_plane);
         const att = take_(&cur, n * hidden * 2);
         const mid = take_(&cur, n * @max(intermediate, hidden) * 2);
-        const d_hw = if (use_pos_cache) t.pos_cache.d_hw else take_(&cur, n * 2 * 4);
-        const d_idx = if (use_pos_cache) t.pos_cache.d_idx else take_(&cur, n * 4 * 4);
-        const d_wts = if (use_pos_cache) t.pos_cache.d_wts else take_(&cur, n * 4 * 4);
-        const tile_count: usize = if (use_pos_cache) t.pos_cache.tile_count else tiles_list.items.len;
-        const d_tiles = if (use_pos_cache) t.pos_cache.d_tiles else take_(&cur, tile_count * @sizeOf(Tile4));
-        const groups: []const StripGroup = if (use_pos_cache) t.pos_cache.groups else groups_list.items;
+        const d_hw = if (pos_entry) |pe| pe.d_hw else take_(&cur, n * 2 * 4);
+        const d_idx = if (pos_entry) |pe| pe.d_idx else take_(&cur, n * 4 * 4);
+        const d_wts = if (pos_entry) |pe| pe.d_wts else take_(&cur, n * 4 * 4);
+        const tile_count: usize = if (pos_entry) |pe| pe.tile_count else tiles_list.items.len;
+        const d_tiles = if (pos_entry) |pe| pe.d_tiles else take_(&cur, tile_count * @sizeOf(Tile4));
+        const groups: []const StripGroup = if (pos_entry) |pe| pe.groups else groups_list.items;
         if (cur > end) return error.ArenaExhausted;
         const ws = cur;
         const ws_len = end - cur;
@@ -1437,7 +2131,7 @@ pub const Tower = struct {
             try t.upload(d_hw, std.mem.sliceAsBytes(hw_owned));
             try t.upload(d_idx, std.mem.sliceAsBytes(idx_owned));
             try t.upload(d_wts, std.mem.sliceAsBytes(wts_owned));
-            if (t.fast.tc_attn != null or use_attn_v2) try t.upload(d_tiles, std.mem.sliceAsBytes(tiles_list.items));
+            if (t.fast.tc_attn != null or use_attn_v2 or use_v3_rope) try t.upload(d_tiles, std.mem.sliceAsBytes(tiles_list.items));
         }
 
         const lc = &t.lt_cache.?;
@@ -1568,87 +2262,312 @@ pub const Tower = struct {
                 }
             }
         } else {
-            if (c.depth > 0) {
-                if (use_mx8_blk) {
-                    try t.launchLnMx8(x, t.blocks[0].norm1_w, t.blocks[0].norm1_b, mx_scratch, mx_scratch + hid_mx.q, n);
-                } else {
-                    try t.launchLn(x, t.blocks[0].norm1_w, t.blocks[0].norm1_b, h, n);
-                }
-            } else {
-                try t.launchLn(x, t.merger_norm_w, t.merger_norm_b, h, n);
-            }
+            const use_v19_fc1_tc = (t.v19.fc1_tc and use_mx8_blk and t.fc2_k_pad != 0 and (hidden % 128 == 0) and
+                t.fast.fc1_gelu_mx8_tc != null and c.depth > 0 and t.mx8_blocks[0].fc1.q != 0 and t.mx8_blocks[0].fc2.q != 0);
+            const m4_mx = mx8Size(m4, merged);
+            const mid_cap_bytes = n * @max(intermediate, hidden) * 2;
+            const merger_fc2_is_mx8 = (t.v166.fc2_mx8 or use_v19_fc1_tc) and t.mx8_on and m4 >= 128 and
+                t.mx8_fc2.q != 0 and (t.fast.gelu_quant_mxfp8 != null or use_v19_fc1_tc) and
+                m4_mx.q + m4_mx.sf <= mid_cap_bytes and m4_mx.q + m4_mx.sf <= mx_scratch_len;
 
-            const rope_gx = (n + 3) / 4;
-            for (t.blocks[0..c.depth], 0..) |b, bi| {
-                const mxb = t.mx8_blocks[bi];
-                if (use_mx8_blk) {
-                    try lc.runMx8Bias(n, 3 * hidden, hidden, mx_scratch, mx_scratch + hid_mx.q, mxb.qkv.q, mxb.qkv.sf, b.qkv_b, acc, ws, ws_len, t.s, false);
-                } else {
-                    try runLin(t, lc, n, 3 * hidden, hidden, h, b.qkv_w, mxb.qkv, b.qkv_b, acc, mx_scratch, mx_scratch_len, ws, ws_len);
-                }
-                if (use_rope_v2) {
-                    try t.go(t.fast.qkv_rope_bf16_v2.?, rope_gx, 1, 128, .{ acc, d_hw, t.inv, q, k, v, int(n), int(n), int(0), int(heads), int(head_dim), int(qkv_stride) });
-                } else {
-                    try t.go(t.fast.qkv_rope_bf16.?, rope_gx, heads, 128, .{ acc, d_hw, t.inv, q, k, v, int(n), int(heads), int(head_dim) });
-                }
-                if (use_attn_mx8 and n >= 128) {
-                    const amx = mx8Size(n, t.proj_hp_k);
-                    var a: cuda.Args = .{};
-                    inline for (.{ q, k, v, att, att + amx.q, d_tiles, int(n), int(heads), scale }) |arg| a.add(arg);
-                    try cuda.launch.launch(t.fast.tc_attn_v2_mx8.?, .{ .grid = .{ .x = @intCast(tile_count), .y = @intCast(heads) }, .block = .{ .x = 224 }, .shared = t.fast.tc_v2_smem }, t.s, &a);
-                    try lc.runMx8Bias(n, hidden, t.proj_hp_k, att, att + amx.q, mxb.proj_hp.q, mxb.proj_hp.sf, b.proj_b, acc, ws, ws_len, t.s, false);
-                } else {
-                    if (use_attn_v2) {
-                        var a: cuda.Args = .{};
-                        inline for (.{ q, k, v, att, d_tiles, int(n), int(heads), scale }) |arg| a.add(arg);
-                        try cuda.launch.launch(t.fast.tc_attn_v2.?, .{ .grid = .{ .x = @intCast(tile_count), .y = @intCast(heads) }, .block = .{ .x = 224 }, .shared = t.fast.tc_v2_smem }, t.s, &a);
-                    } else if (t.fast.tc_attn) |f_tc| {
-                        var a: cuda.Args = .{};
-                        inline for (.{ q, k, v, att, d_tiles, int(n), int(heads), scale }) |arg| a.add(arg);
-                        try cuda.launch.launch(f_tc, .{ .grid = .{ .x = @intCast(tile_count), .y = @intCast(heads) }, .block = .{ .x = 288 }, .shared = t.fast.tc_smem }, t.s, &a);
+            const BodyRunner = struct {
+                tw: *Tower,
+                lc: *LtCache,
+                grids: []const Grid,
+                n: usize,
+                m4: usize,
+                hidden: usize,
+                heads: usize,
+                head_dim: usize,
+                intermediate: usize,
+                merged: usize,
+                qkv_stride: usize,
+                scale: f32,
+                n_int_total: i64,
+                int_blocks: usize,
+                hid_mx: struct { q: usize, sf: usize },
+                m4_mx: struct { q: usize, sf: usize },
+                x: u64,
+                h: u64,
+                acc: u64,
+                q: u64,
+                k: u64,
+                v: u64,
+                att: u64,
+                mid: u64,
+                d_hw: u64,
+                d_tiles: u64,
+                tile_count: usize,
+                mx_scratch: u64,
+                mx_scratch_len: usize,
+                ws: u64,
+                ws_len: usize,
+                use_mx8_blk: bool,
+                use_rope_v2: bool,
+                use_attn_v2: bool,
+                use_attn_mx8: bool,
+                use_v3_rope: bool,
+                use_v3_mx8: bool,
+                use_v3_fp8: bool,
+                use_fc2_mx8: bool,
+                use_v19_fc1_tc: bool,
+                merger_fc2_is_mx8: bool,
+
+                fn run(self: *const @This()) !void {
+                    const tw = self.tw;
+                    const lc_ = self.lc;
+                    const cfg = tw.c;
+                    const n_ = self.n;
+                    const hid = self.hidden;
+                    const inter = self.intermediate;
+
+                    if (cfg.depth > 0) {
+                        if (self.use_mx8_blk) {
+                            try tw.launchLnMx8(self.x, tw.blocks[0].norm1_w, tw.blocks[0].norm1_b, self.mx_scratch, self.mx_scratch + self.hid_mx.q, n_);
+                        } else {
+                            try tw.launchLn(self.x, tw.blocks[0].norm1_w, tw.blocks[0].norm1_b, self.h, n_);
+                        }
                     } else {
-                        var s0: usize = 0;
-                        for (grids) |g| {
-                            const len = @as(usize, g.h) * g.w;
-                            try t.go(t.f.attention, (len + 63) / 64, heads, 64, .{ q, k, v, att, int(n), int(heads), int(s0), int(len), scale });
-                            s0 += len;
+                        try tw.launchLn(self.x, tw.merger_norm_w, tw.merger_norm_b, self.h, n_);
+                    }
+
+                    const rope_gx = (n_ + 3) / 4;
+                    for (tw.blocks[0..cfg.depth], 0..) |b, bi| {
+                        const mxb = tw.mx8_blocks[bi];
+                        if (self.use_mx8_blk) {
+                            try lc_.runMx8Bias(n_, 3 * hid, hid, self.mx_scratch, self.mx_scratch + self.hid_mx.q, mxb.qkv.q, mxb.qkv.sf, b.qkv_b, self.acc, self.ws, self.ws_len, tw.s, false);
+                        } else {
+                            try runLin(tw, lc_, n_, 3 * hid, hid, self.h, b.qkv_w, mxb.qkv, b.qkv_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                        }
+
+                        if (self.use_v3_rope) {
+                            // V19 Stage B1 / B5: Fused 2D RoPE + tcgen05 Flash Attention reading raw QKV directly from `acc`!
+                            if (self.use_v3_mx8) {
+                                const amx = mx8Size(n_, tw.proj_hp_k);
+                                const attn_fn = if (self.use_v3_fp8) tw.fast.tc_attn_v3_rope_fp8_mx8.? else tw.fast.tc_attn_v3_rope_mx8.?;
+                                const attn_smem = if (self.use_v3_fp8) tw.fast.tc_v3_fp8_smem else tw.fast.tc_v2_smem;
+                                var a: cuda.Args = .{};
+                                inline for (.{ self.acc, self.d_hw, tw.rope_cs, tw.inv, self.att, self.att + amx.q, self.d_tiles, int(n_), int(self.heads), self.scale }) |arg| a.add(arg);
+                                try cuda.launch.launch(attn_fn, .{ .grid = .{ .x = @intCast(self.tile_count), .y = @intCast(self.heads) }, .block = .{ .x = 224 }, .shared = attn_smem }, tw.s, &a);
+                                try tw.launchDiscardL2(self.acc, n_ * 3 * hid * 2);
+                                try lc_.runMx8Bias(n_, hid, tw.proj_hp_k, self.att, self.att + amx.q, mxb.proj_hp.q, mxb.proj_hp.sf, b.proj_b, self.acc, self.ws, self.ws_len, tw.s, false);
+                                try tw.launchDiscardL2(self.att, amx.q + amx.sf);
+                            } else {
+                                var a: cuda.Args = .{};
+                                inline for (.{ self.acc, self.d_hw, tw.rope_cs, tw.inv, self.att, self.d_tiles, int(n_), int(self.heads), self.scale }) |arg| a.add(arg);
+                                try cuda.launch.launch(tw.fast.tc_attn_v3_rope.?, .{ .grid = .{ .x = @intCast(self.tile_count), .y = @intCast(self.heads) }, .block = .{ .x = 224 }, .shared = tw.fast.tc_v2_smem }, tw.s, &a);
+                                try tw.launchDiscardL2(self.acc, n_ * 3 * hid * 2);
+                                try runLin(tw, lc_, n_, hid, hid, self.att, b.proj_w, mxb.proj, b.proj_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                            }
+                        } else {
+                            if (self.use_rope_v2) {
+                                try tw.go(tw.fast.qkv_rope_bf16_v2.?, rope_gx, 1, 128, .{ self.acc, self.d_hw, tw.inv, self.q, self.k, self.v, int(n_), int(n_), int(0), int(self.heads), int(self.head_dim), int(self.qkv_stride) });
+                            } else {
+                                try tw.go(tw.fast.qkv_rope_bf16.?, rope_gx, self.heads, 128, .{ self.acc, self.d_hw, tw.inv, self.q, self.k, self.v, int(n_), int(self.heads), int(self.head_dim) });
+                            }
+                            if (self.use_attn_mx8 and n_ >= 128) {
+                                const amx = mx8Size(n_, tw.proj_hp_k);
+                                var a: cuda.Args = .{};
+                                inline for (.{ self.q, self.k, self.v, self.att, self.att + amx.q, self.d_tiles, int(n_), int(self.heads), self.scale }) |arg| a.add(arg);
+                                try cuda.launch.launch(tw.fast.tc_attn_v2_mx8.?, .{ .grid = .{ .x = @intCast(self.tile_count), .y = @intCast(self.heads) }, .block = .{ .x = 224 }, .shared = tw.fast.tc_v2_smem }, tw.s, &a);
+                                try tw.launchDiscardL2(self.q, n_ * self.heads * self.qkv_stride * 2 * 3);
+                                try lc_.runMx8Bias(n_, hid, tw.proj_hp_k, self.att, self.att + amx.q, mxb.proj_hp.q, mxb.proj_hp.sf, b.proj_b, self.acc, self.ws, self.ws_len, tw.s, false);
+                                try tw.launchDiscardL2(self.att, amx.q + amx.sf);
+                            } else {
+                                if (self.use_attn_v2) {
+                                    var a: cuda.Args = .{};
+                                    inline for (.{ self.q, self.k, self.v, self.att, self.d_tiles, int(n_), int(self.heads), self.scale }) |arg| a.add(arg);
+                                    try cuda.launch.launch(tw.fast.tc_attn_v2.?, .{ .grid = .{ .x = @intCast(self.tile_count), .y = @intCast(self.heads) }, .block = .{ .x = 224 }, .shared = tw.fast.tc_v2_smem }, tw.s, &a);
+                                } else if (tw.fast.tc_attn) |f_tc| {
+                                    var a: cuda.Args = .{};
+                                    inline for (.{ self.q, self.k, self.v, self.att, self.d_tiles, int(n_), int(self.heads), self.scale }) |arg| a.add(arg);
+                                    try cuda.launch.launch(f_tc, .{ .grid = .{ .x = @intCast(self.tile_count), .y = @intCast(self.heads) }, .block = .{ .x = 288 }, .shared = tw.fast.tc_smem }, tw.s, &a);
+                                } else {
+                                    var s0: usize = 0;
+                                    for (self.grids) |g| {
+                                        const len = @as(usize, g.h) * g.w;
+                                        try tw.go(tw.f.attention, (len + 63) / 64, self.heads, 64, .{ self.q, self.k, self.v, self.att, int(n_), int(self.heads), int(s0), int(len), self.scale });
+                                        s0 += len;
+                                    }
+                                }
+                                try runLin(tw, lc_, n_, hid, hid, self.att, b.proj_w, mxb.proj, b.proj_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                            }
+                        }
+
+                        if (self.use_mx8_blk) {
+                            try tw.launchResLnMx8(self.acc, self.x, b.norm2_w, b.norm2_b, self.mx_scratch, self.mx_scratch + self.hid_mx.q, n_);
+                            const mid_mx = mx8Size(n_, inter);
+                            if (self.use_v19_fc1_tc and mid_mx.q + mid_mx.sf <= n_ * @max(inter, hid) * 2) {
+                                // V19 Stage B2: Native sm_110a tcgen05 fused FC1_MX8 + Bias + GELU_tanh + Pad -> MXFP8 in `mid`!
+                                var fa: cuda.Args = .{};
+                                inline for (.{ self.mx_scratch, self.mx_scratch + self.hid_mx.q, mxb.fc1.q, mxb.fc1.sf, b.fc1_b, self.mid, self.mid + mid_mx.q, int(n_), int(inter), int(tw.fc2_k_pad), int(hid), int(1) }) |arg| fa.add(arg);
+                                try cuda.launch.launch(tw.fast.fc1_gelu_mx8_tc.?, .{ .grid = .{ .x = @intCast(tw.fc2_k_pad / 128), .y = @intCast((n_ + 127) / 128) }, .block = .{ .x = 224 }, .shared = tw.fast.fc1_tc_smem }, tw.s, &fa);
+                                try lc_.runMx8Bias(n_, hid, tw.fc2_k_pad, self.mid, self.mid + mid_mx.q, mxb.fc2.q, mxb.fc2.sf, b.fc2_b, self.acc, self.ws, self.ws_len, tw.s, false);
+                                try tw.launchDiscardL2(self.mid, mid_mx.q + mid_mx.sf);
+                            } else if (self.use_fc2_mx8 and mid_mx.q + mid_mx.sf <= self.mx_scratch_len) {
+                                try lc_.runMx8Bias(n_, inter, hid, self.mx_scratch, self.mx_scratch + self.hid_mx.q, mxb.fc1.q, mxb.fc1.sf, b.fc1_b, self.mid, self.ws, self.ws_len, tw.s, false);
+                                try tw.launchGeluQuantMx8(self.mid, self.mx_scratch, self.mx_scratch + mid_mx.q, n_, inter, 1);
+                                try tw.launchDiscardL2(self.mid, n_ * inter * 2);
+                                try lc_.runMx8Bias(n_, hid, tw.fc2_k_pad, self.mx_scratch, self.mx_scratch + mid_mx.q, mxb.fc2.q, mxb.fc2.sf, b.fc2_b, self.acc, self.ws, self.ws_len, tw.s, false);
+                                try tw.launchDiscardL2(self.mx_scratch, mid_mx.q + mid_mx.sf);
+                            } else {
+                                try lc_.runMx8Bias(n_, inter, hid, self.mx_scratch, self.mx_scratch + self.hid_mx.q, mxb.fc1.q, mxb.fc1.sf, b.fc1_b, self.mid, self.ws, self.ws_len, tw.s, true);
+                                try runLin(tw, lc_, n_, hid, inter, self.mid, b.fc2_w, mxb.fc2, b.fc2_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                                try tw.launchDiscardL2(self.mid, n_ * inter * 2);
+                            }
+                        } else {
+                            try tw.launchResLn(self.acc, self.x, b.norm2_w, b.norm2_b, self.h, n_);
+                            try runLin(tw, lc_, n_, inter, hid, self.h, b.fc1_w, mxb.fc1, b.fc1_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                            try tw.go(tw.fast.gelu_bf16.?, self.int_blocks, 1, 256, .{ self.acc, self.mid, self.n_int_total, int(1) });
+                            try runLin(tw, lc_, n_, hid, inter, self.mid, b.fc2_w, mxb.fc2, b.fc2_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                        }
+
+                        if (bi + 1 < cfg.depth) {
+                            const nb = tw.blocks[bi + 1];
+                            if (self.use_mx8_blk) {
+                                try tw.launchResLnMx8(self.acc, self.x, nb.norm1_w, nb.norm1_b, self.mx_scratch, self.mx_scratch + self.hid_mx.q, n_);
+                            } else {
+                                try tw.launchResLn(self.acc, self.x, nb.norm1_w, nb.norm1_b, self.h, n_);
+                            }
+                        } else {
+                            try tw.launchResLn(self.acc, self.x, tw.merger_norm_w, tw.merger_norm_b, self.h, n_);
                         }
                     }
-                    try runLin(t, lc, n, hidden, hidden, att, b.proj_w, mxb.proj, b.proj_b, acc, mx_scratch, mx_scratch_len, ws, ws_len);
-                }
-                // Fused proj residual + norm2 (+ inline MXFP8 quant when active)
-                if (use_mx8_blk) {
-                    try t.launchResLnMx8(acc, x, b.norm2_w, b.norm2_b, mx_scratch, mx_scratch + hid_mx.q, n);
-                    const mid_mx = mx8Size(n, intermediate);
-                    if (use_fc2_mx8 and mid_mx.q + mid_mx.sf <= mx_scratch_len) {
-                        try lc.runMx8Bias(n, intermediate, hidden, mx_scratch, mx_scratch + hid_mx.q, mxb.fc1.q, mxb.fc1.sf, b.fc1_b, mid, ws, ws_len, t.s, false);
-                        try t.launchGeluQuantMx8(mid, mx_scratch, mx_scratch + mid_mx.q, n, intermediate, 1);
-                        try lc.runMx8Bias(n, hidden, t.fc2_k_pad, mx_scratch, mx_scratch + mid_mx.q, mxb.fc2.q, mxb.fc2.sf, b.fc2_b, acc, ws, ws_len, t.s, false);
+
+                    // Merger FC1 + exact erf GELU (writes fixed `mid`, invariant to variable `out` address!)
+                    if (self.merger_fc2_is_mx8) {
+                        if (self.use_v19_fc1_tc and tw.mx8_fc1.q != 0 and (self.merged % 128 == 0)) {
+                            try tw.launchQuantMx8(tw.fast.quant_mxfp8.?, self.h, self.mx_scratch, self.mx_scratch + self.m4_mx.q, self.m4, self.merged);
+                            var fa: cuda.Args = .{};
+                            inline for (.{ self.mx_scratch, self.mx_scratch + self.m4_mx.q, tw.mx8_fc1.q, tw.mx8_fc1.sf, tw.fc1_b, self.mid, self.mid + self.m4_mx.q, int(self.m4), int(self.merged), int(self.merged), int(self.merged), int(0) }) |arg| fa.add(arg);
+                            try cuda.launch.launch(tw.fast.fc1_gelu_mx8_tc.?, .{ .grid = .{ .x = @intCast(self.merged / 128), .y = @intCast((self.m4 + 127) / 128) }, .block = .{ .x = 224 }, .shared = tw.fast.fc1_tc_smem }, tw.s, &fa);
+                        } else {
+                            try runLin(tw, lc_, self.m4, self.merged, self.merged, self.h, tw.fc1_w, tw.mx8_fc1, tw.fc1_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                            try tw.launchGeluQuantMx8(self.acc, self.mid, self.mid + self.m4_mx.q, self.m4, self.merged, 0);
+                        }
                     } else {
-                        // Fused cuBLASLt EPILOGUE_GELU_BIAS writes gelu_tanh(h @ fc1_w^T + fc1_b) directly into `mid`!
-                        try lc.runMx8Bias(n, intermediate, hidden, mx_scratch, mx_scratch + hid_mx.q, mxb.fc1.q, mxb.fc1.sf, b.fc1_b, mid, ws, ws_len, t.s, true);
-                        try runLin(t, lc, n, hidden, intermediate, mid, b.fc2_w, mxb.fc2, b.fc2_b, acc, mx_scratch, mx_scratch_len, ws, ws_len);
+                        try runLin(tw, lc_, self.m4, self.merged, self.merged, self.h, tw.fc1_w, tw.mx8_fc1, tw.fc1_b, self.acc, self.mx_scratch, self.mx_scratch_len, self.ws, self.ws_len);
+                        const m4_merged_total: i64 = @intCast(self.m4 * self.merged);
+                        const m4_blocks = @min(@as(usize, 4096), ((self.m4 * self.merged + 7) / 8 + 255) / 256);
+                        try tw.go(tw.fast.gelu_bf16.?, m4_blocks, 1, 256, .{ self.acc, self.mid, m4_merged_total, int(0) });
+                    }
+                }
+            };
+
+            const runner: BodyRunner = .{
+                .tw = t,
+                .lc = lc,
+                .grids = grids,
+                .n = n,
+                .m4 = m4,
+                .hidden = hidden,
+                .heads = heads,
+                .head_dim = head_dim,
+                .intermediate = intermediate,
+                .merged = merged,
+                .qkv_stride = qkv_stride,
+                .scale = scale,
+                .n_int_total = n_int_total,
+                .int_blocks = int_blocks,
+                .hid_mx = .{ .q = hid_mx.q, .sf = hid_mx.sf },
+                .m4_mx = .{ .q = m4_mx.q, .sf = m4_mx.sf },
+                .x = x,
+                .h = h,
+                .acc = acc,
+                .q = q,
+                .k = k,
+                .v = v,
+                .att = att,
+                .mid = mid,
+                .d_hw = d_hw,
+                .d_tiles = d_tiles,
+                .tile_count = tile_count,
+                .mx_scratch = mx_scratch,
+                .mx_scratch_len = mx_scratch_len,
+                .ws = ws,
+                .ws_len = ws_len,
+                .use_mx8_blk = use_mx8_blk,
+                .use_rope_v2 = use_rope_v2,
+                .use_attn_v2 = use_attn_v2,
+                .use_attn_mx8 = use_attn_mx8,
+                .use_v3_rope = use_v3_rope,
+                .use_v3_mx8 = use_v3_mx8,
+                .use_v3_fp8 = use_v3_fp8,
+                .use_fc2_mx8 = use_fc2_mx8,
+                .use_v19_fc1_tc = use_v19_fc1_tc,
+                .merger_fc2_is_mx8 = merger_fc2_is_mx8,
+            };
+
+            // V19 Stage B4: Cached Per-Outer-Chunk ViT CUDA Graph (warm on 1st call -> capture on 2nd -> replay 3rd+!).
+            if (t.v19.vit_graph and use_pos_cache) {
+                const mb: u32 = (@as(u32, @intFromBool(use_mx8_blk)) << 0) |
+                    (@as(u32, @intFromBool(use_v3_rope)) << 1) |
+                    (@as(u32, @intFromBool(use_v3_mx8)) << 2) |
+                    (@as(u32, @intFromBool(use_v3_fp8)) << 3) |
+                    (@as(u32, @intFromBool(use_v19_fc1_tc)) << 4) |
+                    (@as(u32, @intFromBool(use_fc2_mx8)) << 5) |
+                    (@as(u32, @intFromBool(use_attn_v2)) << 6) |
+                    (@as(u32, @intFromBool(use_attn_mx8)) << 7) |
+                    (@as(u32, @intFromBool(merger_fc2_is_mx8)) << 8) |
+                    (@as(u32, t.v19.discard_l2) << 9);
+                const gkey: VitGraphKey = .{
+                    .n = n,
+                    .tile_count = tile_count,
+                    .d_hw = d_hw,
+                    .d_tiles = d_tiles,
+                    .scratch_after_px = scratch_after_px,
+                    .mode_bits = mb,
+                };
+                if (t.vit_graphs.find(gkey)) |ge| {
+                    if (ge.exec) |ex| {
+                        try ex.launchOn(t.s);
+                    } else {
+                        // 2nd hit: LtCache is 100% warm -> capture full 27-block ViT + merger FC1 into CUgraphExec!
+                        var captured = false;
+                        if (cuda.graph.beginCapture(t.s, .thread_local)) |_| {
+                            if (runner.run()) |_| {
+                                if (cuda.graph.endCapture(t.s)) |g_val| {
+                                    var g = g_val;
+                                    defer g.deinit();
+                                    if (g.instantiate()) |ex_val| {
+                                        var ex = ex_val;
+                                        if (ex.upload(t.s)) |_| {
+                                            try ex.launchOn(t.s);
+                                            ge.exec = ex;
+                                            captured = true;
+                                        } else |_| ex.deinit();
+                                    } else |_| {}
+                                } else |_| {}
+                            } else |_| {
+                                if (cuda.graph.endCapture(t.s)) |g_ab| {
+                                    var ga = g_ab;
+                                    ga.deinit();
+                                } else |_| {}
+                            }
+                        } else |_| {}
+                        if (!captured) {
+                            try runner.run();
+                        }
                     }
                 } else {
-                    try t.launchResLn(acc, x, b.norm2_w, b.norm2_b, h, n);
-                    try runLin(t, lc, n, intermediate, hidden, h, b.fc1_w, mxb.fc1, b.fc1_b, acc, mx_scratch, mx_scratch_len, ws, ws_len);
-                    try t.go(t.fast.gelu_bf16.?, int_blocks, 1, 256, .{ acc, mid, n_int_total, int(1) });
-                    try runLin(t, lc, n, hidden, intermediate, mid, b.fc2_w, mxb.fc2, b.fc2_b, acc, mx_scratch, mx_scratch_len, ws, ws_len);
+                    // 1st hit: run eagerly to warm LtCache plans without sync-during-capture errors.
+                    try runner.run();
+                    _ = t.vit_graphs.insert(gkey);
                 }
-                // Fused fc2 residual + next block's norm1 (or merger_norm on the final block)
-                if (bi + 1 < c.depth) {
-                    const nb = t.blocks[bi + 1];
-                    if (use_mx8_blk) {
-                        try t.launchResLnMx8(acc, x, nb.norm1_w, nb.norm1_b, mx_scratch, mx_scratch + hid_mx.q, n);
-                    } else {
-                        try t.launchResLn(acc, x, nb.norm1_w, nb.norm1_b, h, n);
-                    }
-                } else {
-                    try t.launchResLn(acc, x, t.merger_norm_w, t.merger_norm_b, h, n);
-                }
+            } else {
+                try runner.run();
             }
+
+            // Eager Merger FC2 writes straight into variable `out` address!
+            if (merger_fc2_is_mx8) {
+                try lc.runMx8Bias(m4, out_hidden, merged, mid, mid + m4_mx.q, t.mx8_fc2.q, t.mx8_fc2.sf, t.fc2_b, out, ws, ws_len, t.s, false);
+            } else {
+                try runLin(t, lc, m4, out_hidden, merged, mid, t.fc2_w, t.mx8_fc2, t.fc2_b, out, mx_scratch, mx_scratch_len, ws, ws_len);
+            }
+            if (do_sync) try t.s.synchronize();
+            return;
         }
-        // merger: four merge-ordered rows read as one of 4608 (exact erf GELU)
+        // strip_active merger tail (unchanged Step-0/V16.6 path)
         try runLin(t, lc, m4, merged, merged, h, t.fc1_w, t.mx8_fc1, t.fc1_b, acc, mx_scratch, mx_scratch_len, ws, ws_len);
         const m4_mx = mx8Size(m4, merged);
         if (t.v166.fc2_mx8 and t.mx8_on and m4 >= 128 and t.mx8_fc2.q != 0 and t.fast.gelu_quant_mxfp8 != null and m4_mx.q + m4_mx.sf <= mx_scratch_len) {
@@ -1658,7 +2577,6 @@ pub const Tower = struct {
             const m4_merged_total: i64 = @intCast(m4 * merged);
             const m4_blocks = @min(@as(usize, 4096), ((m4 * merged + 7) / 8 + 255) / 256);
             try t.go(t.fast.gelu_bf16.?, m4_blocks, 1, 256, .{ acc, mid, m4_merged_total, int(0) });
-            // Merger fc2 writes bf16+bias straight into `out`, eliminating tf_qv_bias_cast!
             try runLin(t, lc, m4, out_hidden, merged, mid, t.fc2_w, t.mx8_fc2, t.fc2_b, out, mx_scratch, mx_scratch_len, ws, ws_len);
         }
         if (do_sync) try t.s.synchronize();
