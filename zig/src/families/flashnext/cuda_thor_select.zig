@@ -18,14 +18,14 @@ pub const capability = 110;
 pub const min_rows = 256;
 
 /// A launch config: threads a CTA and keys a thread (a tile of threads x kpt blocks; a wider row is read in tiles).
-pub const Config = struct { threads: u32, kpt: u32, symbol: [:0]const u8, bf16_symbol: [:0]const u8, bf16_v17_symbol: [:0]const u8, bf16_blk16_symbol: [:0]const u8 };
+pub const Config = struct { threads: u32, kpt: u32, symbol: [:0]const u8, bf16_symbol: [:0]const u8, bf16_v17_symbol: [:0]const u8, bf16_blk16_symbol: [:0]const u8, bf16_blk16_hybrid_symbol: [:0]const u8 };
 pub const configs = [_]Config{
-    .{ .threads = 128, .kpt = 8, .symbol = "tf_thor_select_128_8", .bf16_symbol = "tf_thor_select_bf16_128_8", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_8", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_8" },
-    .{ .threads = 128, .kpt = 16, .symbol = "tf_thor_select_128_16", .bf16_symbol = "tf_thor_select_bf16_128_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_16" },
-    .{ .threads = 256, .kpt = 16, .symbol = "tf_thor_select_256_16", .bf16_symbol = "tf_thor_select_bf16_256_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_16" },
-    .{ .threads = 256, .kpt = 32, .symbol = "tf_thor_select_256_32", .bf16_symbol = "tf_thor_select_bf16_256_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_32" },
-    .{ .threads = 512, .kpt = 32, .symbol = "tf_thor_select_512_32", .bf16_symbol = "tf_thor_select_bf16_512_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_32" },
-    .{ .threads = 512, .kpt = 64, .symbol = "tf_thor_select_512_64", .bf16_symbol = "tf_thor_select_bf16_512_64", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_64", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_64" },
+    .{ .threads = 128, .kpt = 8, .symbol = "tf_thor_select_128_8", .bf16_symbol = "tf_thor_select_bf16_128_8", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_8", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_8", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_128_8" },
+    .{ .threads = 128, .kpt = 16, .symbol = "tf_thor_select_128_16", .bf16_symbol = "tf_thor_select_bf16_128_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_16", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_128_16" },
+    .{ .threads = 256, .kpt = 16, .symbol = "tf_thor_select_256_16", .bf16_symbol = "tf_thor_select_bf16_256_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_16", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_256_16" },
+    .{ .threads = 256, .kpt = 32, .symbol = "tf_thor_select_256_32", .bf16_symbol = "tf_thor_select_bf16_256_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_32", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_256_32" },
+    .{ .threads = 512, .kpt = 32, .symbol = "tf_thor_select_512_32", .bf16_symbol = "tf_thor_select_bf16_512_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_32", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_512_32" },
+    .{ .threads = 512, .kpt = 64, .symbol = "tf_thor_select_512_64", .bf16_symbol = "tf_thor_select_bf16_512_64", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_64", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_64", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_512_64" },
 };
 
 /// The config for rows of up to `blocks` complete blocks (the Thor Python recipe's choice).
@@ -54,6 +54,8 @@ pub const ThorSelect = struct {
     fns_bf16: ?[configs.len]cuda.Function = null,
     fns_bf16_v17: ?[configs.len]cuda.Function = null,
     fns_bf16_blk16: ?[configs.len]cuda.Function = null,
+    fns_bf16_blk16_hybrid: ?[configs.len]cuda.Function = null,
+    v18_tail_exact: usize = 0,
 
     /// The kernels on compute capability 11.0 unless TF_THOR_SELECT=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorSelect {
@@ -102,7 +104,26 @@ pub const ThorSelect = struct {
             }
             if (okb) fns_bf16_blk16 = tmpb;
         }
-        return .{ .mod = mod, .fns = fns, .fns_bf16 = fns_bf16, .fns_bf16_v17 = fns_bf16_v17, .fns_bf16_blk16 = fns_bf16_blk16 };
+        var fns_bf16_blk16_hybrid: ?[configs.len]cuda.Function = null;
+        const v18_tail_exact: usize = if (fns_bf16 != null)
+            thor_scores.v18HybridTailExact(
+                if (std.c.getenv(thor_scores.v18_qsa_hybrid_env)) |v| std.mem.span(v) else null,
+                if (std.c.getenv(thor_scores.v18_qsa_tail_exact_env)) |v| std.mem.span(v) else null,
+            )
+        else
+            0;
+        if (v18_tail_exact > 0) {
+            var tmph: [configs.len]cuda.Function = undefined;
+            var okh = true;
+            for (configs, &tmph) |c, *f| {
+                f.* = mod.function(c.bf16_blk16_hybrid_symbol) catch {
+                    okh = false;
+                    break;
+                };
+            }
+            if (okh) fns_bf16_blk16_hybrid = tmph;
+        }
+        return .{ .mod = mod, .fns = fns, .fns_bf16 = fns_bf16, .fns_bf16_v17 = fns_bf16_v17, .fns_bf16_blk16 = fns_bf16_blk16, .fns_bf16_blk16_hybrid = fns_bf16_blk16_hybrid, .v18_tail_exact = v18_tail_exact };
     }
 
     pub fn unload(t: *ThorSelect) void {
@@ -122,6 +143,34 @@ pub const ThorSelect = struct {
     /// V15-P3c BF16 radix select launch (paired strictly with `tf_thor_scores_bf16` on unpaged caches,
     /// or V17 L2-hot strip-paired 2-CTA/SM scores + L2-discard select when `TF_THOR_V17_DSA_FUSED_TOPK=1`).
     pub fn runBf16(t: ThorSelect, stream: cuda.Stream, a: *cuda.Args, rows: usize, blocks: usize) !void {
+        if (t.v18_tail_exact > 0) if (t.fns_bf16_blk16_hybrid) |fnsh| {
+            if (rows >= 16) {
+                if (a.integer(0)) |sc_arg| if (a.integer(1)) |pos_arg| if (a.integer(2)) |ids_arg| if (a.integer(3)) |nkr_arg| if (a.integer(4)) |spr_arg| if (a.integer(5)) |nb_u| if (a.integer(6)) |idw_u| if (a.integer(7)) |top_u| if (a.integer(8)) |ratio_u| {
+                    const i = pick(blocks);
+                    const idw_i32: c_int = @bitCast(@as(u32, @truncate(idw_u)));
+                    const nb_i32: c_int = @bitCast(@as(u32, @truncate(nb_u)));
+                    const top_i32: c_int = @bitCast(@as(u32, @truncate(top_u)));
+                    const ratio_i32: c_int = @bitCast(@as(u32, @truncate(ratio_u)));
+                    const exact_from = thor_scores.hybridExactFromPos(stream, t.v18_tail_exact);
+                    var ha: cuda.Args = .{};
+                    ha.add(sc_arg);
+                    ha.add(pos_arg);
+                    ha.add(ids_arg);
+                    ha.add(nkr_arg);
+                    ha.add(spr_arg);
+                    ha.add(nb_i32);
+                    ha.add(idw_i32);
+                    ha.add(top_i32);
+                    ha.add(ratio_i32);
+                    ha.add(@as(c_int, @intCast(rows)));
+                    ha.add(exact_from);
+                    const groups: usize = (rows + 15) / 16;
+                    const exact_cap: usize = @min(rows, ((t.v18_tail_exact + 15) & ~@as(usize, 15)) + 16);
+                    try cuda.launch.launch(fnsh[i], .{ .grid = .{ .x = @intCast(groups + exact_cap) }, .block = .{ .x = configs[i].threads } }, stream, &ha);
+                    return;
+                };
+            }
+        };
         if (t.fns_bf16_blk16) |fnsb| {
             if (rows >= 16) {
                 if (a.integer(0)) |sc_arg| if (a.integer(1)) |pos_arg| if (a.integer(2)) |ids_arg| if (a.integer(3)) |nkr_arg| if (a.integer(4)) |spr_arg| if (a.integer(5)) |nb_u| if (a.integer(6)) |idw_u| if (a.integer(7)) |top_u| if (a.integer(8)) |ratio_u| {
