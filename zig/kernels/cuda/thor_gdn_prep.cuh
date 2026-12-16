@@ -1149,7 +1149,7 @@ __device__ __forceinline__ void wy_prep_strip_body(const __nv_bfloat16* __restri
   }
 }
 
-template <bool TF32_1TERM = true>
+template <bool TF32_1TERM = false>
 __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __restrict__ P,
                                                    const __nv_bfloat16* __restrict__ cs,
                                                    const __nv_bfloat16* __restrict__ cw,

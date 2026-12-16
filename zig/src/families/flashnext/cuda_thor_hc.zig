@@ -79,6 +79,29 @@ pub const v18_hc_bm64_moe_env = "TF_THOR_V18_HC_BM64_MOE";
 pub const v18_hc_down_ee_env = "TF_THOR_V18_HC_DOWN_EE";
 /// v18 Worker B: 2-CTA/SM bank-conflict-free stride-13 XSM + `st_cs_v4` `upmix_256` (`TF_THOR_V18_HC_UPMIX_OPT=1`, default OFF; 100% bit-exact).
 pub const v18_hc_upmix_opt_env = "TF_THOR_V18_HC_UPMIX_OPT";
+/// v18 Combiner AxB fusion: direct L2-hot `MoeFold -> hc_wb_moe_sum + next attn_hc` band pipeline (`TF_THOR_V18_MOE_FOLD_HC=1`, default OFF).
+pub const v18_moe_fold_hc_env = "TF_THOR_V18_MOE_FOLD_HC";
+/// Optional band count override for `TF_THOR_V18_MOE_FOLD_HC=1` (`TF_THOR_V18_MOE_FOLD_HC_BANDS`, 0 = auto 128-aligned L2-hot).
+pub const v18_moe_fold_hc_bands_env = "TF_THOR_V18_MOE_FOLD_HC_BANDS";
+
+pub fn v18MoeFoldHcWantedFor(v: ?[]const u8) bool {
+    return is_d8 and optIn(v);
+}
+
+pub fn v18MoeFoldHcWanted() bool {
+    return v18MoeFoldHcWantedFor(if (std.c.getenv(v18_moe_fold_hc_env)) |v| std.mem.span(v) else null);
+}
+
+pub fn v18MoeFoldHcBandsFrom(v: ?[]const u8) usize {
+    const s = v orelse return 0;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return 0;
+    if (parsed == 0 or parsed > 16) return 0;
+    return parsed;
+}
+
+pub fn v18MoeFoldHcBandsWanted() usize {
+    return v18MoeFoldHcBandsFrom(if (std.c.getenv(v18_moe_fold_hc_bands_env)) |v| std.mem.span(v) else null);
+}
 /// Legacy standalone strip tiling disabled by default (use M1 or TF_THOR_HC_STRIP_FUSE=1).
 pub const default_strip_rows: usize = 0;
 /// 20 SMs x 64 rows x 16 KiB = 20.0 MiB H_strip (< 32 MiB Thor L2), 1 exact wave of wb_down64 + 8 exact waves of upmix_128.
@@ -2714,6 +2737,86 @@ pub const ThorHc = struct {
         try stream.wait(st.ev_end);
     }
 
+    /// V18 Combiner API: 2-stream overlapped band-level `wb_moe_sum_bf16_rinv` (`stream`) + `down_64_ee + upmix_256` (`hc_stream`)
+    /// on an L2-hot BF16 `Y_sum` band `[row_lo .. row_lo + band_rows)` emitted by W-resident deterministic S2 (`V18_MOE_S2_DET=1`).
+    pub fn runBandMoeSumBf16AndReadoutV18(
+        t: ThorHc,
+        stream: cuda.Stream,
+        h: u64,
+        scale: u64,
+        down: cuda.qmmf.Weight,
+        up: cuda.qmmf.Weight,
+        n_down: usize,
+        inj_in: u64,
+        moe_bf16: u64,
+        wts: u64,
+        sh: u64,
+        inj_out: u64,
+        mixed: u64,
+        xsm: u64,
+        qout: QuantOut,
+        row_lo: usize,
+        band_rows: usize,
+        scratch: u64,
+    ) !void {
+        if (band_rows == 0) return;
+        const wd_fallback = scratch;
+        const wu_fallback = wd_fallback + down_tile_bytes;
+        const wd = try t.resolveWeight(stream, down, false, n_down, true, wd_fallback);
+        const wu = try t.resolveWeight(stream, up, true, wt.wide, false, wu_fallback);
+        const weights_cached = (wd != wd_fallback and wu != wu_fallback);
+        const act_base = if (weights_cached) scratch else (wu_fallback + up_tile_bytes);
+        const step: usize = if (t.v163_attn_strip > 0) t.v163_attn_strip else default_v163_attn_strip_rows;
+        const wb: WbMode = .{ .moe_sum = .{
+            .inj_in = inj_in,
+            .moe_f32 = moe_bf16,
+            .wts = wts,
+            .sh = sh,
+            .sh_bf16 = sh != 0,
+            .moe_bf16 = true,
+        } };
+        const st = t.state.?;
+        const act_slot_bytes = actBytes(@min(step, band_rows));
+        const rinv_slot_bytes = std.mem.alignForward(usize, @min(step, band_rows) * wt.streams * 4, 256);
+        const avail_scratch = if (weights_cached) scratchBytes(band_rows) else (actBytes(band_rows) + band_rows * wt.streams * 4);
+        const use_2s = t.two_stream and band_rows > step and (2 * (act_slot_bytes + rinv_slot_bytes) <= avail_scratch);
+
+        if (!use_2s) {
+            const rinv0 = act_base + act_slot_bytes;
+            var b_off: usize = 0;
+            while (b_off < band_rows) {
+                const m = @min(step, band_rows - b_off);
+                const r_abs = row_lo + b_off;
+                try t.launchWbRinv(stream, wb, h, 0, rinv0, scale, 0, 0, r_abs, m, false);
+                try t.launchDownUpmixRinvQuant(stream, wd, wu, h, 0, rinv0, scale, 0, 0, false, true, n_down, inj_out, mixed, xsm, qout, act_base, r_abs, m, 0);
+                b_off += m;
+            }
+            return;
+        }
+
+        const hc_stream = st.hc_stream;
+        const act_buf = [2]u64{ act_base, act_base + act_slot_bytes };
+        const rinv_buf = [2]u64{ act_base + 2 * act_slot_bytes, act_base + 2 * act_slot_bytes + rinv_slot_bytes };
+        const n_strips = (band_rows + step - 1) / step;
+        try st.ev_start.record(stream);
+        try hc_stream.wait(st.ev_start);
+        var s: usize = 0;
+        while (s < n_strips) : (s += 1) {
+            const b_off = s * step;
+            const m = @min(step, band_rows - b_off);
+            const r_abs = row_lo + b_off;
+            const buf = s & 1;
+            if (s >= 2) try stream.wait(st.ev_hc[buf]);
+            try t.launchWbRinv(stream, wb, h, 0, rinv_buf[buf], scale, 0, 0, r_abs, m, false);
+            try st.ev_wb[buf].record(stream);
+            try hc_stream.wait(st.ev_wb[buf]);
+            try t.launchDownUpmixRinvQuant(hc_stream, wd, wu, h, 0, rinv_buf[buf], scale, 0, 0, false, true, n_down, inj_out, mixed, xsm, qout, act_buf[buf], r_abs, m, st.hc_priority);
+            try st.ev_hc[buf].record(hc_stream);
+        }
+        try st.ev_end.record(hc_stream);
+        try stream.wait(st.ev_end);
+    }
+
     /// M1-v2 + v13-F3 + v15-P2b direct-RINV L2-resident strip pipeline (`GRAPH2` uniform S=640 `64s4` / `from_mx8_s4`, high-prio `hc_stream`).
     pub fn runPingPongQuant(
         t: ThorHc,
@@ -3433,4 +3536,11 @@ test "V18 Worker B HC flags default OFF, SMEM budget, and GraphKey v18_tag separ
     _ = &ThorHc.hasV18MoeFold;
     _ = &ThorHc.writebackMoeFoldV18;
     _ = &ThorHc.runBandFoldAndReadoutV18;
+    _ = &ThorHc.runBandMoeSumBf16AndReadoutV18;
+    try t.expect(!v18MoeFoldHcWantedFor(null));
+    try t.expect(!v18MoeFoldHcWantedFor("0"));
+    try t.expectEqual(is_d8, v18MoeFoldHcWantedFor("1"));
+    try t.expectEqual(@as(usize, 0), v18MoeFoldHcBandsFrom(null));
+    try t.expectEqual(@as(usize, 8), v18MoeFoldHcBandsFrom("8"));
+    try t.expectEqual(@as(usize, 0), v18MoeFoldHcBandsFrom("32"));
 }

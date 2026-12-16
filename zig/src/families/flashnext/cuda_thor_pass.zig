@@ -323,6 +323,73 @@ fn layerNeedsMixedTap(pass: anytype, hc_w: wt.HcW) bool {
     return std.mem.indexOfScalar(u32, taps.plan.layers[0..taps.plan.n], @intCast(prev_layer)) != null;
 }
 
+/// V18 Combiner AxB direct `MoeFold -> hc_wb_moe_sum (+ next attn_hc readout)` execution plan.
+pub const MoeFoldHcNext = struct {
+    hc_w: wt.HcW,
+    down: cuda.qmmf.Weight,
+    up: cuda.qmmf.Weight,
+    inj_out: u64,
+    qa: QuantAcquire,
+};
+
+pub const MoeFoldHcPlan = struct {
+    th: thor_hc.ThorHc,
+    next: ?MoeFoldHcNext,
+};
+
+/// Validates all safety/alignment/taps/PLE guards for `TF_THOR_V18_MOE_FOLD_HC=1` on `cur_layer`.
+/// Returns `next = null` on writeback-only layers (L0 before `ple_layer=1`, or final L39);
+/// returns `next = MoeFoldHcNext` on L1..L38 so each completed band fuses straight into `layers[cur_layer + 1].attn_hc`.
+pub fn prepareMoeFoldHc(pass: anytype, cur_layer: usize, n: usize) ?MoeFoldHcPlan {
+    if (!thor_hc.v18MoeFoldHcWanted() or !isPrompt(pass)) return null;
+    if (pass.m.collective != null or pass.s.slots != wt.slots) return null;
+    if (n < cuda.thor_experts.Thor.v161_l2sum_min_rows) return null;
+    const th = pass.k.thor_hc orelse return null;
+    if (th.i8HRows() > 0) return null;
+    if (taps.on() and taps.plan.mode != .mixed) return null;
+    if (!thor_hc.ThorHc.takes(n, pass.s.cap * wide * 2)) return null;
+
+    const next_layer = cur_layer + 1;
+    if (next_layer < pass.m.layers.len and next_layer != wt.ple_layer) {
+        const next_lw = &pass.m.layers[next_layer];
+        const hc_mod = @import("cuda_batch_hc.zig");
+        if (hc_mod.fuses(pass, next_lw.attn_hc, n, .{})) return null;
+        const ok = hcCanRun(pass, next_lw.attn_hc, n, .{}) orelse return null;
+        if (!ok.th.canPingPong(ok.down)) return null;
+        const PassT = switch (@typeInfo(@TypeOf(pass))) {
+            .pointer => |p| p.child,
+            else => @TypeOf(pass),
+        };
+        const lanes_len: usize = if (comptime @hasField(PassT, "lanes")) pass.lanes.len else 0;
+        const tap_mixed = taps.on() and taps.plan.mode == .mixed and (lanes_len == 0 or taps.activeForLanes(lanes_len));
+        const need_bf16 = if (v15NeedBf16FixOn())
+            (tap_mixed and std.mem.indexOfScalar(u32, taps.plan.layers[0..taps.plan.n], @intCast(cur_layer)) != null)
+        else
+            tap_mixed;
+        const qa = acquireUpmixForProj(pass.stream, ok.th, next_lw.proj, n, need_bf16);
+        const inj_out = if (next_lw.attn_hc.has_inj == 1) pass.s.inj else pass.s.dummy;
+        return .{
+            .th = ok.th,
+            .next = .{
+                .hc_w = next_lw.attn_hc,
+                .down = ok.down,
+                .up = ok.up,
+                .inj_out = inj_out,
+                .qa = qa,
+            },
+        };
+    }
+    return .{ .th = th, .next = null };
+}
+
+pub fn finishMoeFoldHcPrequant(pass: anytype, plan: MoeFoldHcPlan, n: usize) void {
+    if (plan.next) |nx| {
+        if (nx.qa.uses > 0) {
+            cuda.thor_lane.publishPrequantGlobal(pass.stream, pass.s.mixed, dims, n, dims, nx.qa.qout.out_q, nx.qa.qout.out_sf, nx.qa.kind, nx.qa.uses);
+        }
+    }
+}
+
 /// L2-hot 3-kernel strip pipeline (wb_{mode0,moe_sum,moe16} -> attn_hc.down_mx8 -> attn_hc.upmix_256[_quant])
 /// keeping H_strip (<=20 MiB) hot in L2 and optionally publishing pre-quantized `s.mixed` straight to `thor_lane`.
 pub fn wbAndReadoutMoe(pass: anytype, hc_w: wt.HcW, next_proj: wt.Q4, n: usize, keep: parts.HcKeep) !bool {

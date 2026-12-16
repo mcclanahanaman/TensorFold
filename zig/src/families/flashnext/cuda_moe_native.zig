@@ -120,6 +120,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
     else
         null;
     var prompt_side_joined = false;
+    var sh_already_ran = false;
     errdefer if (prompt_side) |ps| if (!prompt_side_joined) {
         self.stream.wait(ps.side.join) catch {};
     };
@@ -144,6 +145,151 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
                     if (!skip_memset) {
                         const clear_bytes = n * dims * (if (moe_bf16) @as(usize, 2) else 4);
                         try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.moe_f32, 0, clear_bytes, self.stream.handle), "cuMemsetD8Async");
+                    }
+                    const thor_hc_mod = @import("cuda_thor_hc.zig");
+                    const v18_det_active = use_v12 and moe_bf16 and thor_pass.wantsMoeFusedSumV18Det(self);
+                    const v17_pair_active = !v18_det_active and use_v12 and moe_bf16 and thor_pass.wantsMoeFusedSumL2PairV17(self);
+                    const mf_layer: ?usize = if (comptime @hasField(@TypeOf(self.*), "moe_fold_hc_layer")) self.moe_fold_hc_layer else null;
+                    if (mf_layer != null and side == null and native.world == 1 and (v18_det_active or v17_pair_active)) {
+                        const th_exp = &self.k.thor.?;
+                        const v17_direct_fmt: ?thor_hc_mod.MoeFoldFmt = if (v17_pair_active) switch (th_exp.v17_l2_moe_mode) {
+                            .f16 => .f16,
+                            .f32 => .f32,
+                            else => null,
+                        } else null;
+                        const req_b = thor_hc_mod.v18MoeFoldHcBandsWanted();
+                        const bands_opt: ?usize = if (v18_det_active) blk_b: {
+                            const base_pl = cuda.thor_experts.Thor.s2DetV18Plan(n, view.dims, th_exp.v18_s2_mode, th_exp.v18_s2_tile_mb, th_exp.v18_s2_bands, th_exp.v18_s2_cg);
+                            break :blk_b cuda.thor_experts.Thor.moeFoldHcBands(n, view.dims, base_pl.cg_cols, th_exp.v18_s2_mode.elemBytes(), req_b, base_pl.bands);
+                        } else if (v17_direct_fmt != null) blk_b: {
+                            break :blk_b cuda.thor_experts.Thor.moeFoldHcBands(n, view.dims, view.dims, th_exp.v17_l2_moe_mode.elemBytes(), req_b, 1);
+                        } else null;
+                        if (bands_opt) |mf_bands| {
+                            const th_hc_opt = self.k.thor_hc;
+                            const k_ok = if (th_hc_opt) |th_hc| (if (v18_det_active) th_hc.hasWbMoeSumBf16() else th_hc.hasV18MoeFold(v17_direct_fmt.?)) else false;
+                            var sh_ok = (prompt_side != null and prompt_side.?.sh_bf16);
+                            if (k_ok and !sh_ok and prompt_side == null and thor_pass.wantsSharedBf16(self, self.stream, native.world, n)) {
+                                try shared_split.run(self, native, n);
+                                sh_already_ran = true;
+                                sh_ok = self.shared_direct and th_hc_opt.?.peekSharedBf16();
+                            }
+                            if (k_ok and sh_ok) {
+                                if (thor_pass.prepareMoeFoldHc(self, mf_layer.?, n)) |mf_plan| {
+                                    const pss_n_val = @import("cuda_batch.zig").pss_n;
+                                    const CbCtx = struct {
+                                        th_hc: thor_hc_mod.ThorHc,
+                                        th_exp: *const cuda.thor_experts.Thor,
+                                        mf_plan: thor_pass.MoeFoldHcPlan,
+                                        h: u64,
+                                        pss: u64,
+                                        inj: u64,
+                                        wts: u64,
+                                        sh: u64,
+                                        mixed: u64,
+                                        xsm: u64,
+                                        hc_up: u64,
+                                        slots: usize,
+                                        sh_wait: ?cuda.Event,
+                                        sh_waited: bool,
+                                        is_v18_det: bool,
+                                        v17_fmt: thor_hc_mod.MoeFoldFmt,
+                                        v17_discard: bool,
+                                        v18_discard: bool,
+                                    };
+                                    var cb_ctx: CbCtx = .{
+                                        .th_hc = mf_plan.th,
+                                        .th_exp = th_exp,
+                                        .mf_plan = mf_plan,
+                                        .h = s.h,
+                                        .pss = s.pss,
+                                        .inj = s.inj,
+                                        .wts = s.wts,
+                                        .sh = s.shared_out,
+                                        .mixed = s.mixed,
+                                        .xsm = s.xsm,
+                                        .hc_up = s.hc_up,
+                                        .slots = s.slots,
+                                        .sh_wait = if (prompt_side) |ps| ps.side.join else null,
+                                        .sh_waited = sh_already_ran or prompt_side == null,
+                                        .is_v18_det = v18_det_active,
+                                        .v17_fmt = v17_direct_fmt orelse .f16,
+                                        .v17_discard = th_exp.v17_l2_discard,
+                                        .v18_discard = th_exp.v18_s2_discard,
+                                    };
+                                    const onReady = struct {
+                                        fn call(c: *CbCtx, desc: cuda.thor_experts.Thor.V18BandReadyDesc) anyerror!bool {
+                                            if (c.is_v18_det) {
+                                                try c.th_exp.launchV18DetFoldEpoch(desc, c.wts, c.slots, !desc.is_final_epoch, c.v18_discard, true);
+                                                if (!desc.band_complete) return true;
+                                                if (!c.sh_waited) {
+                                                    if (c.sh_wait) |ev| try desc.stream.wait(ev);
+                                                    c.sh_waited = true;
+                                                }
+                                                if (c.mf_plan.next) |nx| {
+                                                    try c.th_hc.runBandMoeSumBf16AndReadoutV18(
+                                                        desc.stream, c.h, nx.hc_w.scale.ptr, nx.down, nx.up, nx.hc_w.n_down,
+                                                        c.inj, desc.out_sum_bf16, c.wts, c.sh, nx.inj_out, c.mixed, c.xsm,
+                                                        nx.qa.qout, desc.row_lo, desc.band_rows, c.hc_up,
+                                                    );
+                                                } else {
+                                                    try c.th_hc.writebackMoeSumMode(
+                                                        desc.stream,
+                                                        c.h + desc.row_lo * wt.wide * 2,
+                                                        c.pss + desc.row_lo * pss_n_val * 4,
+                                                        c.inj + desc.row_lo * wt.streams * 2,
+                                                        desc.out_sum_bf16 + desc.row_lo * dims * 2,
+                                                        c.wts + desc.row_lo * c.slots * 4,
+                                                        c.sh + desc.row_lo * dims * 2,
+                                                        desc.band_rows,
+                                                        true,
+                                                        true,
+                                                    );
+                                                }
+                                                return true;
+                                            }
+                                            if (!c.sh_waited) {
+                                                if (c.sh_wait) |ev| try desc.stream.wait(ev);
+                                                c.sh_waited = true;
+                                            }
+                                            const do_zero = desc.band_idx + 1 < desc.bands;
+                                            const do_discard = (!do_zero) and c.v17_discard;
+                                            if (c.mf_plan.next) |nx| {
+                                                try c.th_hc.runBandFoldAndReadoutV18(
+                                                    desc.stream, c.v17_fmt, c.h, nx.hc_w.scale.ptr, nx.down, nx.up, nx.hc_w.n_down,
+                                                    c.inj, desc.scratch_ptr, 1.0, c.wts, c.sh, nx.inj_out, c.mixed, c.xsm,
+                                                    nx.qa.qout, desc.row_lo, desc.band_rows, do_zero, do_discard, c.hc_up,
+                                                );
+                                            } else {
+                                                try c.th_hc.writebackMoeFoldV18(
+                                                    desc.stream, c.v17_fmt, c.h, c.pss, c.inj, desc.scratch_ptr, 1.0,
+                                                    c.wts, c.sh, desc.row_lo, desc.band_rows, do_zero, do_discard,
+                                                );
+                                            }
+                                            return true;
+                                        }
+                                    }.call;
+                                    try th_exp.runW4A4SumV12ModeWithConsumer(
+                                        self.stream, s.mixed, view, plan, s.moe_act, s.wts, s.moe_f32, n, s.slots,
+                                        items, skip, prequantized, mf_bands, &cb_ctx, onReady,
+                                    );
+                                    if (!cb_ctx.sh_waited) {
+                                        if (cb_ctx.sh_wait) |ev| try self.stream.wait(ev);
+                                        cb_ctx.sh_waited = true;
+                                    }
+                                    thor_pass.finishMoeFoldHcPrequant(self, mf_plan, n);
+                                    prompt_side_joined = true;
+                                    self.pending = null;
+                                    self.pending_f32 = false;
+                                    self.pending_moe_bf16 = false;
+                                    self.shared_direct = false;
+                                    self.y16 = false;
+                                    thor_pass.setSharedBf16(self, false);
+                                    self.moe_fold_hc_wb_done = true;
+                                    self.moe_fold_hc_next_readout_done = (mf_plan.next != null);
+                                    return;
+                                }
+                            }
+                        }
                     }
                     const fold_shared = use_v12 and moe_bf16 and (thor_pass.wantsMoeFusedSumV18Det(self) or thor_pass.wantsMoeFusedSumL2PairV17(self)) and
                         prompt_side != null and prompt_side.?.sh_bf16 and shared_split.v17DeferFoldEnabled();
@@ -197,7 +343,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
             try self.stream.wait(ps.side.join);
             prompt_side_joined = true;
         }
-    } else {
+    } else if (!sh_already_ran) {
         try shared_split.run(self, native, n);
     }
     if (native.world != 1) {

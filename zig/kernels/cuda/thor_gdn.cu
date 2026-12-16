@@ -3536,7 +3536,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) tf_thor_gdn_v18_strip_prep_
     const float* __restrict__ a_log, const float* __restrict__ dt_bias, int rows, int strip_c0, int strip_chunks,
     unsigned char* __restrict__ strip_buf, float* __restrict__ strip_g63) {
 #if TF_TG_TC
-  tg::wy_prep_strip_v18_body<true>(P, cs, cw, a_log, dt_bias, rows, strip_c0, strip_chunks, strip_buf, strip_g63);
+  tg::wy_prep_strip_v18_body<false>(P, cs, cw, a_log, dt_bias, rows, strip_c0, strip_chunks, strip_buf, strip_g63);
 #else
   __trap();
 #endif

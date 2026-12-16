@@ -331,7 +331,7 @@ pub fn v17L39LiveTailRows(
     mtp_prefill_max: usize,
 ) ?usize {
     if (!enabled or !is_last_layer or is_linear or !single_rank or lanes_len != 0 or prefill_last) return null;
-    if (!prompt or has_keep or has_moe_add or logits == .all or n < 16) return null;
+    if (!prompt or has_keep or has_moe_add or logits == .all or n <= 4096) return null;
     const head_mod = @import("cuda_batch_head.zig");
     const streams_need: usize = if (has_streams)
         head_mod.streamsTailRows(logits, true, false, 0, taps_on, wants_hc4, pos0, n, mtp_prefill_max)
@@ -474,6 +474,9 @@ pub fn Pass(comptime Tri: type) type {
         /// The pending write-back's branch sits in fp32 in moe_f32 (something added to it, or it is kept).
         pending_f32: bool = false,
         pending_moe_bf16: bool = false,
+        moe_fold_hc_layer: ?usize = null,
+        moe_fold_hc_wb_done: bool = false,
+        moe_fold_hc_next_readout_done: bool = false,
         /// This layer's out projection leaves part's other slices alone; its writeback adds the zero slice once.
         zero_slices: bool = false,
         staged: bool = false,
@@ -1712,6 +1715,9 @@ pub fn Pass(comptime Tri: type) type {
             self.pending = null;
             self.pending_f32 = false;
             self.pending_moe_bf16 = false;
+            self.moe_fold_hc_layer = null;
+            self.moe_fold_hc_wb_done = false;
+            self.moe_fold_hc_next_readout_done = false;
             self.shared_direct = false;
             self.y16 = false;
             self.l39_orig_rows = 0;
@@ -1810,7 +1816,10 @@ pub fn Pass(comptime Tri: type) type {
                         }
                     }
                 }
-                if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
+                if (self.moe_fold_hc_next_readout_done) {
+                    self.moe_fold_hc_next_readout_done = false;
+                    // V18 AxB MoeFold->HC already completed this layer's attn_hc writeback + readout (+ prequant) band-by-band!
+                } else if (hc.fuses(self, lw.attn_hc, n, keep.attn_hc)) {
                     try hc.writebackNorm(self, lw.attn_hc, 0, n);
                     try hc.readoutNative(self, lw.attn_hc, 0, n);
                 } else if (try thor_pass.wbAndReadoutMoe(self, lw.attn_hc, lw.proj, n, keep.attn_hc)) {
@@ -1879,9 +1888,19 @@ pub fn Pass(comptime Tri: type) type {
                     if (!try thor_pass.writebackSlices(self, sl.stride, row_n, sl.count, zero)) try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, row_n, dims, streams, 4, 1, 1, sl.count);
                     try self.readoutKeep(lw.mlp_hc, 0, row_n, keep.mlp_hc);
                 }
+                const try_moe_fold_hc = @import("cuda_thor_hc.zig").v18MoeFoldHcWanted() and
+                    self.hooks.prompt and self.m.collective == null and
+                    self.hooks.keep == null and self.hooks.moe_add == null;
+                self.moe_fold_hc_layer = if (try_moe_fold_hc) layer else null;
+                self.moe_fold_hc_wb_done = false;
+                self.moe_fold_hc_next_readout_done = false;
                 try self.moeBlockKeep(lw, keep);
+                self.moe_fold_hc_layer = null;
                 try self.moeAdds(layer, keep);
-                self.pending = layer;
+                if (!self.moe_fold_hc_wb_done) {
+                    self.pending = layer;
+                }
+                self.moe_fold_hc_wb_done = false;
             }
             if (self.prefill_last) {
                 try self.headPrefillMany();
@@ -2214,6 +2233,9 @@ test "V17-B1 Layer-39 dead-tail skip: default OFF, auto-disabled on .all/score, 
     try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, true, false, .last, false, false, false, 0, 32768, 4096));
     try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 2, false, true, false, false, .last, false, false, false, 0, 32768, 4096));
     try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, false, false, false, 0, 15, 4096));
+    // Gate n > 4096 keeps long4k (M=3156) Plain == Spec on identical cuBLASLt path!
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, false, false, false, 0, 3156, 4096));
+    try t.expectEqual(@as(?usize, null), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .last, false, false, false, 0, 4096, 4096));
 
     // Non-final chunk (.none), no HC4 drafter => 0 post-KV rows (100% skip)
     try t.expectEqual(@as(?usize, 0), v17L39LiveTailRows(true, true, false, true, 0, false, true, false, false, .none, false, false, false, 0, 32768, 4096));

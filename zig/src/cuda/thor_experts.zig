@@ -354,6 +354,8 @@ pub const Thor = struct {
         q_shift: u5,
         band_complete: bool,
         is_final_epoch: bool,
+        band_idx: usize = 0,
+        bands: usize = 1,
     };
 
     pub const V17L2Mode = enum(u8) {
@@ -1028,6 +1030,50 @@ pub const Thor = struct {
     /// Computes auto-scaled `(bands, num_cgs, tpu, max_band_rows, tile_bytes)` for V18 W-resident deterministic S2.
     /// Enforces `tpu <= v18_dn_max_tpu (4)` so all W2 tiles stay 100% resident in SMEM (`DN18_SWT=4`) and strictly
     /// bounds `tile_bytes <= min(tile_mb<<20, avail_2nd_half)` (0 extra VRAM, 0 OOB for all `n >= 2048`).
+    /// Returns true iff every band start `bandRowRange(n, bands, b).lo` is a multiple of 128 rows
+    /// (required by Blackwell 128x4 scale-factor tiles in `ThorHc.sfStripOffsetBytes`).
+    pub fn allBandRowsAligned128(n: usize, bands: usize) bool {
+        if (bands == 0 or bands > 16 or bands > n) return false;
+        for (0..bands) |b| {
+            const rr = bandRowRange(n, bands, b);
+            if ((rr.lo & 127) != 0) return false;
+        }
+        return true;
+    }
+
+    /// Selects a 128-row-aligned band count for AxB `TF_THOR_V18_MOE_FOLD_HC=1` whose full-row
+    /// `[max_band_rows, tile_cols]` tile fits inside `s.moe_f32` (`n * dims * 4` B) and targets L2 (`<= 24 MiB` auto).
+    pub fn moeFoldHcBands(n: usize, dims: usize, tile_cols: usize, elem_bytes: usize, req_bands: usize, min_bands: usize) ?usize {
+        if (n == 0 or dims == 0 or tile_cols == 0 or elem_bytes == 0) return null;
+        const max_buf_bytes = n * dims * 4;
+        const row_bytes = tile_cols * elem_bytes;
+        if (req_bands > 0) {
+            if (req_bands < min_bands or !allBandRowsAligned128(n, req_bands)) return null;
+            const max_rows = (n + req_bands - 1) / req_bands;
+            if (max_rows * row_bytes > max_buf_bytes) return null;
+            return req_bands;
+        }
+        const target_l2: usize = 24 << 20;
+        const cands = [_]usize{ 1, 2, 4, 8, 16 };
+        for (cands) |b| {
+            if (b < min_bands or b > n) continue;
+            if (!allBandRowsAligned128(n, b)) continue;
+            const max_rows = (n + b - 1) / b;
+            const tile_bytes = max_rows * row_bytes;
+            if (tile_bytes <= target_l2 and tile_bytes <= max_buf_bytes) return b;
+        }
+        var i: usize = cands.len;
+        while (i > 0) {
+            i -= 1;
+            const b = cands[i];
+            if (b < min_bands or b > n) continue;
+            if (!allBandRowsAligned128(n, b)) continue;
+            const max_rows = (n + b - 1) / b;
+            if (max_rows * row_bytes <= max_buf_bytes) return b;
+        }
+        return null;
+    }
+
     pub fn s2DetV18Plan(n: usize, dims: usize, mode: V18DetMode, tile_mb: usize, req_bands: usize, req_cg: usize) L2SumPlan {
         const tiles = @max(@as(usize, 1), dims / 128);
         const min_cg_wres = (tiles + v18_dn_max_tpu - 1) / v18_dn_max_tpu;
@@ -1883,6 +1929,221 @@ pub const Thor = struct {
         try t.runW4A4SumV12PackedModeFold(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, out_bf16, shared_bf16, pre_dn_wait_event);
     }
 
+    /// V18 Combiner AxB entry: runs Stage-1 (`quant + UP`) and then drives Stage-2 with a band-level consumer callback
+    /// (`V18_MOE_S2_DET=1` W-resident `C=4` OR `V17_L2_MOE_PAIR=1` `f16|f32` direct `C=1` `[band_rows, dims]` with ZERO `Y_sum`!).
+    pub fn runW4A4SumV12ModeWithConsumer(
+        t: *const Thor,
+        s: Stream,
+        x_bf16: u64,
+        l: experts.Layer,
+        p: grouped.Plan,
+        moe_act_scratch: u64,
+        wts: u64,
+        out_sum: u64,
+        n: usize,
+        slots: usize,
+        items: usize,
+        skip: i32,
+        prequantized: bool,
+        bands_override: usize,
+        ctx: anytype,
+        comptime on_tile_ready: fn (@TypeOf(ctx), V18BandReadyDesc) anyerror!bool,
+    ) !void {
+        const nat = try t.getOrPackNative(s, l);
+        const v12 = t.w4_v12 orelse return error.OptionNotBuilt;
+        const enc = t.rows_map orelse return error.OptionNotBuilt;
+        const ctr = t.dyn_ctr orelse return error.OptionNotBuilt;
+        const bbuf = t.band_buf orelse return error.OptionNotBuilt;
+        const pairs = n * slots;
+        const sc = w4ScratchLayout(moe_act_scratch, n, pairs, l.dims, l.width);
+
+        if (!prequantized) {
+            const w4 = t.w4a4 orelse return error.OptionNotBuilt;
+            var qa: launch_.Args = .{};
+            qa.add(x_bf16);
+            qa.add(@as(i32, @intCast(l.dims)));
+            qa.add(@as(i32, @intCast(n)));
+            qa.add(@as(i32, @intCast(l.dims)));
+            qa.add(sc.x_q);
+            qa.add(sc.x_sf);
+            qa.add(sc.x_invgs);
+            const qgrid: u32 = @intCast((n + 3) / 4);
+            try launch_.launch(w4.quant, .{ .grid = .{ .x = qgrid, .y = 1, .z = 1 }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &qa);
+        }
+
+        const use_v18_s2det = t.v18_s2_det_on and t.hasW4A4S2DetV18();
+        const use_v17_l2pair = !use_v18_s2det and t.v17_l2_moe_pair_on and t.hasW4A4L2PairV17();
+        {
+            const nb = l.width / 32;
+            const kg = l.dims / 32;
+            const tiles_up = nb / 2;
+            const tu = (tiles_up + 7) / 8;
+            const units = items * tu;
+            if (units > 0) {
+                const use_up17 = t.v17_up_v2_on and t.hasW4A4UpV17();
+                const use_up16 = !use_up17 and t.v16_up_bankfix_on and t.w4_v13.?.up_v16 != null;
+                const up_l2_cap: usize = if (use_up17) (t.v17_up_xq_keep_mb << 20) else if (use_up16) t.v16_up_l2_pin_bytes else v13_l2_pin_bytes;
+                const up_l2_bytes = @min(n * (l.dims / 2), up_l2_cap);
+                if (up_l2_bytes > 0) t.setL2Window(s, sc.x_q, up_l2_bytes);
+                defer if (up_l2_bytes > 0) t.setL2Window(s, 0, 0);
+                var ua: launch_.Args = .{};
+                ua.add(sc.x_sf);
+                ua.add(sc.x_invgs);
+                ua.add(@as(i32, @intCast(l.dims / 16)));
+                ua.add(@as(i32, @intCast(slots)));
+                ua.add(nat.w_up_sfa.ptr);
+                ua.add(l.up_scale);
+                ua.add(@as(i32, @intCast(kg)));
+                ua.add(@as(i32, @intCast(nb)));
+                ua.add(p.items);
+                ua.add(p.counts);
+                ua.add(p.members);
+                ua.add(sc.act_q);
+                ua.add(sc.act_sf);
+                ua.add(@as(i32, @intCast(l.width)));
+                ua.add(@as(f32, 0.0));
+                ua.add(skip);
+                ua.add(@as(i32, @intCast(items)));
+                ua.add(try rowsMapFp4(enc, sc.x_q, l.dims / 2));
+                ua.add(nat.tmx_w_up);
+                ua.add(ctr.ptr);
+                if (use_up17) {
+                    const row_bytes = l.dims / 2;
+                    const xq_keep_rows: i32 = if (row_bytes == 0) 0 else @intCast(@min(n, (t.v17_up_xq_keep_mb << 20) / row_bytes));
+                    ua.add(xq_keep_rows);
+                }
+                const ugrid = clusterGridX(units, t.sms);
+                const up_fn = if (use_up17) t.w4_v13.?.up_v17.? else if (use_up16) t.w4_v13.?.up_v16.? else t.w4_v13.?.up_v13;
+                const up_smem: u32 = if (use_up17 or use_up16) w4_up16_smem else w4_up13_smem;
+                try launch_.launch(up_fn, .{
+                    .grid = .{ .x = ugrid, .y = 1, .z = 1 },
+                    .block = .{ .x = w4_up13_threads, .y = 1, .z = 1 },
+                    .shared = up_smem,
+                    .cluster = .{ .x = 2, .y = 1, .z = 1 },
+                }, s, &ua);
+            }
+        }
+
+        if (use_v18_s2det) {
+            try t.runW4A4V18DetStage2WithConsumerBands(s, l, nat, p, sc, wts, out_sum, 0, n, slots, items, skip, bands_override, ctx, on_tile_ready);
+            return;
+        }
+
+        if (use_v17_l2pair) {
+            const v13 = t.w4_v13 orelse return error.OptionNotBuilt;
+            const mode = t.v17_l2_moe_mode;
+            const dn_fn: Function = switch (mode) {
+                .f16 => v13.down_l2f16_v17 orelse return error.OptionNotBuilt,
+                .f32 => v13.down_l2f32_v17 orelse return error.OptionNotBuilt,
+                else => return error.OptionNotBuilt,
+            };
+            const nb = l.dims / 32;
+            const kg = l.width / 32;
+            const tiles = nb / 4;
+            const bands = @max(@as(usize, 1), bands_override);
+            const max_band_rows = (n + bands - 1) / bands;
+            const tile_bytes = max_band_rows * l.dims * mode.elemBytes();
+            const band_tile: i32 = t.dn_band_tile;
+            const band_offs_ptr = bbuf.ptr;
+            const band_items_ptr = bbuf.ptr + 256;
+            const tpu_i: i32 = @intCast(tiles);
+            const tmx_act = try rowsMapFp4Box128(enc, sc.act_q, l.width / 2, pairs);
+            const dgrid: u32 = clusterGridX(items, t.sms);
+            const scratch_ptr = out_sum;
+
+            {
+                var ba: launch_.Args = .{};
+                ba.add(p.items);
+                ba.add(p.counts);
+                ba.add(p.members);
+                ba.add(@as(i32, @intCast(items)));
+                ba.add(@as(i32, @intCast(l.experts)));
+                ba.add(@as(i32, @intCast(n)));
+                ba.add(@as(i32, @intCast(slots)));
+                ba.add(skip);
+                ba.add(@as(i32, @intCast(bands)));
+                ba.add(band_tile);
+                ba.add(@as(i32, @intCast(max_band_items)));
+                ba.add(band_items_ptr);
+                ba.add(band_offs_ptr);
+                try launch_.launch(v12.band_bounds, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, s, &ba);
+            }
+            if (tile_bytes > 0) {
+                const n_u4: u64 = @intCast((tile_bytes + 15) / 16);
+                var za: launch_.Args = .{};
+                za.add(scratch_ptr);
+                za.add(n_u4);
+                const zblocks: u32 = @intCast(@min(@max(@as(usize, 1), @as(usize, @intCast((n_u4 + 255) / 256))), t.sms * 8));
+                try launch_.launch(v13.f32_tile_zero_v161.?, .{
+                    .grid = .{ .x = zblocks, .y = 1, .z = 1 },
+                    .block = .{ .x = 256, .y = 1, .z = 1 },
+                }, s, &za);
+            }
+            const act_q_stride: i32 = @intCast(l.width / 2);
+            const discard_act: i32 = if (t.v17_l2_discard) 1 else 0;
+            for (0..bands) |b| {
+                const rr = bandRowRange(n, bands, b);
+                const band_rows = rr.hi - rr.lo;
+                if (band_rows == 0) continue;
+                {
+                    var da: launch_.Args = .{};
+                    da.add(sc.act_sf);
+                    da.add(@as(i32, @intCast(l.width / 16)));
+                    da.add(nat.w_dn_sfa.ptr);
+                    da.add(l.down_scale);
+                    da.add(@as(i32, @intCast(kg)));
+                    da.add(@as(i32, @intCast(nb)));
+                    da.add(band_items_ptr);
+                    da.add(band_offs_ptr);
+                    da.add(p.members);
+                    da.add(wts);
+                    da.add(@as(i32, @intCast(slots)));
+                    da.add(scratch_ptr);
+                    da.add(@as(i32, @intCast(n)));
+                    da.add(@as(i32, @intCast(l.dims)));
+                    da.add(@as(i32, @intCast(bands)));
+                    da.add(tmx_act);
+                    da.add(nat.tmx_w_dn);
+                    da.add(ctr.ptr);
+                    da.add(tpu_i);
+                    da.add(@as(i32, 0));
+                    da.add(@as(i32, @intCast(b)));
+                    da.add(sc.act_q);
+                    da.add(act_q_stride);
+                    da.add(discard_act);
+                    try launch_.launch(dn_fn, .{
+                        .grid = .{ .x = dgrid, .y = 1, .z = 1 },
+                        .block = .{ .x = w4_dn13_threads, .y = 1, .z = 1 },
+                        .shared = w4_dn13_smem,
+                        .cluster = .{ .x = 2, .y = 1, .z = 1 },
+                    }, s, &da);
+                }
+                const desc: V18BandReadyDesc = .{
+                    .stream = s,
+                    .scratch_ptr = scratch_ptr,
+                    .out_sum_bf16 = out_sum,
+                    .shared_bf16 = 0,
+                    .row_lo = rr.lo,
+                    .band_rows = band_rows,
+                    .col_lo = 0,
+                    .tile_cols = l.dims,
+                    .n = n,
+                    .dims = l.dims,
+                    .mode = if (mode == .f16) .v4f16 else .v4f32,
+                    .q_shift = 0,
+                    .band_complete = true,
+                    .is_final_epoch = (b + 1 == bands),
+                    .band_idx = b,
+                    .bands = bands,
+                };
+                const consumed = try on_tile_ready(ctx, desc);
+                if (!consumed) return error.UnexpectedTensor;
+            }
+            return;
+        }
+        return error.OptionNotBuilt;
+    }
+
     pub fn runW4A4SumV12Packed(t: *const Thor, s: Stream, x_bf16: u64, l: experts.Layer, nat: *const NativeLayer, p: grouped.Plan, moe_act_scratch: u64, wts: u64, out_sum: u64, n: usize, slots: usize, items: usize, skip: i32, prequantized: bool) !void {
         try t.runW4A4SumV12PackedModeFold(s, x_bf16, l, nat, p, moe_act_scratch, wts, out_sum, n, slots, items, skip, prequantized, false, 0, null);
     }
@@ -2634,6 +2895,27 @@ pub const Thor = struct {
         ctx: anytype,
         comptime on_tile_ready: ?fn (@TypeOf(ctx), V18BandReadyDesc) anyerror!bool,
     ) !void {
+        return t.runW4A4V18DetStage2WithConsumerBands(s, l, nat, p, sc, wts, out_sum, shared_bf16, n, slots, items, skip, 0, ctx, on_tile_ready);
+    }
+
+    pub fn runW4A4V18DetStage2WithConsumerBands(
+        t: *const Thor,
+        s: Stream,
+        l: experts.Layer,
+        nat: *const NativeLayer,
+        p: grouped.Plan,
+        sc: W4Scratch,
+        wts: u64,
+        out_sum: u64,
+        shared_bf16: u64,
+        n: usize,
+        slots: usize,
+        items: usize,
+        skip: i32,
+        bands_override: usize,
+        ctx: anytype,
+        comptime on_tile_ready: ?fn (@TypeOf(ctx), V18BandReadyDesc) anyerror!bool,
+    ) !void {
         const v12 = t.w4_v12 orelse return error.OptionNotBuilt;
         const v13 = t.w4_v13 orelse return error.OptionNotBuilt;
         const enc = t.rows_map orelse return error.OptionNotBuilt;
@@ -2645,7 +2927,8 @@ pub const Thor = struct {
             .v4f32 => v13.down_v18_det_v4f32 orelse return error.OptionNotBuilt,
             .v4f16 => v13.down_v18_det_v4f16 orelse return error.OptionNotBuilt,
         };
-        const plan18 = s2DetV18Plan(n, l.dims, mode, t.v18_s2_tile_mb, t.v18_s2_bands, t.v18_s2_cg);
+        const req_b = if (bands_override > 0) bands_override else t.v18_s2_bands;
+        const plan18 = s2DetV18Plan(n, l.dims, mode, t.v18_s2_tile_mb, req_b, t.v18_s2_cg);
         const band_tile: i32 = t.dn_band_tile;
         const band_offs_ptr = bbuf.ptr;
         const band_items_ptr = bbuf.ptr + 256;
@@ -2786,6 +3069,8 @@ pub const Thor = struct {
                         .q_shift = q_shift_in,
                         .band_complete = (cg + 1 == plan_p.num_cgs),
                         .is_final_epoch = (ep + 1 == total_epochs),
+                        .band_idx = b,
+                        .bands = plan_p.bands,
                     };
                     var consumed = false;
                     if (comptime on_tile_ready) |cb| {
@@ -3787,4 +4072,16 @@ test "V18 deterministic W-res 128-bit S2: default-OFF invariance, SMEM & OOB bou
             try t.expect(pl.fits_l2);
         }
     }
+
+    // V18 AxB MOE_FOLD_HC 128-row band alignment & capacity guards
+    try t.expect(Thor.allBandRowsAligned128(32768, 8));
+    try t.expect(Thor.allBandRowsAligned128(32769, 8));
+    try t.expect(!Thor.allBandRowsAligned128(32768, 3));
+    try t.expect(!Thor.allBandRowsAligned128(32768, 6));
+    try t.expectEqual(@as(?usize, 8), Thor.moeFoldHcBands(32768, 2048, 2048, 2, 0, 1));
+    try t.expectEqual(@as(?usize, 16), Thor.moeFoldHcBands(65536, 2048, 2048, 2, 0, 1));
+    try t.expectEqual(@as(?usize, 1), Thor.moeFoldHcBands(4096, 2048, 2048, 2, 0, 1));
+    try t.expectEqual(@as(?usize, 1), Thor.moeFoldHcBands(3156, 2048, 2048, 2, 0, 1));
+    try t.expectEqual(@as(?usize, 4), Thor.moeFoldHcBands(32768, 2048, 512, 4, 0, 3));
+    try t.expectEqual(@as(?usize, null), Thor.moeFoldHcBands(32768, 2048, 2048, 2, 6, 1));
 }
