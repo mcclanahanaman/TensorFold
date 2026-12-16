@@ -377,6 +377,7 @@ pub const v191_prose_mtp_ema_env = "TF_THOR_V191_PROSE_MTP_EMA";
 pub const v191_prose_mtp_depth_env = "TF_THOR_V191_PROSE_MTP_DEPTH";
 pub const v191_prose_mtp_hard_env = "TF_THOR_V191_PROSE_MTP_HARD";
 pub const v191_prose_mtp_min_rounds_env = "TF_THOR_V191_PROSE_MTP_MIN_ROUNDS";
+pub const v191_prose_mtp_warm_guard_env = "TF_THOR_V191_PROSE_MTP_WARM_GUARD";
 
 pub fn parseBoolEnv(raw: ?[]const u8) bool {
     const s = raw orelse return false;
@@ -839,6 +840,33 @@ pub fn selectHardCutHorizon(
 /// V19.1 adaptive solo draft depth: when rolling `chosen_m` stays low (e.g. high-entropy prose),
 /// draft 7 tokens (`bs=8`, `lm_head_q3_bf16_m8`) instead of 15 (`bs=16`) to cut draft latency ~2x,
 /// expanding immediately back to full `req_depth` on any high-confidence spike (`last_chosen_m >= 7`).
+/// V19.1 Combiner Micro-fix A (`TF_THOR_V191_PROSE_MTP_WARM_GUARD=1`, default OFF):
+/// On warm-cache repeats (`!sink_pins_valid`, `cached > 0`), neither DSpark nor MTP saw the cached
+/// prefix, so DSpark's first ~8 rounds are KV-ring warmup and must not false-latch `PROSE_MTP=1`
+/// on code_fresh/structured_json. Cold prompts (`sink_pins_valid == true`) still auto-latch cleanly.
+pub fn allowSoloProseMtpLatch(
+    mode: u8,
+    warm_guard: bool,
+    sink_pins_valid: bool,
+    specialist_idx: u8,
+    rounds: u32,
+    min_rounds: u32,
+    kept_sum: u64,
+    ema_thresh: f64,
+) bool {
+    if (mode == 2) return true;
+    if (mode == 3) {
+        if (specialist_idx == @intFromEnum(PoolDomain.think)) return !warm_guard or sink_pins_valid;
+        if (warm_guard) return false;
+    }
+    if (warm_guard and !sink_pins_valid) return false;
+    if (rounds >= min_rounds and rounds > 0) {
+        const mean_kept = @as(f64, @floatFromInt(kept_sum)) / @as(f64, @floatFromInt(rounds));
+        if (mean_kept < ema_thresh) return true;
+    }
+    return false;
+}
+
 pub fn chooseSoloDraftDepth(req_depth: u32, adapt_on: bool, ema_chosen_m: f64, last_chosen_m: u32) u32 {
     if (!adapt_on or req_depth <= 7) return req_depth;
     if (ema_chosen_m <= 6.5 and last_chosen_m <= 6) return 7;
@@ -2643,6 +2671,7 @@ pub const DSpark16 = struct {
     v191_prose_mtp_depth: u32 = 5,
     v191_prose_mtp_hard: bool = false,
     v191_prose_mtp_min_rounds: u32 = 8,
+    v191_prose_mtp_warm_guard: bool = false,
     stats: Stats = .{},
     vtable: lanes.drafter.Drafter.VTable = undefined,
 
@@ -4749,16 +4778,18 @@ pub const DSpark16 = struct {
         if (self.v191_prose_mtp != 0 and holds.len == 1 and self.streams.count() == 1 and self.mtp_head != null and self.mtp_glue != null) {
             if (self.streams.getPtr(holds[0].stream)) |st| {
                 const long_gen = holds[0].stream.max_new >= 128;
-                if (long_gen) {
-                    if (self.v191_prose_mtp == 2) {
+                if (long_gen and !st.use_mtp_solo) {
+                    if (allowSoloProseMtpLatch(
+                        self.v191_prose_mtp,
+                        self.v191_prose_mtp_warm_guard,
+                        st.sink_pins_valid,
+                        st.specialist_idx,
+                        st.solo_dspark_rounds,
+                        self.v191_prose_mtp_min_rounds,
+                        st.solo_dspark_kept_sum,
+                        self.v191_prose_mtp_ema,
+                    )) {
                         st.use_mtp_solo = true;
-                    } else if (self.v191_prose_mtp == 3 and st.specialist_idx == @intFromEnum(PoolDomain.think)) {
-                        st.use_mtp_solo = true;
-                    } else if (!st.use_mtp_solo and st.solo_dspark_rounds >= self.v191_prose_mtp_min_rounds) {
-                        const mean_kept = @as(f64, @floatFromInt(st.solo_dspark_kept_sum)) / @as(f64, @floatFromInt(st.solo_dspark_rounds));
-                        if (mean_kept < self.v191_prose_mtp_ema) {
-                            st.use_mtp_solo = true;
-                        }
                     }
                 }
                 if (st.use_mtp_solo) {
@@ -4978,7 +5009,8 @@ pub const DSpark16 = struct {
                                     var mtp_warmed = false;
                                     const warm_multi = self.streams.count() >= 2 and it.start + it.follow.len <= self.mtp_prefill_max;
                                     const warm_solo_prose = self.v191_prose_mtp != 0 and self.streams.count() == 1 and
-                                        it.stream.max_new >= 128 and it.start + it.follow.len <= 512;
+                                        it.stream.max_new >= 128 and it.start + it.follow.len <= 512 and
+                                        (!self.v191_prose_mtp_warm_guard or self.v191_prose_mtp == 2 or st.sink_pins_valid);
                                     if (it.follow.len > 0 and (warm_multi or warm_solo_prose)) {
                                         const d = try self.ensureMtpDraft(st);
                                         if ((d.len == it.start or (warm_solo_prose and d.len == 0)) and d.len + it.follow.len <= d.cap) {
@@ -5018,7 +5050,8 @@ pub const DSpark16 = struct {
                 var mtp_warmed = false;
                 const warm_multi = self.streams.count() >= 2 and it.start + it.follow.len <= self.mtp_prefill_max;
                 const warm_solo_prose = self.v191_prose_mtp != 0 and self.streams.count() == 1 and
-                    it.stream.max_new >= 128 and it.start + it.follow.len <= 512;
+                    it.stream.max_new >= 128 and it.start + it.follow.len <= 512 and
+                    (!self.v191_prose_mtp_warm_guard or self.v191_prose_mtp == 2 or st.sink_pins_valid);
                 if (it.follow.len > 0 and (warm_multi or warm_solo_prose)) {
                     const d = try self.ensureMtpDraft(st);
                     if ((d.len == it.start or (warm_solo_prose and d.len == 0)) and d.len + it.follow.len <= d.cap) {
@@ -5692,6 +5725,7 @@ pub fn open(
     const v191_prose_mtp_depth = parseEnvU32(v191_prose_mtp_depth_env, 5, 1, max_depth);
     const v191_prose_mtp_hard = parseBoolEnv(if (std.c.getenv(v191_prose_mtp_hard_env)) |v| std.mem.span(v) else null);
     const v191_prose_mtp_min_rounds = parseEnvU32(v191_prose_mtp_min_rounds_env, 8, 1, 64);
+    const v191_prose_mtp_warm_guard = parseBoolEnv(if (std.c.getenv(v191_prose_mtp_warm_guard_env)) |v| std.mem.span(v) else null);
 
     // Phase 1A hybrid mode OR V19.1 Solo Prose 248K MTP router: load built-in MTP head + native Glue.
     var mtp_head: ?*mtp.Head = null;
@@ -5797,6 +5831,7 @@ pub fn open(
         .v191_prose_mtp_depth = v191_prose_mtp_depth,
         .v191_prose_mtp_hard = v191_prose_mtp_hard,
         .v191_prose_mtp_min_rounds = v191_prose_mtp_min_rounds,
+        .v191_prose_mtp_warm_guard = v191_prose_mtp_warm_guard,
     };
 
     // V19 Lever A: load sibling DSpark-24 specialists (`think`, `webpy`, `go`) with `st_same()` zero-copy WideEngram-56 aliasing!
@@ -5890,8 +5925,8 @@ pub fn open(
     );
     if (v191_conf_hard_m != 0 or v191_batch_vocab32k or v191_prose_mtp != 0 or v191_solo_hold_graph or v191_drain_conf_m or v191_fix_sink or v191_lazy_kv_zero) {
         std.log.info(
-            "flashnext(thor): V19.1 active (conf_hard_m={d}, tau={d:.2}, pcut={d:.2}, min_m={d}, draft_adapt={}, fix_sink={}, lazy_kv_zero={}, batch_v32k={}, drain_conf_m={}, solo_graph={}, prose_mtp={d}, mtp_ema={d:.2}, mtp_d={d}, mtp_hard={})",
-            .{ v191_conf_hard_m, v191_conf_tau, v191_conf_pcut, v191_conf_min_m, v191_draft_adapt, v191_fix_sink, v191_lazy_kv_zero, v191_batch_vocab32k, v191_drain_conf_m, v191_solo_hold_graph, v191_prose_mtp, v191_prose_mtp_ema, v191_prose_mtp_depth, v191_prose_mtp_hard },
+            "flashnext(thor): V19.1 active (conf_hard_m={d}, tau={d:.2}, pcut={d:.2}, min_m={d}, draft_adapt={}, fix_sink={}, lazy_kv_zero={}, batch_v32k={}, drain_conf_m={}, solo_graph={}, prose_mtp={d}, mtp_ema={d:.2}, mtp_d={d}, mtp_hard={}, mtp_warm_guard={})",
+            .{ v191_conf_hard_m, v191_conf_tau, v191_conf_pcut, v191_conf_min_m, v191_draft_adapt, v191_fix_sink, v191_lazy_kv_zero, v191_batch_vocab32k, v191_drain_conf_m, v191_solo_hold_graph, v191_prose_mtp, v191_prose_mtp_ema, v191_prose_mtp_depth, v191_prose_mtp_hard, v191_prose_mtp_warm_guard },
         );
     }
 
@@ -7132,4 +7167,16 @@ test "V19.1 CONF_HARD_M horizon cuts low-entropy prose cleanly while keeping ful
     try t.expectEqual(@as(u32, 7), chooseSoloDraftDepth(15, true, 4.2, 4));
     try t.expectEqual(@as(u32, 15), chooseSoloDraftDepth(15, true, 4.2, 7));
     try t.expectEqual(@as(u32, 15), chooseSoloDraftDepth(15, true, 12.0, 6));
+
+    // V19.1 Combiner Micro-fix A: PROSE_MTP_WARM_GUARD blocks warm-repeat false triggers while cold prose latches.
+    const think_idx = @intFromEnum(PoolDomain.think);
+    const deep_idx = @intFromEnum(PoolDomain.deep);
+    try t.expect(allowSoloProseMtpLatch(1, false, false, deep_idx, 8, 8, 8, 1.25));
+    try t.expect(!allowSoloProseMtpLatch(1, true, false, deep_idx, 8, 8, 8, 1.25));
+    try t.expect(allowSoloProseMtpLatch(1, true, true, think_idx, 8, 8, 8, 1.25));
+    try t.expect(!allowSoloProseMtpLatch(1, true, true, deep_idx, 8, 8, 24, 1.25));
+    try t.expect(allowSoloProseMtpLatch(2, true, false, deep_idx, 0, 8, 0, 1.25));
+    try t.expect(allowSoloProseMtpLatch(3, true, true, think_idx, 0, 8, 0, 1.25));
+    try t.expect(!allowSoloProseMtpLatch(3, true, false, think_idx, 0, 8, 0, 1.25));
+    try t.expect(!allowSoloProseMtpLatch(3, true, true, deep_idx, 8, 8, 8, 1.25));
 }

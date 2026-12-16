@@ -382,8 +382,18 @@ pub const Thor = struct {
         }
     };
     pub const max_l2det_graphs: usize = 128;
+    pub const v191_hc_graph_cache_env = "TF_THOR_V191_HC_GRAPH_CACHE";
+    pub fn v191MaxL2DetGraphsFrom(v: ?[]const u8) usize {
+        const s = v orelse return max_l2det_graphs;
+        const t = std.mem.trim(u8, s, " \t\r\n");
+        if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return max_l2det_graphs;
+        if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on")) return 512;
+        const n = std.fmt.parseInt(usize, t, 10) catch return max_l2det_graphs;
+        return @min(@max(n, max_l2det_graphs), @as(usize, 2048));
+    }
     pub const L2DetGraphCache = struct {
         gpa: std.mem.Allocator,
+        max_graphs: usize = max_l2det_graphs,
         map: std.AutoHashMapUnmanaged(L2DetGraphKey, graph_.Exec) = .empty,
 
         pub fn deinit(self: *L2DetGraphCache) void {
@@ -1522,7 +1532,10 @@ pub const Thor = struct {
                 t.native_cache = cache;
                 if (t.v162_dn_l2sum_det_on or t.v17_l2_moe_pair_on or t.v18_s2_det_on) {
                     const gc = try std.heap.page_allocator.create(L2DetGraphCache);
-                    gc.* = .{ .gpa = std.heap.c_allocator };
+                    gc.* = .{
+                        .gpa = std.heap.c_allocator,
+                        .max_graphs = v191MaxL2DetGraphsFrom(if (std.c.getenv(v191_hc_graph_cache_env)) |x| std.mem.span(x) else null),
+                    };
                     t.l2det_graphs = gc;
                 }
             }
@@ -2458,7 +2471,7 @@ pub const Thor = struct {
                         try exec.launchOn(s);
                         return;
                     }
-                    if (gcache.map.count() >= max_l2det_graphs) gcache.clear(s);
+                    if (gcache.map.count() >= gcache.max_graphs) gcache.clear(s);
                     if (graph_.beginCapture(s, .thread_local)) |_| {
                         const emit_ok = if (emitPairColsBody(t, s, v12, v13, dn_fn, pair_plan, mode, t.v17_l2_discard, p, l, nat, sc, wts, out_sum, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid, ctx)) true else |_| false;
                         if (graph_.endCapture(s)) |captured| {
@@ -2787,7 +2800,7 @@ pub const Thor = struct {
                         try exec.launchOn(s);
                         return;
                     }
-                    if (gcache.map.count() >= max_l2det_graphs) gcache.clear(s);
+                    if (gcache.map.count() >= gcache.max_graphs) gcache.clear(s);
                     if (graph_.beginCapture(s, .thread_local)) |_| {
                         const emit_ok = if (emitL2PairBody(t, s, v12, v13, dn_fn, fold_fn, pair_plan, t.v17_l2_moe_cg_outer, t.v17_l2_discard, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid)) true else |_| false;
                         if (graph_.endCapture(s)) |captured| {
@@ -2979,7 +2992,7 @@ pub const Thor = struct {
                         try exec.launchOn(s);
                         return;
                     }
-                    if (gcache.map.count() >= max_l2det_graphs) gcache.clear(s);
+                    if (gcache.map.count() >= gcache.max_graphs) gcache.clear(s);
                     if (graph_.beginCapture(s, .thread_local)) |_| {
                         const emit_ok = if (emitL2DetBody(t, s, v12, v13, det_plan, t.v162_l2sum_cg_outer, p, l, nat, sc, wts, out_sum, scratch_u64, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid)) true else |_| false;
                         if (graph_.endCapture(s)) |captured| {
@@ -3487,7 +3500,7 @@ pub const Thor = struct {
                         try exec.launchOn(s);
                         return;
                     }
-                    if (gcache.map.count() >= max_l2det_graphs) gcache.clear(s);
+                    if (gcache.map.count() >= gcache.max_graphs) gcache.clear(s);
                     if (graph_.beginCapture(s, .thread_local)) |_| {
                         const emit_ok = if (emitBody(t, s, v12, v13, dn_fn, plan18, mode, eff_shift, q_scale, t.v18_s2_cg_outer, t.v18_s2_discard, t.v18_s2_l2hot_mode, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid, ctx)) true else |_| false;
                         if (graph_.endCapture(s)) |captured| {

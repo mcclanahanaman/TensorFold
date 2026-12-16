@@ -114,6 +114,17 @@ pub const v19_hc_bar_ticks_env = "TF_THOR_V19_HC_BAR_TICKS";
 /// V19 Combiner Hook #3: opt-in C=4 partial-column `wb_moe_fold_cols_v19` + `runBandReadoutFromHRinvV19`
 /// zero-Y_sum MoE S2 -> HC fusion preserving B=2/C=4 & CUDA Graph capture (`TF_THOR_V19_MOE_FOLD_COLS=1`, default OFF).
 pub const v19_moe_fold_cols_env = "TF_THOR_V19_MOE_FOLD_COLS";
+/// V19.1 Combiner Micro-fix B: opt-in widened HC CUDA Graph cache (`TF_THOR_V191_HC_GRAPH_CACHE=1`, default OFF=0 -> 128).
+/// Eliminates mid-pass `stream.synchronize()` + `128x cuGraphExecDestroy` (`3.37 ms` GPU gap on cold video / multi-shape prefill).
+pub const v191_hc_graph_cache_env = "TF_THOR_V191_HC_GRAPH_CACHE";
+pub fn v191MaxGraphsFrom(v: ?[]const u8) usize {
+    const s = v orelse return max_cached_graphs;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return max_cached_graphs;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on")) return 1024;
+    const n = std.fmt.parseInt(usize, t, 10) catch return max_cached_graphs;
+    return @min(@max(n, max_cached_graphs), @as(usize, 4096));
+}
 pub fn v19MoeFoldColsWantedFor(v: ?[]const u8) bool {
     return optIn(v);
 }
@@ -1065,6 +1076,8 @@ pub const ThorHc = struct {
     v19_hc_strip: usize = default_v19_strip_rows,
     v19_hc_fast_sigmoid: u8 = 0,
     v19_hc_bar_ticks: bool = false,
+    /// V19.1 Combiner Micro-fix B: graph cache cap (default 128; `TF_THOR_V191_HC_GRAPH_CACHE=1` -> 1024).
+    v191_max_graphs: usize = max_cached_graphs,
     /// The write-backs skip the shared rows' scatter and the zero slice's reads; off: TF_THOR_HC_LEAN=0.
     lean: bool,
     /// The MoE combine's routed slots (TF_THOR_MOE_SLOTS): bf16 when the experts' down call can store them (Thor.useY16).
@@ -1230,6 +1243,7 @@ pub const ThorHc = struct {
         const v19_hc_strip_req: usize = if (is_d8) v19StripFrom(if (std.c.getenv(v19_hc_strip_env)) |v| std.mem.span(v) else null) else default_v19_strip_rows;
         const v19_hc_fast_sigmoid_req: u8 = if (is_d8) v19FastSigmoidFrom(if (std.c.getenv(v19_hc_fast_sigmoid_env)) |v| std.mem.span(v) else null) else 0;
         const v19_hc_bar_ticks_req = is_d8 and optIn(if (std.c.getenv(v19_hc_bar_ticks_env)) |v| std.mem.span(v) else null);
+        const v191_max_graphs: usize = if (is_d8) v191MaxGraphsFrom(if (std.c.getenv(v191_hc_graph_cache_env)) |v| std.mem.span(v) else null) else max_cached_graphs;
         var strip_fuse = false;
         const strip_fuse_rows: usize = if (strip_rows > 0) strip_rows else default_strip_fuse_rows;
         var pingpong = false;
@@ -1842,6 +1856,7 @@ pub const ThorHc = struct {
             .v19_hc_strip = v19_hc_strip_req,
             .v19_hc_fast_sigmoid = v19_hc_fast_sigmoid,
             .v19_hc_bar_ticks = v19_hc_bar_ticks,
+            .v191_max_graphs = v191_max_graphs,
             .lean = wanted(if (std.c.getenv(lean_env)) |v| std.mem.span(v) else null),
             .slots = try slotsFrom(if (std.c.getenv(slots_env)) |v| std.mem.span(v) else null),
         };
@@ -3296,7 +3311,7 @@ pub const ThorHc = struct {
                         try exec.launchOn(stream);
                         return;
                     }
-                    if (st.graphs.count() >= max_cached_graphs) {
+                    if (st.graphs.count() >= t.v191_max_graphs) {
                         stream.synchronize() catch {};
                         var git = st.graphs.valueIterator();
                         while (git.next()) |exec| exec.deinit();
@@ -3390,7 +3405,7 @@ pub const ThorHc = struct {
                 try exec.launchOn(stream);
                 return;
             }
-            if (st.graphs.count() >= max_cached_graphs) {
+            if (st.graphs.count() >= t.v191_max_graphs) {
                 stream.synchronize() catch {};
                 var git = st.graphs.valueIterator();
                 while (git.next()) |exec| exec.deinit();
@@ -3558,6 +3573,11 @@ test "the read-out's slices are the lane path's; the scratch is the pass capacit
     try std.testing.expect(down_mx8_1c_smem + 1024 <= 227 * 1024);
     try std.testing.expect(down_mx8_64_smem + 1024 <= 227 * 1024);
     try std.testing.expect(down_mx8_64_smem <= 155 * 1024);
+    try std.testing.expectEqual(@as(usize, 128), v191MaxGraphsFrom(null));
+    try std.testing.expectEqual(@as(usize, 128), v191MaxGraphsFrom("0"));
+    try std.testing.expectEqual(@as(usize, 1024), v191MaxGraphsFrom("1"));
+    try std.testing.expectEqual(@as(usize, 512), v191MaxGraphsFrom("512"));
+    try std.testing.expectEqual(@as(usize, 4096), v191MaxGraphsFrom("99999"));
     try std.testing.expect(2 * (down_mx8_64_s2_smem + 1024) <= 228 * 1024);
     try std.testing.expect(2 * (down_mx8_64_s4_smem + 1024) <= 228 * 1024);
     try std.testing.expect(2 * (down_mx8_32_s2_smem + 1024) <= 228 * 1024);
