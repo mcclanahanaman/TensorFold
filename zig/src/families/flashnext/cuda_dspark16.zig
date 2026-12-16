@@ -4251,7 +4251,7 @@ pub const DSpark16 = struct {
         for (items, 0..) |it, bi| {
             const st = self.streams.getPtr(it.stream) orelse return error.UnknownStream;
             states[bi] = st;
-            const d_b: u32 = @min(it.depth, max_depth);
+            const d_b: u32 = @min(it.depth, self.v19_max_depth);
             depths[bi] = d_b;
             max_d = @max(max_d, d_b);
         }
@@ -4437,7 +4437,7 @@ pub const DSpark16 = struct {
                 d.len = 0;
                 d.drafted = 0;
             }
-            const d_req: u32 = @min(h_it.depth, max_depth);
+            const d_req: u32 = @min(h_it.depth, self.v19_max_depth);
             req_depths[i] = d_req;
             const cap_d = lanes_draft.hybridMtpDepthCap(n, d_req, mtp_ladder_raw);
             ds[i] = d;

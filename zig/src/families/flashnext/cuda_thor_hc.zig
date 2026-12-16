@@ -111,6 +111,15 @@ pub const v19_hc_strip_env = "TF_THOR_V19_HC_STRIP";
 pub const v19_hc_fast_sigmoid_env = "TF_THOR_V19_HC_FAST_SIGMOID";
 /// v19 Worker 1: hardware `.ticks=10000000` sleep on `mbarrier.try_wait.parity` in HC kernels (`TF_THOR_V19_HC_BAR_TICKS=1`, default OFF).
 pub const v19_hc_bar_ticks_env = "TF_THOR_V19_HC_BAR_TICKS";
+/// V19 Combiner Hook #3: opt-in C=4 partial-column `wb_moe_fold_cols_v19` + `runBandReadoutFromHRinvV19`
+/// zero-Y_sum MoE S2 -> HC fusion preserving B=2/C=4 & CUDA Graph capture (`TF_THOR_V19_MOE_FOLD_COLS=1`, default OFF).
+pub const v19_moe_fold_cols_env = "TF_THOR_V19_MOE_FOLD_COLS";
+pub fn v19MoeFoldColsWantedFor(v: ?[]const u8) bool {
+    return optIn(v);
+}
+pub fn v19MoeFoldColsWanted() bool {
+    return v19MoeFoldColsWantedFor(if (std.c.getenv(v19_moe_fold_cols_env)) |v| std.mem.span(v) else null);
+}
 pub const default_v19_strip_rows: usize = 1280;
 
 pub fn v19FastSigmoidFrom(value: ?[]const u8) u8 {
@@ -3123,6 +3132,23 @@ pub const ThorHc = struct {
         }
     }
 
+    /// Pre-resolve and cache `(down, up)` tiled weights before CUDA Graph capture so `runBandReadoutFromHRinvV19`
+    /// never invokes lazy weight packing inside a captured graph.
+    pub fn preResolveWeights(
+        t: ThorHc,
+        stream: cuda.Stream,
+        down: cuda.qmmf.Weight,
+        up: cuda.qmmf.Weight,
+        n_down: usize,
+        scratch: u64,
+    ) !struct { wd: u64, wu: u64, cached: bool } {
+        const wd_fallback = scratch;
+        const wu_fallback = wd_fallback + down_tile_bytes;
+        const wd = try t.resolveWeight(stream, down, false, n_down, true, wd_fallback);
+        const wu = try t.resolveWeight(stream, up, true, wt.wide, false, wu_fallback);
+        return .{ .wd = wd, .wu = wu, .cached = (wd != wd_fallback and wu != wu_fallback) };
+    }
+
     /// V19 Combiner API: returns true if partial-column (`C=4` / arbitrary 256-col multiple) `wb_moe_fold_cols_*_v19` is available.
     pub fn hasV19MoeFoldCols(t: ThorHc, fmt: MoeFoldFmt) bool {
         return switch (fmt) {
@@ -4036,4 +4062,8 @@ test "V19 Worker 1 HC flags default OFF, SMEM budget, GraphKey v19_tag separatio
     _ = &ThorHc.hasV19MoeFoldCols;
     _ = &ThorHc.writebackMoeFoldColsV19;
     _ = &ThorHc.runBandReadoutFromHRinvV19;
+    _ = &ThorHc.preResolveWeights;
+    try t.expect(!v19MoeFoldColsWantedFor(null));
+    try t.expect(!v19MoeFoldColsWantedFor("0"));
+    try t.expect(v19MoeFoldColsWantedFor("1"));
 }

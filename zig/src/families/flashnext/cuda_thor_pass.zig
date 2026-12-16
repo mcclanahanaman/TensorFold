@@ -341,7 +341,7 @@ pub const MoeFoldHcPlan = struct {
 /// Returns `next = null` on writeback-only layers (L0 before `ple_layer=1`, or final L39);
 /// returns `next = MoeFoldHcNext` on L1..L38 so each completed band fuses straight into `layers[cur_layer + 1].attn_hc`.
 pub fn prepareMoeFoldHc(pass: anytype, cur_layer: usize, n: usize) ?MoeFoldHcPlan {
-    if (!thor_hc.v18MoeFoldHcWanted() or !isPrompt(pass)) return null;
+    if ((!thor_hc.v18MoeFoldHcWanted() and !thor_hc.v19MoeFoldColsWanted()) or !isPrompt(pass)) return null;
     if (pass.m.collective != null or pass.s.slots != wt.slots) return null;
     if (n < cuda.thor_experts.Thor.v161_l2sum_min_rows) return null;
     const th = pass.k.thor_hc orelse return null;

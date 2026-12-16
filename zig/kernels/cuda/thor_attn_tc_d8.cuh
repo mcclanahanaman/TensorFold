@@ -7505,22 +7505,26 @@ __device__ __forceinline__ void v19_prep_lut_body(
   }
   __syncthreads();
 
-  // Mathematically 0-bank-conflict register-broadcast RoPE: each warp loads s_cos[rl][lane] & s_sin[rl][lane] ONCE
-  // across all 32 lanes (32 distinct banks 0..31 -> guaranteed 0 BC even under ptxas hoisting; only 2 regs/thread!),
-  // then broadcasts via uniform __shfl_sync(0xFFFFFFFFu) with ZERO LDS inside the 8-head Q / K / 2-head IQ loops!
-  auto apply_rope_reg_0bc = [&](float my_cos, float my_sin, float (&xn_v)[8]) {
-    const int base_i = (lane & 3) * 8;
-    const bool lo_half = (lane < 4);
+  // Per wDSA receipt: use lane<8 SMEM float4 RoPE (matches v18_prep_lut_body, +2.5 ms/10L faster than 16x shfl).
+  auto apply_rope_smem = [&](int rl, const float (&xn_v)[8], float (&out_f)[8]) {
+    if (lane < 8) {
+      const int base_i = (lane & 3) * 8;
+      const float4 c0 = *reinterpret_cast<const float4*>(&s_cos[rl][base_i]);
+      const float4 c1 = *reinterpret_cast<const float4*>(&s_cos[rl][base_i + 4]);
+      const float4 s0 = *reinterpret_cast<const float4*>(&s_sin[rl][base_i]);
+      const float4 s1 = *reinterpret_cast<const float4*>(&s_sin[rl][base_i + 4]);
+      const float cv[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+      const float sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+      const bool lo_half = lane < 4;
 #pragma unroll
-    for (int e = 0; e < 8; ++e) {
-      const float c_val = __shfl_sync(0xffffffffu, my_cos, base_i + e);
-      const float s_val = __shfl_sync(0xffffffffu, my_sin, base_i + e);
-      const float x_cur = xn_v[e];
-      const float xpn = __shfl_xor_sync(0xffffffffu, x_cur, 4);
-      if (lane < 8) {
-        xn_v[e] = lo_half ? __fsub_rn(__fmul_rn(x_cur, c_val), __fmul_rn(xpn, s_val))
-                          : __fadd_rn(__fmul_rn(xpn, s_val), __fmul_rn(x_cur, c_val));
+      for (int e = 0; e < 8; ++e) {
+        const float xpn = __shfl_xor_sync(0x000000ffu, xn_v[e], 4);
+        out_f[e] = lo_half ? __fsub_rn(__fmul_rn(xn_v[e], cv[e]), __fmul_rn(xpn, sv[e]))
+                           : __fadd_rn(__fmul_rn(xpn, sv[e]), __fmul_rn(xn_v[e], cv[e]));
       }
+    } else {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) out_f[e] = xn_v[e];
     }
   };
 
@@ -7531,8 +7535,6 @@ __device__ __forceinline__ void v19_prep_lut_body(
     const int q_start = (warp >> 2) * 8;
     if (r_loc < R_strip) {
       const int r_glob = row_off + r_loc;
-      const float my_cos = s_cos[rl][lane];
-      const float my_sin = s_sin[rl][lane];
       const float4 w0 = __ldg(reinterpret_cast<const float4*>(QW + d0));
       const float4 w1 = __ldg(reinterpret_cast<const float4*>(QW + d0 + 4));
       const float wd[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
@@ -7558,11 +7560,12 @@ __device__ __forceinline__ void v19_prep_lut_body(
         float xn_v[8];
 #pragma unroll
         for (int e = 0; e < 8; ++e) xn_v[e] = tf_glue::rbf(__fmul_rn(__fmul_rn(x[e], rinv), wd[e]));
-        apply_rope_reg_0bc(my_cos, my_sin, xn_v);
-        const uint32_t p0w = v18_pack_bf2(xn_v[0], xn_v[1]);
-        const uint32_t p1w = v18_pack_bf2(xn_v[2], xn_v[3]);
-        const uint32_t p2w = v18_pack_bf2(xn_v[4], xn_v[5]);
-        const uint32_t p3w = v18_pack_bf2(xn_v[6], xn_v[7]);
+        float out_f[8];
+        apply_rope_smem(rl, xn_v, out_f);
+        const uint32_t p0w = v18_pack_bf2(out_f[0], out_f[1]);
+        const uint32_t p1w = v18_pack_bf2(out_f[2], out_f[3]);
+        const uint32_t p2w = v18_pack_bf2(out_f[4], out_f[5]);
+        const uint32_t p3w = v18_pack_bf2(out_f[6], out_f[7]);
         const long long qh_idx = static_cast<long long>(r_glob) * NQ + head;
         if (Q != nullptr) st_cs_v4(Q + qh_idx * HD + d0, make_uint4(p0w, p1w, p2w, p3w));
         if (Q_FP8 != nullptr && Q_SC != nullptr) {
@@ -7618,12 +7621,13 @@ __device__ __forceinline__ void v19_prep_lut_body(
       float xn_v[8];
 #pragma unroll
       for (int e = 0; e < 8; ++e) xn_v[e] = tf_glue::rbf(__fmul_rn(__fmul_rn(x[e], rinv), wd[e]));
-      apply_rope_reg_0bc(s_cos[rl][lane], s_sin[rl][lane], xn_v);
+      float out_f[8];
+      apply_rope_smem(rl, xn_v, out_f);
 
       uint32_t qw_k, qw_v;
       uint8_t sf8_k, sf8_v;
       const int slot = rl * 2 + hk;
-      v18_quant_kv4_smem_ret(&s_kc[slot * 36], xn_v, lane, qw_k, sf8_k);
+      v18_quant_kv4_smem_ret(&s_kc[slot * 36], out_f, lane, qw_k, sf8_k);
       const uint32_t vw[4] = {vv.x, vv.y, vv.z, vv.w};
       float vf[8];
 #pragma unroll
@@ -7688,8 +7692,6 @@ __device__ __forceinline__ void v19_prep_lut_body(
     const bool live = d0 < IHD;
     if (r_loc < R_strip) {
       const int r_glob = row_off + r_loc;
-      const float my_cos = s_cos[rl][lane];
-      const float my_sin = s_sin[rl][lane];
       const long long row = static_cast<long long>(r_loc) * PW;
       float wd[8];
       if (live) {
@@ -7719,18 +7721,14 @@ __device__ __forceinline__ void v19_prep_lut_body(
           for (int e = 0; e < 8; ++e) { x[e] = 0.0f; ss[e] = 0.0f; }
         }
         const float rinv = tf_common::rms_scale(v18_slice_sum_vec8(ss), IHD, eps);
-        float xn_v[8];
         if (live) {
+          float xn_v[8];
 #pragma unroll
           for (int e = 0; e < 8; ++e) xn_v[e] = tf_glue::rbf(__fmul_rn(__fmul_rn(x[e], rinv), wd[e]));
-        } else {
-#pragma unroll
-          for (int e = 0; e < 8; ++e) xn_v[e] = 0.0f;
-        }
-        apply_rope_reg_0bc(my_cos, my_sin, xn_v);
-        if (live) {
-          const uint4 packed = make_uint4(v18_pack_bf2(xn_v[0], xn_v[1]), v18_pack_bf2(xn_v[2], xn_v[3]),
-                                          v18_pack_bf2(xn_v[4], xn_v[5]), v18_pack_bf2(xn_v[6], xn_v[7]));
+          float out_f[8];
+          apply_rope_smem(rl, xn_v, out_f);
+          const uint4 packed = make_uint4(v18_pack_bf2(out_f[0], out_f[1]), v18_pack_bf2(out_f[2], out_f[3]),
+                                          v18_pack_bf2(out_f[4], out_f[5]), v18_pack_bf2(out_f[6], out_f[7]));
           st_cs_v4(IQ + (static_cast<long long>(r_glob) * NI + ih) * IHD + d0, packed);
         }
       }
