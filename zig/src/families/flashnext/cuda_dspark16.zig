@@ -765,6 +765,137 @@ pub fn shouldUseMediaBatchAbsorb(
     return fast_on and has_bk and is_prompt and has_images and max_new > 1 and effective_rows > absorb_tile;
 }
 
+// ---- V18 Worker D: Lazy Prefill, Dynamic Split-K, Drain MXFP8 Min-M & Hold CUDA Graph (all default OFF) ----
+
+pub const v18_dspark_lazy_prefill_env = "TF_THOR_V18_DSPARK_LAZY_PREFILL";
+pub const v18_dspark_dyn_splits_env = "TF_THOR_V18_DSPARK_DYN_SPLITS";
+pub const v18_dspark_drain_mx8_min_m_env = "TF_THOR_V18_DSPARK_DRAIN_MX8_MIN_M";
+pub const v18_dspark_hold_graph_env = "TF_THOR_V18_DSPARK_HOLD_GRAPH";
+
+pub fn v18DsparkLazyPrefillEnabledFor(raw: ?[]const u8) bool {
+    return parseV165Flag(raw);
+}
+
+fn v18DsparkLazyPrefillEnabled() bool {
+    const raw = if (std.c.getenv(v18_dspark_lazy_prefill_env)) |v| std.mem.span(v) else null;
+    return v18DsparkLazyPrefillEnabledFor(raw);
+}
+
+/// Skip DSpark-16 KV alloc & absorb on single-token (`max_new <= 1`) prompt requests:
+/// zero speculative rounds can ever execute -> 100% bit-exact, 0 B alloc, 0 launches.
+pub fn shouldSkipPromptSingleTokenAbsorb(
+    media_fast: bool,
+    lazy_prefill: bool,
+    is_prompt: bool,
+    has_images: bool,
+    max_new: u32,
+) bool {
+    return is_prompt and max_new <= 1 and (lazy_prefill or (media_fast and has_images));
+}
+
+/// Skip early chunked-prefill DSpark-16 absorb when every token in the chunk sits strictly outside
+/// DSpark-16's `ring_cap` (2048-token) SWA window relative to the end of the prompt (`prompt_len`),
+/// so later prompt chunks are guaranteed to overwrite 100% of `kv_ring` before decode starts.
+pub fn shouldSkipOutOfSwaPromptChunk(
+    lazy_prefill: bool,
+    is_prompt: bool,
+    has_explicit_rows: bool,
+    start: u64,
+    total: usize,
+    prompt_len: usize,
+) bool {
+    if (!lazy_prefill or !is_prompt or has_explicit_rows or total == 0) return false;
+    if (prompt_len <= ring_cap) return false;
+    return start + @as(u64, total) + @as(u64, ring_cap) <= @as(u64, prompt_len);
+}
+
+/// Route solo multi-token prompt absorb (`effective_rows > absorb_tile`) through batched `absorbBatch`
+/// (`tile=512`, MXFP8 tcgen05 when loaded) instead of ~298 serial `m24` launches.
+pub fn shouldUseSoloPromptBatchAbsorb(
+    media_fast: bool,
+    lazy_prefill: bool,
+    has_bk: bool,
+    is_prompt: bool,
+    has_images: bool,
+    max_new: u32,
+    effective_rows: usize,
+) bool {
+    return (lazy_prefill or (media_fast and has_images)) and has_bk and is_prompt and max_new > 1 and effective_rows > absorb_tile;
+}
+
+pub fn v18DsparkDynSplitsEnabledFor(raw: ?[]const u8) bool {
+    return parseV165Flag(raw);
+}
+
+fn v18DsparkDynSplitsEnabled() bool {
+    const raw = if (std.c.getenv(v18_dspark_dyn_splits_env)) |v| std.mem.span(v) else null;
+    return v18DsparkDynSplitsEnabledFor(raw);
+}
+
+/// Dynamically choose `n_splits` in `{1, 2, 4, 8, 16}` for `tf_dspark16_attn_splitk_ring_batch`
+/// and `tf_dspark16_attn_merge_had32` so total grid CTAs stay >= 128 without 8x-16x `dr_part_o` waste
+/// at C32/C64 (`B=64 -> 1`, `B=32 -> 2`, `B=16 -> 4`, `B=8 -> 8`, `B<=4 -> 16`), capped by `max_eff_swa`.
+pub fn chooseBatchAttnSplits(
+    dyn_on: bool,
+    b_cnt: usize,
+    hkv: usize,
+    t_tiles: usize,
+    max_eff_swa: usize,
+) usize {
+    if (!dyn_on) return attn_splits;
+    const base_blocks: usize = @max(@as(usize, 1), hkv * @max(@as(usize, 1), b_cnt) * @max(@as(usize, 1), t_tiles));
+    var want: usize = 1;
+    while (want < attn_splits and want * base_blocks < 128) : (want *= 2) {}
+    const max_useful: usize = if (max_eff_swa <= 64)
+        1
+    else if (max_eff_swa <= 192)
+        2
+    else if (max_eff_swa <= 384)
+        4
+    else if (max_eff_swa <= 768)
+        8
+    else
+        attn_splits;
+    return @max(@as(usize, 1), @min(want, max_useful));
+}
+
+/// Optional V18 drain-tail MXFP8 threshold override (`16..64`); null/0 = OFF (uses V15 default 64).
+pub fn parseV18DrainMx8MinM(raw: ?[]const u8) ?usize {
+    const s = raw orelse return null;
+    const t = std.mem.trim(u8, s, " \t\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.mem.eql(u8, t, "false") or std.mem.eql(u8, t, "off")) return null;
+    const v = std.fmt.parseInt(usize, t, 10) catch return null;
+    if (v == 0) return null;
+    return @max(@as(usize, 16), @min(@as(usize, 64), v));
+}
+
+pub fn v18DsparkHoldGraphEnabledFor(raw: ?[]const u8) bool {
+    return parseV165Flag(raw);
+}
+
+fn v18DsparkHoldGraphEnabled() bool {
+    const raw = if (std.c.getenv(v18_dspark_hold_graph_env)) |v| std.mem.span(v) else null;
+    return v18DsparkHoldGraphEnabledFor(raw);
+}
+
+pub const HoldGraphKey = struct {
+    b_cnt: u16,
+    max_d: u8,
+    n_splits: u8,
+    scratch_gen: u32,
+};
+
+pub fn isHoldGraphCanonicalB(b_cnt: usize) bool {
+    return b_cnt == 2 or b_cnt == 4 or b_cnt == 8 or b_cnt == 16 or b_cnt == 24 or b_cnt == 32 or b_cnt == 48 or b_cnt == 64;
+}
+
+/// Warmup runs before capturing a `holdBatch` CUDA graph:
+/// canonical batch counts run 1 eager warmup (caching any cuBLASLt plans) then capture on hit #2;
+/// transient drain batch counts wait 5 hits so 1-4 round drain shapes never pay instantiation stalls.
+pub fn holdGraphCaptureAfter(b_cnt: usize) u8 {
+    return if (isHoldGraphCanonicalB(b_cnt)) 1 else 5;
+}
+
 // ---- V15-C3 DSpark-16 MXFP8 tcgen05 Batch Config, Layout & Pure Helpers ------------------------
 
 pub const default_v15_mx8_min_m: usize = 64;
@@ -773,6 +904,8 @@ pub const mx8_max_act_m: usize = 1024;
 pub const mx8_buckets = [_]u64{ 64, 128, 192, 256 };
 pub const mx8_prewarm_ms = [_]u64{ 64, 80, 96, 128, 144, 160, 192, 256 };
 pub const conv_prewarm_ms = [_]u64{ 32, 48, 56, 64, 80, 96, 128, 144, 160, 192, 256 };
+pub const mx8_prewarm_ms_v18 = [_]u64{ 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 256 };
+pub const conv_prewarm_ms_v18 = [_]u64{ 16, 20, 24, 25, 28, 30, 32, 35, 36, 40, 42, 45, 48, 50, 55, 56, 60, 64, 80, 96, 128, 144, 160, 192, 256 };
 
 pub fn parseV15Mx8Enabled(raw: ?[]const u8) bool {
     const s = raw orelse return false;
@@ -1437,21 +1570,23 @@ const Mx8State = struct {
         try probe_y.fill8(0, stream.handle);
 
         // 3. Autotune + prewarm all unique DSpark-16 MXFP8 shapes & BF16 conv_proj (CUDA Graph capture safe!).
+        const mx_ms: []const u64 = if (min_m < default_v15_mx8_min_m) &mx8_prewarm_ms_v18 else &mx8_prewarm_ms;
+        const cv_ms: []const u64 = if (min_m < default_v15_mx8_min_m) &conv_prewarm_ms_v18 else &conv_prewarm_ms;
         const kv_sl = mx8KvSliceOffsets(cfg.num_heads, cfg.num_kv_heads, cfg.head_dim, h_dim);
-        try state.prewarmShape(stream, .mx8, h_dim, tap_in, state.fc.qPtr(), state.fc.sfPtr(), probe_y.ptr, &mx8_prewarm_ms);
+        try state.prewarmShape(stream, .mx8, h_dim, tap_in, state.fc.qPtr(), state.fc.sfPtr(), probe_y.ptr, mx_ms);
         if (state.fc_hc4) |w| {
-            try state.prewarmShape(stream, .mx8, h_dim, wt.wide, w.qPtr(), w.sfPtr(), probe_y.ptr, &mx8_prewarm_ms);
+            try state.prewarmShape(stream, .mx8, h_dim, wt.wide, w.qPtr(), w.sfPtr(), probe_y.ptr, mx_ms);
         }
-        try state.prewarmShape(stream, .mx8, kv_sl.kv_rows, h_dim, state.layers[0].w_qkv.qPtr() + kv_sl.q_off, state.layers[0].w_qkv.sfPtr() + kv_sl.sf_off, probe_y.ptr, &mx8_prewarm_ms);
-        try state.prewarmShape(stream, .mx8, qkv_dim, h_dim, state.layers[0].w_qkv.qPtr(), state.layers[0].w_qkv.sfPtr(), probe_y.ptr, &mx8_prewarm_ms);
-        try state.prewarmShape(stream, .mx8, h_dim, h_dim, state.layers[0].w_o.qPtr(), state.layers[0].w_o.sfPtr(), probe_y.ptr, &mx8_prewarm_ms);
-        try state.prewarmShape(stream, .mx8, 2 * inter, h_dim, state.layers[0].w_gu.qPtr(), state.layers[0].w_gu.sfPtr(), probe_y.ptr, &mx8_prewarm_ms);
-        try state.prewarmShape(stream, .mx8, h_dim, inter, state.layers[0].w_dn.qPtr(), state.layers[0].w_dn.sfPtr(), probe_y.ptr, &mx8_prewarm_ms);
-        try state.prewarmShape(stream, .mx8, v_sub, h_dim, state.lm_head.qPtr(), state.lm_head.sfPtr(), probe_y.ptr, &mx8_prewarm_ms);
+        try state.prewarmShape(stream, .mx8, kv_sl.kv_rows, h_dim, state.layers[0].w_qkv.qPtr() + kv_sl.q_off, state.layers[0].w_qkv.sfPtr() + kv_sl.sf_off, probe_y.ptr, mx_ms);
+        try state.prewarmShape(stream, .mx8, qkv_dim, h_dim, state.layers[0].w_qkv.qPtr(), state.layers[0].w_qkv.sfPtr(), probe_y.ptr, mx_ms);
+        try state.prewarmShape(stream, .mx8, h_dim, h_dim, state.layers[0].w_o.qPtr(), state.layers[0].w_o.sfPtr(), probe_y.ptr, mx_ms);
+        try state.prewarmShape(stream, .mx8, 2 * inter, h_dim, state.layers[0].w_gu.qPtr(), state.layers[0].w_gu.sfPtr(), probe_y.ptr, mx_ms);
+        try state.prewarmShape(stream, .mx8, h_dim, inter, state.layers[0].w_dn.qPtr(), state.layers[0].w_dn.sfPtr(), probe_y.ptr, mx_ms);
+        try state.prewarmShape(stream, .mx8, v_sub, h_dim, state.lm_head.qPtr(), state.lm_head.sfPtr(), probe_y.ptr, mx_ms);
 
         // BF16 conv_proj [512, 2048]
         try state.act_buf.fill8(0, stream.handle);
-        try state.prewarmShape(stream, .bf16, 512, h_dim, ds.layers[0].attn_conv_proj.ptr, 0, probe_y.ptr, &conv_prewarm_ms);
+        try state.prewarmShape(stream, .bf16, 512, h_dim, ds.layers[0].attn_conv_proj.ptr, 0, probe_y.ptr, cv_ms);
         try stream.synchronize();
 
         return state;
@@ -1903,6 +2038,13 @@ pub const DSpark16 = struct {
     v165_mma_topk: bool = false,
     kv_pool_enabled: bool = false,
     kv_ring_pool: std.ArrayListUnmanaged(cuda.DeviceBuffer) = .empty,
+    // V18 opt-in dynamic Split-K & holdBatch CUDA graph cache (default OFF = exact V17)
+    v18_dyn_splits: bool = false,
+    v18_hold_graph_enabled: bool = false,
+    v18_hold_graph_off: bool = false,
+    batch_scratch_gen: u32 = 0,
+    hold_graphs: std.AutoHashMapUnmanaged(HoldGraphKey, cuda.graph.Exec) = .empty,
+    hold_graph_seen: std.AutoHashMapUnmanaged(HoldGraphKey, u8) = .empty,
     mtp_confidence: f64 = mtp.default_confidence,
     mtp_prefill_max: usize = 4096,
     mtp_head: ?*mtp.Head = null,
@@ -2066,16 +2208,25 @@ pub const DSpark16 = struct {
         st.kv_ring.free();
     }
 
+    fn clearHoldGraphs(self: *DSpark16) void {
+        var it = self.hold_graphs.valueIterator();
+        while (it.next()) |exec| exec.deinit();
+        self.hold_graphs.clearAndFree(self.gpa);
+        self.hold_graph_seen.clearAndFree(self.gpa);
+    }
+
     fn ensureBatchScratch(self: *DSpark16, need_m: usize, need_b: usize) !*BatchScratch {
         const want_m = alignUp16(@max(@as(usize, 384), need_m));
         const want_b = @max(batch_max_lanes, need_b);
         if (self.batch_scratch) |*bs| {
             if (bs.cap_m >= want_m and bs.cap_b >= want_b) return bs;
             try self.stream.synchronize();
+            self.clearHoldGraphs();
             bs.free();
             self.batch_scratch = null;
         }
         self.batch_scratch = try BatchScratch.alloc(self.d, self.cfg, want_m, want_b);
+        self.batch_scratch_gen +%= 1;
         return &self.batch_scratch.?;
     }
 
@@ -2129,7 +2280,8 @@ pub const DSpark16 = struct {
     /// when `TF_THOR_V15_DSPARK_MX8=1` and `m >= 32` (exact BF16 parity; falls back to `self.k.conv_proj`).
     fn convProjBatch(self: *DSpark16, x_bf16: u64, w_bf16: u64, dyn_out: u64, m: usize) !void {
         if (self.mx8) |*mx| {
-            if (m >= 32 and m <= mx.max_act_m) {
+            const conv_min: usize = if (mx.min_m < 32) mx.min_m else 32;
+            if (m >= conv_min and m <= mx.max_act_m) {
                 if (mx.getOrCreatePlan(.bf16, m, 512, self.cfg.hidden_size)) |p| {
                     const one: f32 = 1.0;
                     const zero: f32 = 0.0;
@@ -3006,106 +3158,24 @@ pub const DSpark16 = struct {
         }
     }
 
-    fn holdBatch(self: *DSpark16, bk: BatchKernels, items: []const lanes.drafter.Hold) !void {
-        const b_cnt = items.len;
-        if (b_cnt == 0) return;
-        std.debug.assert(b_cnt <= batch_max_lanes);
-
-        var max_d: usize = 0;
-        var depths: [batch_max_lanes]u32 = undefined;
-        var states: [batch_max_lanes]*StreamState = undefined;
-        var temps: [batch_max_lanes]f32 = undefined;
-        for (items, 0..) |it, bi| {
-            const st = self.streams.getPtr(it.stream) orelse return error.UnknownStream;
-            states[bi] = st;
-            const d_b: u32 = @min(it.depth, max_depth);
-            depths[bi] = d_b;
-            max_d = @max(max_d, d_b);
-        }
-        if (max_d == 0) {
-            for (states[0..b_cnt]) |st| st.held_depth = 0;
-            return;
-        }
-
-        const bs_stride: usize = max_d + 1;
-        const m_tot: usize = b_cnt * bs_stride;
-        const m_pred: usize = b_cnt * max_d;
-        const bs = try self.ensureBatchScratch(@max(m_tot, m_pred), b_cnt);
-
-        const pin_u8 = bs.host_pin.slice(u8);
-        const tok_off: usize = batch_pin_hold_off + 0;
-        const hist_off: usize = batch_pin_hold_off + 4096;
-        const attn_off: usize = batch_pin_hold_off + 6144;
-        const head_off: usize = batch_pin_hold_off + 8192;
-        const out_toks_off: usize = batch_pin_hold_off + 12288;
-        const out_conf_off: usize = batch_pin_hold_off + 16384;
-
-        const tok_pin: []i32 = @alignCast(std.mem.bytesAsSlice(i32, pin_u8[tok_off .. tok_off + m_tot * 4]));
-        const hist_pin: []i32 = @alignCast(std.mem.bytesAsSlice(i32, pin_u8[hist_off .. hist_off + b_cnt * 5 * 4]));
-        const attn_pin: []DsparkAttnLane = @alignCast(std.mem.bytesAsSlice(DsparkAttnLane, pin_u8[attn_off .. attn_off + b_cnt * @sizeOf(DsparkAttnLane)]));
-        const head_pin: []DsparkHeadLane = @alignCast(std.mem.bytesAsSlice(DsparkHeadLane, pin_u8[head_off .. head_off + b_cnt * @sizeOf(DsparkHeadLane)]));
-
-        for (items, 0..) |it, bi| {
-            const st = states[bi];
-            const d_b = depths[bi];
-            const bs_b: usize = @as(usize, d_b) + 1;
-            const anchor_pos: i64 = @intCast(it.position -| 1);
-
-            const row_base = bi * bs_stride;
-            tok_pin[row_base] = @intCast(it.pending);
-            for (1..bs_stride) |slot| tok_pin[row_base + slot] = @intCast(self.cfg.mask_token_id);
-
-            const h5 = buildHist5(it.tokens, it.pending, it.position);
-            @memcpy(hist_pin[bi * 5 ..][0..5], &h5);
-
-            attn_pin[bi] = .{
-                .kv_ring = st.kv_ring.ptr,
-                .anchor_pos = anchor_pos,
-                .bs = @intCast(bs_b),
-                .eff_swa = @intCast(st.sync.effectiveSwa(anchor_pos, self.cfg.sliding_window)),
-            };
-
-            var temp: f32 = 0.0;
-            var top_k: i32 = 0;
-            var top_p: f32 = 1.0;
-            var seed: u64 = 42;
-            if (it.sampling) |sm| {
-                if (sm.temperature > 0.0) {
-                    temp = @floatCast(sm.temperature);
-                    top_k = @intCast(sm.top_k);
-                    top_p = @floatCast(sm.top_p);
-                    seed = sm.seed;
-                }
-            }
-            temps[bi] = temp;
-            const step_idx = st.step_idx;
-            st.step_idx += 1;
-            st.sync.onEnterDsparkHold();
-
-            head_pin[bi] = .{
-                .seed = seed,
-                .step_idx = step_idx,
-                .temp = temp,
-                .inv_temp = if (temp > 0.0) (1.0 / temp) else 1.0,
-                .top_p = top_p,
-                .top_k = top_k,
-                .depth = @intCast(d_b),
-            };
-        }
-
-        // 1. Single async metadata & input upload for all B streams (zero syncs)
-        try bs.d_tok_ids.uploadAsync(0, pin_u8[tok_off .. tok_off + m_tot * 4], self.stream.handle);
-        try bs.d_hist_init.uploadAsync(0, pin_u8[hist_off .. hist_off + b_cnt * 5 * 4], self.stream.handle);
-        try bs.attn_lanes.uploadAsync(0, pin_u8[attn_off .. attn_off + b_cnt * @sizeOf(DsparkAttnLane)], self.stream.handle);
-        try bs.head_lanes.uploadAsync(0, pin_u8[head_off .. head_off + b_cnt * @sizeOf(DsparkHeadLane)], self.stream.handle);
-
+    fn launchHoldBatchBody(
+        self: *DSpark16,
+        bk: BatchKernels,
+        bs: *BatchScratch,
+        b_cnt: usize,
+        max_d: usize,
+        bs_stride: usize,
+        m_tot: usize,
+        m_pred: usize,
+        t_tiles: usize,
+        n_splits: usize,
+    ) !void {
         const h_dim: usize = self.cfg.hidden_size;
         const inter: usize = self.cfg.intermediate_size;
         const hq: usize = self.cfg.num_heads;
         const hkv: usize = self.cfg.num_kv_heads;
         const qkv_dim: usize = (hq + 2 * hkv) * self.cfg.head_dim;
         const layer_kv_bytes = self.layerKvBytes();
-        const t_tiles = (bs_stride + 7) / 8;
 
         // 2. Batched Embed + Layer-0 RMSNorm
         try self.run(self.k.embed_rmsnorm, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, .{
@@ -3167,7 +3237,7 @@ pub const DSpark16 = struct {
                 @as(c_int, @intCast(hkv)),
             });
             const layer_kv_off: u64 = @intCast(dl * 2 * layer_kv_bytes);
-            try self.run(bk.attn_splitk_ring_batch, .{ attn_splits, hkv, b_cnt * t_tiles }, .{ 256, 1, 1 }, .{
+            try self.run(bk.attn_splitk_ring_batch, .{ n_splits, hkv, b_cnt * t_tiles }, .{ 256, 1, 1 }, .{
                 bs.dr_q.ptr,
                 bs.attn_lanes.ptr,
                 layer_kv_off,
@@ -3182,7 +3252,7 @@ pub const DSpark16 = struct {
                 @as(c_int, @intCast(hq)),
                 @as(c_int, @intCast(hkv)),
                 @as(c_int, if (self.cfg.is_causal) 1 else 0),
-                @as(c_int, @intCast(attn_splits)),
+                @as(c_int, @intCast(n_splits)),
             });
             try self.run(self.k.attn_merge_had32, .{ m_tot, hq, 1 }, .{ 32, 1, 1 }, .{
                 bs.dr_part_o.ptr,
@@ -3190,7 +3260,7 @@ pub const DSpark16 = struct {
                 bs.dr_part_l.ptr,
                 bs.dr_attn_h2.ptr,
                 @as(c_int, @intCast(hq)),
-                @as(c_int, @intCast(attn_splits)),
+                @as(c_int, @intCast(n_splits)),
             });
             const used_o_mx8 = if (self.mx8) |*mx|
                 try self.tryGemmMx8Batch(bk, bs.dr_attn_h2.ptr, 0, mx.layers[dl].w_o.qPtr(), mx.layers[dl].w_o.sfPtr(), bs.dr_sub_out.ptr, m_tot, h_dim, h_dim)
@@ -3441,6 +3511,173 @@ pub const DSpark16 = struct {
             });
         }
 
+    }
+
+    fn runHoldBatchBody(
+        self: *DSpark16,
+        bk: BatchKernels,
+        bs: *BatchScratch,
+        b_cnt: usize,
+        max_d: usize,
+        bs_stride: usize,
+        m_tot: usize,
+        m_pred: usize,
+        t_tiles: usize,
+        n_splits: usize,
+    ) !void {
+        if (!self.v18_hold_graph_enabled or self.v18_hold_graph_off) {
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+        }
+        const key: HoldGraphKey = .{
+            .b_cnt = @intCast(b_cnt),
+            .max_d = @intCast(max_d),
+            .n_splits = @intCast(n_splits),
+            .scratch_gen = self.batch_scratch_gen,
+        };
+        if (self.hold_graphs.getPtr(key)) |exec| {
+            return exec.launchOn(self.stream);
+        }
+        const cap_after = holdGraphCaptureAfter(b_cnt);
+        if (cap_after > 0) {
+            const seen_ent = try self.hold_graph_seen.getOrPut(self.gpa, key);
+            if (!seen_ent.found_existing) {
+                seen_ent.value_ptr.* = 1;
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+            }
+            if (seen_ent.value_ptr.* < cap_after) {
+                seen_ent.value_ptr.* += 1;
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+            }
+        }
+        if (self.hold_graphs.count() >= 64) self.clearHoldGraphs();
+        const exec_res: anyerror!cuda.graph.Exec = blk: {
+            cuda.graph.beginCapture(self.stream, .thread_local) catch |err| break :blk err;
+            self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits) catch |err| {
+                if (cuda.graph.endCapture(self.stream)) |g| {
+                    var discarded = g;
+                    discarded.deinit();
+                } else |_| {}
+                break :blk err;
+            };
+            var graph = cuda.graph.endCapture(self.stream) catch |err| break :blk err;
+            defer graph.deinit();
+            var exec = graph.instantiate() catch |err| break :blk err;
+            errdefer exec.deinit();
+            exec.upload(self.stream) catch |err| break :blk err;
+            break :blk exec;
+        };
+        if (exec_res) |exec_val| {
+            var exec = exec_val;
+            errdefer exec.deinit();
+            try self.hold_graphs.put(self.gpa, key, exec);
+            return self.hold_graphs.getPtr(key).?.launchOn(self.stream);
+        } else |err| {
+            std.log.warn("flashnext(dspark16): V18 holdBatch CUDA graph capture failed ({s}); falling back to eager", .{@errorName(err)});
+            self.v18_hold_graph_off = true;
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+        }
+    }
+
+    fn holdBatch(self: *DSpark16, bk: BatchKernels, items: []const lanes.drafter.Hold) !void {
+        const b_cnt = items.len;
+        if (b_cnt == 0) return;
+        std.debug.assert(b_cnt <= batch_max_lanes);
+
+        var max_d: usize = 0;
+        var depths: [batch_max_lanes]u32 = undefined;
+        var states: [batch_max_lanes]*StreamState = undefined;
+        var temps: [batch_max_lanes]f32 = undefined;
+        for (items, 0..) |it, bi| {
+            const st = self.streams.getPtr(it.stream) orelse return error.UnknownStream;
+            states[bi] = st;
+            const d_b: u32 = @min(it.depth, max_depth);
+            depths[bi] = d_b;
+            max_d = @max(max_d, d_b);
+        }
+        if (max_d == 0) {
+            for (states[0..b_cnt]) |st| st.held_depth = 0;
+            return;
+        }
+
+        const bs_stride: usize = max_d + 1;
+        const m_tot: usize = b_cnt * bs_stride;
+        const m_pred: usize = b_cnt * max_d;
+        const bs = try self.ensureBatchScratch(@max(m_tot, m_pred), b_cnt);
+
+        const pin_u8 = bs.host_pin.slice(u8);
+        const tok_off: usize = batch_pin_hold_off + 0;
+        const hist_off: usize = batch_pin_hold_off + 4096;
+        const attn_off: usize = batch_pin_hold_off + 6144;
+        const head_off: usize = batch_pin_hold_off + 8192;
+        const out_toks_off: usize = batch_pin_hold_off + 12288;
+        const out_conf_off: usize = batch_pin_hold_off + 16384;
+
+        const tok_pin: []i32 = @alignCast(std.mem.bytesAsSlice(i32, pin_u8[tok_off .. tok_off + m_tot * 4]));
+        const hist_pin: []i32 = @alignCast(std.mem.bytesAsSlice(i32, pin_u8[hist_off .. hist_off + b_cnt * 5 * 4]));
+        const attn_pin: []DsparkAttnLane = @alignCast(std.mem.bytesAsSlice(DsparkAttnLane, pin_u8[attn_off .. attn_off + b_cnt * @sizeOf(DsparkAttnLane)]));
+        const head_pin: []DsparkHeadLane = @alignCast(std.mem.bytesAsSlice(DsparkHeadLane, pin_u8[head_off .. head_off + b_cnt * @sizeOf(DsparkHeadLane)]));
+
+        var max_eff_swa: usize = 0;
+        for (items, 0..) |it, bi| {
+            const st = states[bi];
+            const d_b = depths[bi];
+            const bs_b: usize = @as(usize, d_b) + 1;
+            const anchor_pos: i64 = @intCast(it.position -| 1);
+
+            const row_base = bi * bs_stride;
+            tok_pin[row_base] = @intCast(it.pending);
+            for (1..bs_stride) |slot| tok_pin[row_base + slot] = @intCast(self.cfg.mask_token_id);
+
+            const h5 = buildHist5(it.tokens, it.pending, it.position);
+            @memcpy(hist_pin[bi * 5 ..][0..5], &h5);
+
+            const eff_swa = st.sync.effectiveSwa(anchor_pos, self.cfg.sliding_window);
+            max_eff_swa = @max(max_eff_swa, eff_swa);
+            attn_pin[bi] = .{
+                .kv_ring = st.kv_ring.ptr,
+                .anchor_pos = anchor_pos,
+                .bs = @intCast(bs_b),
+                .eff_swa = @intCast(eff_swa),
+            };
+
+            var temp: f32 = 0.0;
+            var top_k: i32 = 0;
+            var top_p: f32 = 1.0;
+            var seed: u64 = 42;
+            if (it.sampling) |sm| {
+                if (sm.temperature > 0.0) {
+                    temp = @floatCast(sm.temperature);
+                    top_k = @intCast(sm.top_k);
+                    top_p = @floatCast(sm.top_p);
+                    seed = sm.seed;
+                }
+            }
+            temps[bi] = temp;
+            const step_idx = st.step_idx;
+            st.step_idx += 1;
+            st.sync.onEnterDsparkHold();
+
+            head_pin[bi] = .{
+                .seed = seed,
+                .step_idx = step_idx,
+                .temp = temp,
+                .inv_temp = if (temp > 0.0) (1.0 / temp) else 1.0,
+                .top_p = top_p,
+                .top_k = top_k,
+                .depth = @intCast(d_b),
+            };
+        }
+
+        // 1. Single async metadata & input upload for all B streams (zero syncs)
+        try bs.d_tok_ids.uploadAsync(0, pin_u8[tok_off .. tok_off + m_tot * 4], self.stream.handle);
+        try bs.d_hist_init.uploadAsync(0, pin_u8[hist_off .. hist_off + b_cnt * 5 * 4], self.stream.handle);
+        try bs.attn_lanes.uploadAsync(0, pin_u8[attn_off .. attn_off + b_cnt * @sizeOf(DsparkAttnLane)], self.stream.handle);
+        try bs.head_lanes.uploadAsync(0, pin_u8[head_off .. head_off + b_cnt * @sizeOf(DsparkHeadLane)], self.stream.handle);
+
+        const t_tiles = (bs_stride + 7) / 8;
+        const n_splits = chooseBatchAttnSplits(self.v18_dyn_splits, b_cnt, self.cfg.num_kv_heads, t_tiles, max_eff_swa);
+        try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+
         // 5. ONE single downloadAsync + ONE single stream.synchronize() for all B streams!
         const out_bytes = m_pred * 4;
         const out_toks_pin: []u32 = @alignCast(std.mem.bytesAsSlice(u32, pin_u8[out_toks_off .. out_toks_off + out_bytes]));
@@ -3689,7 +3926,7 @@ pub const DSpark16 = struct {
         const self = of(p);
         const gop = try self.streams.getOrPut(self.gpa, s);
         if (gop.found_existing) self.freeStreamState(gop.value_ptr, true);
-        if (shouldSkipMediaSingleTokenAbsorb(dsparkMediaFastEnabled(), true, s.images.len != 0, s.max_new)) {
+        if (shouldSkipPromptSingleTokenAbsorb(dsparkMediaFastEnabled(), v18DsparkLazyPrefillEnabled(), true, s.images.len != 0, s.max_new)) {
             gop.value_ptr.* = .{
                 .kv_ring = .{ .d = self.d, .ptr = 0, .len = 0, .borrowed = true },
             };
@@ -3711,12 +3948,18 @@ pub const DSpark16 = struct {
     fn absorbFn(p: *anyopaque, items: []const lanes.drafter.Absorb) anyerror!void {
         const self = of(p);
         const media_fast = dsparkMediaFastEnabled();
+        const lazy_prefill = v18DsparkLazyPrefillEnabled();
         var filtered_buf: [batch_max_lanes]lanes.drafter.Absorb = undefined;
         var active: []const lanes.drafter.Absorb = items;
-        if (media_fast and items.len > 0) {
+        if ((media_fast or lazy_prefill) and items.len > 0) {
+            const mtp_ready = self.mtp_head != null and self.mtp_glue != null and self.streams.count() >= 2;
             var skip_count: usize = 0;
             for (items) |it| {
-                if (shouldSkipMediaSingleTokenAbsorb(true, it.prompt, it.stream.images.len != 0, it.stream.max_new)) {
+                const total_it: usize = if (it.rows) |r| r.len else it.features.rows;
+                const mtp_needs_chunk = mtp_ready and it.follow.len > 0 and it.start + it.follow.len <= self.mtp_prefill_max;
+                const skip_it = shouldSkipPromptSingleTokenAbsorb(media_fast, lazy_prefill, it.prompt, it.stream.images.len != 0, it.stream.max_new) or
+                    (!mtp_needs_chunk and shouldSkipOutOfSwaPromptChunk(lazy_prefill, it.prompt, it.rows != null, it.start, total_it, it.stream.prompt().len));
+                if (skip_it) {
                     skip_count += 1;
                 }
             }
@@ -3724,7 +3967,11 @@ pub const DSpark16 = struct {
             if (skip_count > 0 and items.len <= batch_max_lanes) {
                 var kept_n: usize = 0;
                 for (items) |it| {
-                    if (!shouldSkipMediaSingleTokenAbsorb(true, it.prompt, it.stream.images.len != 0, it.stream.max_new)) {
+                    const total_it: usize = if (it.rows) |r| r.len else it.features.rows;
+                    const mtp_needs_chunk = mtp_ready and it.follow.len > 0 and it.start + it.follow.len <= self.mtp_prefill_max;
+                    const skip_it = shouldSkipPromptSingleTokenAbsorb(media_fast, lazy_prefill, it.prompt, it.stream.images.len != 0, it.stream.max_new) or
+                        (!mtp_needs_chunk and shouldSkipOutOfSwaPromptChunk(lazy_prefill, it.prompt, it.rows != null, it.start, total_it, it.stream.prompt().len));
+                    if (!skip_it) {
                         filtered_buf[kept_n] = it;
                         kept_n += 1;
                     }
@@ -3756,7 +4003,7 @@ pub const DSpark16 = struct {
             const it0 = active[0];
             const total0: usize = if (it0.rows) |r| r.len else it0.features.rows;
             const eff0 = effectiveAbsorbRows(total0, it0.rows != null);
-            if (shouldUseMediaBatchAbsorb(media_fast, self.bk != null, it0.prompt, it0.stream.images.len != 0, it0.stream.max_new, eff0)) {
+            if (shouldUseSoloPromptBatchAbsorb(media_fast, lazy_prefill, self.bk != null, it0.prompt, it0.stream.images.len != 0, it0.stream.max_new, eff0)) {
                 dispatch = .batched_dspark;
             }
         }
@@ -3902,6 +4149,7 @@ pub const DSpark16 = struct {
         self.flushKvRingPool();
         self.kv_ring_pool.deinit(self.gpa);
         self.stats.last.deinit(self.gpa);
+        self.clearHoldGraphs();
         if (self.batch_scratch) |*bs| bs.free();
         if (self.mx8) |*mx| mx.deinit();
         if (self.mtp_glue) |*g| g.deinit();
@@ -4129,7 +4377,11 @@ pub fn open(
     const uniform_min_b = parseUniformMinB(if (std.c.getenv("TF_THOR_V14_BATCHED_UNIFORM_B")) |v| std.mem.span(v) else null);
     const adaptive_depth = lanes.windows.AdaptiveDepthPolicy.fromEnv();
     const mx8_enabled = parseV15Mx8Enabled(if (std.c.getenv("TF_THOR_V15_DSPARK_MX8")) |v| std.mem.span(v) else null);
-    const mx8_min_m = parseV15Mx8MinM(if (std.c.getenv("TF_THOR_V15_DSPARK_MX8_MIN_M")) |v| std.mem.span(v) else null);
+    const v15_mx8_min_m = parseV15Mx8MinM(if (std.c.getenv("TF_THOR_V15_DSPARK_MX8_MIN_M")) |v| std.mem.span(v) else null);
+    const v18_drain_mx8_min_m = parseV18DrainMx8MinM(if (std.c.getenv(v18_dspark_drain_mx8_min_m_env)) |v| std.mem.span(v) else null);
+    const mx8_min_m = v18_drain_mx8_min_m orelse v15_mx8_min_m;
+    const v18_dyn_splits = v18DsparkDynSplitsEnabled();
+    const v18_hold_graph_enabled = v18DsparkHoldGraphEnabled();
     const mx8_autotune = parseV15Mx8Autotune(if (std.c.getenv("TF_THOR_V15_DSPARK_MX8_AUTOTUNE")) |v| std.mem.span(v) else null);
     const v165_mma_topk = parseV165Flag(if (std.c.getenv(v165_mma_topk_env)) |v| std.mem.span(v) else null);
     const kv_pool_enabled = parseV165Flag(if (std.c.getenv(v165_kv_pool_env)) |v| std.mem.span(v) else null);
@@ -4192,6 +4444,8 @@ pub fn open(
         .mx8_autotune = mx8_autotune,
         .v165_mma_topk = v165_mma_topk,
         .kv_pool_enabled = kv_pool_enabled,
+        .v18_dyn_splits = v18_dyn_splits,
+        .v18_hold_graph_enabled = v18_hold_graph_enabled,
         .mtp_confidence = mtp_confidence,
         .mtp_prefill_max = mtp_prefill_max,
         .mtp_head = mtp_head,
@@ -5263,4 +5517,128 @@ test "V16.6-B3 DSpark16 media fast path: skip max_new<=1 (0 alloc/launch), batch
     try t.expectEqual(@as(usize, 1), Mock.memsets);
     DSpark16.releaseFn(&fake_ds, &s_text_1);
     try t.expectEqual(@as(usize, 1), fake_ds.kv_ring_pool.items.len);
+}
+
+test "V18 DSpark-16 lazy prefill, dynamic split-K, drain MXFP8 min_m, and holdBatch CUDA graph helpers" {
+    const t = std.testing;
+    const a = t.allocator;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    // 1. Default OFF invariants
+    try t.expect(!v18DsparkLazyPrefillEnabledFor(null));
+    try t.expect(!v18DsparkLazyPrefillEnabledFor("0"));
+    try t.expect(v18DsparkLazyPrefillEnabledFor("1"));
+
+    try t.expect(!v18DsparkDynSplitsEnabledFor(null));
+    try t.expect(!v18DsparkDynSplitsEnabledFor("0"));
+    try t.expect(v18DsparkDynSplitsEnabledFor("1"));
+
+    try t.expectEqual(@as(?usize, null), parseV18DrainMx8MinM(null));
+    try t.expectEqual(@as(?usize, null), parseV18DrainMx8MinM("0"));
+    try t.expectEqual(@as(?usize, null), parseV18DrainMx8MinM("off"));
+    try t.expectEqual(@as(?usize, 16), parseV18DrainMx8MinM("16"));
+    try t.expectEqual(@as(?usize, 16), parseV18DrainMx8MinM("8"));
+    try t.expectEqual(@as(?usize, 64), parseV18DrainMx8MinM("96"));
+
+    try t.expect(!v18DsparkHoldGraphEnabledFor(null));
+    try t.expect(!v18DsparkHoldGraphEnabledFor("0"));
+    try t.expect(v18DsparkHoldGraphEnabledFor("1"));
+    try t.expectEqual(@as(u8, 1), holdGraphCaptureAfter(32));
+    try t.expectEqual(@as(u8, 1), holdGraphCaptureAfter(64));
+    try t.expectEqual(@as(u8, 5), holdGraphCaptureAfter(31));
+    try t.expectEqual(@as(u8, 5), holdGraphCaptureAfter(23));
+
+    // 2. Lazy prefill pure predicates
+    try t.expect(!shouldSkipPromptSingleTokenAbsorb(false, false, true, false, 1));
+    try t.expect(shouldSkipPromptSingleTokenAbsorb(false, true, true, false, 1));
+    try t.expect(!shouldSkipPromptSingleTokenAbsorb(false, true, true, false, 2));
+    try t.expect(!shouldSkipPromptSingleTokenAbsorb(false, true, false, false, 1));
+
+    // Out-of-SWA chunk check on 32K prompt split into 16K + 16K
+    try t.expect(!shouldSkipOutOfSwaPromptChunk(false, true, false, 0, 16384, 32768));
+    try t.expect(shouldSkipOutOfSwaPromptChunk(true, true, false, 0, 16384, 32768));
+    try t.expect(!shouldSkipOutOfSwaPromptChunk(true, true, false, 16384, 16384, 32768));
+    try t.expect(!shouldSkipOutOfSwaPromptChunk(true, true, false, 0, 16384, 17000)); // tail < 2048 -> must NOT skip!
+    try t.expect(!shouldSkipOutOfSwaPromptChunk(true, false, false, 0, 16384, 32768));
+
+    // Solo batch absorb routing
+    try t.expect(!shouldUseSoloPromptBatchAbsorb(false, false, true, true, false, 16, 2048));
+    try t.expect(shouldUseSoloPromptBatchAbsorb(false, true, true, true, false, 16, 2048));
+    try t.expect(!shouldUseSoloPromptBatchAbsorb(false, true, true, true, false, 1, 2048));
+    try t.expect(!shouldUseSoloPromptBatchAbsorb(false, true, true, true, false, 16, 24));
+
+    // 3. Dynamic Split-K selection
+    try t.expectEqual(@as(usize, 16), chooseBatchAttnSplits(false, 64, 2, 1, 512));
+    try t.expectEqual(@as(usize, 1), chooseBatchAttnSplits(true, 64, 2, 1, 512));
+    try t.expectEqual(@as(usize, 2), chooseBatchAttnSplits(true, 32, 2, 1, 512));
+    try t.expectEqual(@as(usize, 4), chooseBatchAttnSplits(true, 16, 2, 1, 512));
+    try t.expectEqual(@as(usize, 8), chooseBatchAttnSplits(true, 8, 2, 1, 512));
+    try t.expectEqual(@as(usize, 16), chooseBatchAttnSplits(true, 4, 2, 1, 1024));
+    try t.expectEqual(@as(usize, 1), chooseBatchAttnSplits(true, 4, 2, 1, 32)); // tiny context -> 1 split
+
+    // 4. Mock runtime test: TF_THOR_V18_DSPARK_LAZY_PREFILL=1 skips KV alloc & absorb for text max_new=1
+    const Mock = struct {
+        var allocs: usize = 0;
+        var memsets: usize = 0;
+        fn allocFn(ptr: *u64, _: usize) callconv(.c) cuda.abi.Result {
+            allocs += 1;
+            ptr.* = 0x5000 + allocs * 0x100;
+            return cuda.abi.success;
+        }
+        fn freeFn(_: u64) callconv(.c) cuda.abi.Result {
+            return cuda.abi.success;
+        }
+        fn memsetFn(_: u64, _: u8, _: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            memsets += 1;
+            return cuda.abi.success;
+        }
+    };
+    var drv: cuda.Driver = undefined;
+    drv.api.cuMemAlloc_v2 = &Mock.allocFn;
+    drv.api.cuMemFree_v2 = &Mock.freeFn;
+    drv.api.cuMemsetD8Async = &Mock.memsetFn;
+
+    var fake_ds: DSpark16 = undefined;
+    fake_ds.gpa = a;
+    fake_ds.d = &drv;
+    fake_ds.stream = .{ .d = &drv, .handle = null };
+    fake_ds.cfg = .{};
+    fake_ds.ring_rows = ring_cap;
+    fake_ds.streams = .empty;
+    fake_ds.kv_ring_pool = .empty;
+    fake_ds.kv_pool_enabled = true;
+    fake_ds.mtp_head = null;
+    fake_ds.mtp_glue = null;
+    fake_ds.bk = null;
+    fake_ds.mode = .batched_dspark;
+    fake_ds.stats = .{};
+    defer {
+        fake_ds.flushKvRingPool();
+        fake_ds.kv_ring_pool.deinit(a);
+        fake_ds.streams.deinit(a);
+        fake_ds.stats.last.deinit(a);
+    }
+
+    var s_text_1 = try lanes.Stream.init(a, .{ .id = "t32k", .prompt = &.{ 1, 2, 3, 4 }, .max_new = 1 });
+    defer s_text_1.deinit(a);
+
+    const prev_lazy = std.c.getenv(v18_dspark_lazy_prefill_env);
+    defer _ = if (prev_lazy) |pv| env.setenv(v18_dspark_lazy_prefill_env, pv, 1) else env.unsetenv(v18_dspark_lazy_prefill_env);
+    try t.expectEqual(@as(c_int, 0), env.setenv(v18_dspark_lazy_prefill_env, "1", 1));
+    Mock.allocs = 0;
+    Mock.memsets = 0;
+    try DSpark16.openStreamFn(&fake_ds, &s_text_1);
+    try DSpark16.absorbFn(&fake_ds, &.{.{
+        .stream = &s_text_1,
+        .features = .{ .buffer = 0x1000, .row_bytes = 5 * 2048 * 2, .rows = 16384, .space = .device, .dtype = .bf16 },
+        .start = 0,
+        .follow = &.{ 2, 3, 4 },
+        .prompt = true,
+    }});
+    DSpark16.releaseFn(&fake_ds, &s_text_1);
+    try t.expectEqual(@as(usize, 0), Mock.allocs);
+    try t.expectEqual(@as(usize, 0), Mock.memsets);
 }
