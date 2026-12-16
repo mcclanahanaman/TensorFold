@@ -700,6 +700,8 @@ constexpr int S_SLOT_BYTES = S_G1_BYTES + S_G2_BYTES;      // 81,920 B (80 KiB) 
 constexpr int S1_BLK_STRIDE = 20;                          // 16B-aligned, 0 bank conflicts on A & float4 diag solve
 constexpr int S1_BLK_FLOATS = 16 * S1_BLK_STRIDE;          // 320 floats = 1,280 B/block
 constexpr int S1_TRI_BYTES = 10 * S1_BLK_FLOATS * 4;       // 12,800 B (12.5 KiB)
+constexpr int S1_M2_BLK_FLOATS = 256;                      // V19.1: 16x16 m_off2 swizzled (0.0-way bank conflicts)
+constexpr int S1_M2_TRI_BYTES = 10 * S1_M2_BLK_FLOATS * 4; // 10,240 B (10.0 KiB)
 constexpr int S1_Q = 0;                                    // 16,384 B: Q (rsw 16 KiB) -> overwritten by A0 / T0 (12.5 KiB)
 constexpr int S1_K = S1_Q + 64 * 128 * 2;                  // 16,384 B: K (rsw 16 KiB, live through W0 & W1)
 constexpr int S1_A1 = S1_K + 64 * 128 * 2;                 // 12,800 B: A1 / T1 (10 lower-tri 16x20 f32 blocks)

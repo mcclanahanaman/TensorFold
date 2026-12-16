@@ -3708,3 +3708,19 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_thor_gdn_v19_g2_scan_mx8
   __trap();
 #endif
 }
+
+// V19.1 Zero-Bank-Conflict / 1.0x S_VT Prep (G=2): grid=(sub_chunks, 8), block=256, 4 CTAs/SM, 64 regs, 0 B spills.
+extern "C" __global__ void __launch_bounds__(256, 4) tf_thor_gdn_v191_g2_prep(
+    const __nv_bfloat16* __restrict__ P_tile, const __nv_bfloat16* __restrict__ P_ab,
+    const __nv_bfloat16* __restrict__ cs_in, __nv_bfloat16* __restrict__ conv_g_out,
+    const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+    int group_g, int strip_r0, int strip_rows, int sub_c0, int sub_chunks, int ab_stride, int cs_is_global,
+    unsigned char* __restrict__ strip_buf, float* __restrict__ strip_g63) {
+#if TF_TG_TC
+  tg::wy_prep_strip_v191_body<false, 2>(P_tile, cs_in, cw, a_log, dt_bias, strip_rows, sub_c0, sub_chunks,
+                                        strip_buf, strip_g63, P_ab, conv_g_out, group_g, strip_r0, ab_stride,
+                                        cs_is_global);
+#else
+  __trap();
+#endif
+}

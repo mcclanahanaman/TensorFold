@@ -401,6 +401,8 @@ pub const v19_gdn_2d_groups_env = "TF_THOR_V19_GDN_2D_GROUPS";
 pub const v19_gdn_2d_strip_env = "TF_THOR_V19_GDN_2D_STRIP";
 pub const v19_gdn_2d_sub_chunks_env = "TF_THOR_V19_GDN_2D_SUB_CHUNKS";
 pub const v19_gdn_2d_overlap_env = "TF_THOR_V19_GDN_2D_OVERLAP";
+/// V19.1 opt-in G=2 prep optimization (contiguous 1.0x S_VT + m_off2 swizzled SMEM; default OFF = 0).
+pub const v191_gdn_prep_opt_env = "TF_THOR_V191_GDN_PREP_OPT";
 pub const v19_g4_groups: usize = 4;
 pub const v19_g4_nk: usize = 4;
 pub const v19_g4_nv: usize = 8;
@@ -493,6 +495,11 @@ pub fn v19Gdn2dOverlapFrom(v: ?[]const u8) u8 {
     if (std.mem.eql(u8, s, "2")) return 2;
     if (std.mem.eql(u8, s, "3")) return 3;
     return 1;
+}
+
+pub fn v191GdnPrepOptWanted(v: ?[]const u8) bool {
+    const s = v orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
 }
 
 /// Strip height step keeping every strip >= `min_tail` and every intermediate strip 128-row Blackwell SF aligned.
@@ -691,6 +698,8 @@ pub const ThorGdn = struct {
     v19_ev_prep_done: ?cuda.Event = null,
     v19_ev_proj: [2]?cuda.Event = .{ null, null },
     v19_ev_free: [2]?cuda.Event = .{ null, null },
+    v191_prep_opt: bool = false,
+    v191_g2_prep: ?cuda.Function = null,
 
     /// The kernel on compute capability 11.0 unless TF_THOR_GDN=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorGdn {
@@ -905,7 +914,9 @@ pub const ThorGdn = struct {
         const v19_g4_strip_rows = v19Gdn2dStripRowsFrom(envSlice(v19_gdn_2d_strip_env), v19_gdn_2d_groups);
         const v19_g4_sub_chunks = v19Gdn2dSubChunksFrom(envSlice(v19_gdn_2d_sub_chunks_env), v19_g4_strip_rows, v19_gdn_2d_groups);
         const v19_g4_overlap = v19Gdn2dOverlapFrom(envSlice(v19_gdn_2d_overlap_env));
+        const v191_prep_opt = v191GdnPrepOptWanted(envSlice(v191_gdn_prep_opt_env));
         var v19_g4_prep: ?cuda.Function = null;
+        var v191_g2_prep: ?cuda.Function = null;
         var v19_g4_scan_mx8: ?cuda.Function = null;
         var v19_g4_buf: ?cuda.DeviceBuffer = null;
         var v19_in_stream: ?cuda.Stream = null;
@@ -941,8 +952,16 @@ pub const ThorGdn = struct {
                     }
                     v19_g4_prep = p19;
                     v19_g4_scan_mx8 = s19;
-                    std.log.info("thor gdn v19 2D G={d} active: strip={d} sub_chunks={d} overlap={d} scratch={d} KiB", .{
+                    if (v19_gdn_2d_groups == 2 and v191_prep_opt) {
+                        if (mod.function("tf_thor_gdn_v191_g2_prep")) |p191| {
+                            try p191.allowDynamicShared(strip_prep_smem);
+                            try p191.setAttribute(.preferred_shared_memory_carveout, 100);
+                            v191_g2_prep = p191;
+                        } else |_| {}
+                    }
+                    std.log.info("thor gdn v19 2D G={d} active: strip={d} sub_chunks={d} overlap={d} scratch={d} KiB (v191 prep_opt={} loaded_p={})", .{
                         v19_gdn_2d_groups, v19_g4_strip_rows, v19_g4_sub_chunks, v19_g4_overlap, geom.total_scratch_bytes >> 10,
+                        v191_prep_opt, v191_g2_prep != null,
                     });
                 } else |_| {}
             } else |_| {}
@@ -989,6 +1008,8 @@ pub const ThorGdn = struct {
             .v19_ev_prep_done = v19_ev_prep_done,
             .v19_ev_proj = v19_ev_proj,
             .v19_ev_free = v19_ev_free,
+            .v191_prep_opt = v191_prep_opt,
+            .v191_g2_prep = v191_g2_prep,
         };
     }
 
@@ -1138,13 +1159,14 @@ pub const ThorGdn = struct {
         compat_tail_to_proj: bool,
     ) !bool {
         if (!t.v19Gdn2dG4Enabled() or rows < 256 or x_ldx != 2048 or !in.heads.eql(.full)) return false;
-        const prep_fn = t.v19_g4_prep orelse return false;
+        const base_prep_fn = t.v19_g4_prep orelse return false;
         const scan_fn = t.v19_g4_scan_mx8 orelse return false;
         const sb = t.v19_g4_buf orelse return false;
         const split = tl.getGdn2dSplit(proj_w) orelse (try tl.prepareGdn2dSplit(stream, proj_w)) orelse return false;
         if (split.groups != t.v19_gdn_2d_groups) return false;
 
         const geom = V19GroupGeom.of(t.v19_gdn_2d_groups, t.v19_g4_overlap);
+        const prep_fn = if (t.v191_prep_opt and geom.groups == 2 and t.v191_g2_prep != null) t.v191_g2_prep.? else base_prep_fn;
         const min_tail = @max(tl.min_rows, cuda.thor_lane.strip_min_rows);
         const strip_rows = t.v19_g4_strip_rows;
         const plan = v19Gdn2dStripPlan(rows, strip_rows, min_tail);
@@ -2159,4 +2181,13 @@ test "V19 2D G=4 env defaults OFF and strip planner aligns 32K/64K/3072/odd leng
     const pm = v19Gdn2dStripPlan(3072, 1280, 256);
     try std.testing.expectEqual(@as(usize, 3), pm.n_strips);
     try std.testing.expectEqual(@as(usize, 1280), pm.max_rows);
+}
+
+test "V19.1 GDN prep_opt env flag defaults OFF" {
+    try std.testing.expect(!v191GdnPrepOptWanted(null));
+    try std.testing.expect(!v191GdnPrepOptWanted("0"));
+    try std.testing.expect(!v191GdnPrepOptWanted("false"));
+    try std.testing.expect(v191GdnPrepOptWanted("1"));
+    try std.testing.expect(v191GdnPrepOptWanted("true"));
+    try std.testing.expect(v191GdnPrepOptWanted("on"));
 }
