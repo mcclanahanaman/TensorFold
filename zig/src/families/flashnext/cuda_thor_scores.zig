@@ -20,6 +20,11 @@ pub const v17_dsa_fused_topk_env = "TF_THOR_V17_DSA_FUSED_TOPK";
 /// Tier-3 opt-in 16-query max-pooled QSA block selection (default OFF; ALDRISE Q4_QSA_BLK16_POOL parity).
 pub const v17_qsa_blk16_env = "TF_THOR_V17_QSA_BLK16";
 pub const bf16_blk16_symbol = "tf_thor_scores_bf16_blk16";
+/// V18 opt-in Hybrid Tail-Exact QSA_BLK16 (default OFF): BLK16 body + exact per-row QSA on trailing `tail_exact` query rows.
+pub const v18_qsa_hybrid_env = "TF_THOR_V18_QSA_HYBRID";
+pub const v18_qsa_tail_exact_env = "TF_THOR_V18_QSA_BLK16_TAIL_EXACT";
+pub const v18_default_tail_exact: usize = 64;
+pub const bf16_blk16_hybrid_symbol = "tf_thor_scores_bf16_blk16_hybrid";
 pub const bf16_v17_symbol = "tf_thor_scores_bf16_v17";
 pub const threads_v17: u32 = 192;
 pub const rows_cta_v17: usize = 32;
@@ -90,6 +95,84 @@ pub fn bf16Wanted(specific: ?[]const u8, master: ?[]const u8) bool {
 pub fn v17FusedTopkWanted(v: ?[]const u8) bool {
     const s = v orelse return false;
     return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+/// V18 Hybrid Tail-Exact QSA_BLK16 tail count (0 = OFF, strictly V17 invariant):
+/// - `TF_THOR_V18_QSA_BLK16_TAIL_EXACT=N` (N > 0) enables Hybrid with tail=min(N, 512)
+/// - `TF_THOR_V18_QSA_HYBRID=1` enables Hybrid with default tail=64 (unless overridden by TAIL_EXACT)
+pub fn v18HybridTailExact(hybrid_v: ?[]const u8, tail_v: ?[]const u8) usize {
+    if (tail_v) |sv| {
+        const parsed = std.fmt.parseInt(usize, sv, 10) catch 0;
+        if (parsed > 0) return @min(parsed, 512);
+    }
+    if (v17FusedTopkWanted(hybrid_v)) return v18_default_tail_exact;
+    return 0;
+}
+
+const ChunkEndSlot = struct {
+    stream_handle: usize,
+    end_pos: usize,
+};
+
+var chunk_end_lock: std.atomic.Value(u32) = .init(0);
+var chunk_end_slots: [4]?ChunkEndSlot = .{ null, null, null, null };
+
+fn lockChunkEnd() void {
+    while (chunk_end_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+}
+
+fn unlockChunkEnd() void {
+    chunk_end_lock.store(0, .release);
+}
+
+/// Published by `cuda_thor_attn.prepKv4Lut` at chunk start so Hybrid QSA_BLK16 knows the exact prompt chunk end pos.
+pub fn setChunkEnd(stream: cuda.Stream, end_pos: usize) void {
+    const h: usize = @intFromPtr(stream.handle);
+    lockChunkEnd();
+    defer unlockChunkEnd();
+    for (&chunk_end_slots) |*s| {
+        if (s.*) |cur| if (cur.stream_handle == h) {
+            s.* = .{ .stream_handle = h, .end_pos = end_pos };
+            return;
+        };
+    }
+    for (&chunk_end_slots) |*s| {
+        if (s.* == null) {
+            s.* = .{ .stream_handle = h, .end_pos = end_pos };
+            return;
+        }
+    }
+    chunk_end_slots[0] = .{ .stream_handle = h, .end_pos = end_pos };
+}
+
+pub fn getChunkEnd(stream: cuda.Stream) ?usize {
+    const h: usize = @intFromPtr(stream.handle);
+    lockChunkEnd();
+    defer unlockChunkEnd();
+    for (chunk_end_slots) |s| {
+        if (s) |cur| if (cur.stream_handle == h) return cur.end_pos;
+    }
+    return null;
+}
+
+pub fn clearChunkEnd(stream: cuda.Stream) void {
+    const h: usize = @intFromPtr(stream.handle);
+    lockChunkEnd();
+    defer unlockChunkEnd();
+    for (&chunk_end_slots) |*s| {
+        if (s.*) |cur| if (cur.stream_handle == h) {
+            s.* = null;
+            return;
+        };
+    }
+}
+
+pub fn hybridExactFromPos(stream: cuda.Stream, tail_exact: usize) c_int {
+    if (getChunkEnd(stream)) |end_pos| {
+        const start = if (end_pos > tail_exact) end_pos - tail_exact else 0;
+        return @intCast(start);
+    }
+    return -@as(c_int, @intCast(tail_exact));
 }
 
 /// 2-CTA/SM wave-balanced block chunk for `tf_thor_scores_bf16_v17` (32 rows/CTA, 2*sms = 40 CTAs/wave on Thor).
@@ -219,6 +302,8 @@ pub const ThorScores = struct {
     v17_fused_topk: bool = false,
     f_bf16_blk16: ?cuda.Function = null,
     v17_qsa_blk16: bool = false,
+    f_bf16_blk16_hybrid: ?cuda.Function = null,
+    v18_tail_exact: usize = 0,
     sms: usize,
     wave_balance: bool = true,
 
@@ -264,12 +349,27 @@ pub const ThorScores = struct {
                 f_bf16_blk16 = fb16;
             } else |_| {}
         }
+        var f_bf16_blk16_hybrid: ?cuda.Function = null;
+        const v18_tail_exact: usize = if (!use_div and f_bf16 != null)
+            v18HybridTailExact(
+                if (std.c.getenv(v18_qsa_hybrid_env)) |v| std.mem.span(v) else null,
+                if (std.c.getenv(v18_qsa_tail_exact_env)) |v| std.mem.span(v) else null,
+            )
+        else
+            0;
+        if (v18_tail_exact > 0) {
+            if (mod.function(bf16_blk16_hybrid_symbol)) |fh| {
+                try fh.allowDynamicShared(smem_v17);
+                fh.setAttribute(.preferred_shared_memory_carveout, 100) catch {};
+                f_bf16_blk16_hybrid = fh;
+            } else |_| {}
+        }
         const wave_balance = wanted(if (std.c.getenv(wave_env)) |v| std.mem.span(v) else null);
         var device: c_int = 0;
         var sms: c_int = 0;
         try d.check(d.api.cuDeviceGet(&device, 0), "cuDeviceGet");
         try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, device), "cuDeviceGetAttribute");
-        return .{ .enc = enc, .mod = mod, .f = f, .f_bf16 = f_bf16, .f_bf16_v17 = f_bf16_v17, .v17_fused_topk = v17_fused_topk, .f_bf16_blk16 = f_bf16_blk16, .v17_qsa_blk16 = v17_qsa_blk16, .sms = @intCast(@max(1, sms)), .wave_balance = wave_balance };
+        return .{ .enc = enc, .mod = mod, .f = f, .f_bf16 = f_bf16, .f_bf16_v17 = f_bf16_v17, .v17_fused_topk = v17_fused_topk, .f_bf16_blk16 = f_bf16_blk16, .v17_qsa_blk16 = v17_qsa_blk16, .f_bf16_blk16_hybrid = f_bf16_blk16_hybrid, .v18_tail_exact = v18_tail_exact, .sms = @intCast(@max(1, sms)), .wave_balance = wave_balance };
     }
 
     pub fn unload(t: *ThorScores) void {
@@ -303,6 +403,30 @@ pub const ThorScores = struct {
 
     /// V15-P3c BF16 packed score launch (unpaged): SC [rows][nb] uint16_t BF16 (paired strictly with ThorSelect.runBf16).
     pub fn runBf16(t: ThorScores, stream: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize) !void {
+        if (t.v18_tail_exact > 0 and rows >= 16 and blocks > 0) {
+            if (t.f_bf16_blk16_hybrid) |fh| {
+                const mq = try rowsMap(t.enc, iq, rows * wt.index_heads, @intCast(rows_cta_v17 * 4));
+                const mk = try rowsMap(t.enc, pooled, blocks, 128);
+                const c = chunkV17(rows, blocks, t.sms);
+                const exact_from = hybridExactFromPos(stream, t.v18_tail_exact);
+                var a: cuda.Args = .{};
+                a.add(pos);
+                a.add(sc);
+                a.add(@as(c_int, @intCast(nb)));
+                a.add(@as(c_int, @intCast(rows)));
+                a.add(@as(c_int, @intCast(c)));
+                a.add(exact_from);
+                a.add(mq);
+                a.add(mk);
+                const cfg: cuda.Config = .{
+                    .grid = .{ .x = @intCast((rows + rows_cta_v17 - 1) / rows_cta_v17), .y = @intCast((blocks + c - 1) / c), .z = 1 },
+                    .block = .{ .x = threads_v17 },
+                    .shared = smem_v17,
+                };
+                try cuda.launch.launch(fh, cfg, stream, &a);
+                return;
+            }
+        }
         if (t.v17_qsa_blk16 and rows >= 16 and blocks > 0) {
             if (t.f_bf16_blk16) |fb16| {
                 const mq = try rowsMap(t.enc, iq, rows * wt.index_heads, @intCast(rows_cta_v17 * 4));

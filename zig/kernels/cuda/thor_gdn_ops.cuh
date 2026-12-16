@@ -635,6 +635,11 @@ __device__ __forceinline__ uint4 ld_l2_last_u4(const void* src, uint64_t pol) {
                : "l"(src), "l"(pol));
   return v;
 }
+__device__ __forceinline__ uint2 ld_cs_u2(const void* src) {
+  uint2 v;
+  asm volatile("ld.global.cs.v2.b32 {%0, %1}, [%2];\n" : "=r"(v.x), "=r"(v.y) : "l"(src));
+  return v;
+}
 __device__ __forceinline__ uint32_t ld_cs_u32(const void* src) {
   uint32_t v;
   asm volatile("ld.global.cs.b32 %0, [%1];\n" : "=r"(v) : "l"(src));

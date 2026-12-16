@@ -405,3 +405,152 @@ extern "C" __global__ void __launch_bounds__(thor_scores_v17::THREADS, 2)
                               const __grid_constant__ CUtensorMap tmq, const __grid_constant__ CUtensorMap tmk) {
   thor_scores_v17::scores_bf16_blk16_impl(POS0, SC, NB, rows, chunk, tmq, tmk);
 }
+
+namespace thor_scores_v17 {
+// V18 Hybrid Tail-Exact QSA_BLK16 (`TF_THOR_V18_QSA_HYBRID=1` / `TF_THOR_V18_QSA_BLK16_TAIL_EXACT=N`, default OFF):
+// Body rows `[0 .. exact_r0)` run 16-query max-pooled BLK16 writing SC[gr0 * NB + blk] (16x less write traffic);
+// Trailing exact rows `[exact_r0 .. rows)` (aligned down to 16-row boundary covering last `tail_exact` prompt tokens)
+// write 100% bit-exact per-row scores to SC[r * NB + blk] (disjoint from gr0 < exact_r0, strictly < rows * NB).
+__device__ __forceinline__ int v18_hybrid_exact_r0(int pos0, int rows, int exact_from_pos) {
+  const int rel = (exact_from_pos >= 0) ? (exact_from_pos - pos0) : (rows + exact_from_pos);
+  if (rel <= 0) return 0;
+  if (rel >= rows) return rows;
+  return rel & ~15;
+}
+
+__device__ __forceinline__ void scores_bf16_blk16_hybrid_impl(const int* __restrict__ POS0, uint16_t* __restrict__ SC,
+                                                              int NB, int rows, int chunk, int exact_from_pos,
+                                                              const CUtensorMap& tmq, const CUtensorMap& tmk) {
+#if TF_THOR_TC
+  extern __shared__ __align__(1024) unsigned char sm[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int r0 = blockIdx.x * ROWS, pos0 = __ldg(POS0);
+  const int exact_r0 = v18_hybrid_exact_r0(pos0, rows, exact_from_pos);
+  const int last_r = min(r0 + ROWS, rows);
+  const int cf_max = (pos0 + last_r) >> 2;
+  const int b_begin = blockIdx.y * chunk;
+  if (cf_max <= TOP || b_begin >= cf_max) return;
+  const int steps = (min(b_begin + chunk, cf_max) - b_begin + BM - 1) / BM;
+  const uint32_t base = su32(sm), qf = base + S_BAR, kf = qf + 8, ke = kf + 8 * STAGES, af = ke + 8 * STAGES,
+                 ae = af + 16;
+  uint32_t* slot = reinterpret_cast<uint32_t*>(sm + S_BAR + NBAR * 8);
+  if (tid == 0) {
+    bar_init(qf, 1);
+    for (int i = 0; i < STAGES; ++i) {
+      bar_init(kf + 8 * i, 1);
+      bar_init(ke + 8 * i, 1);
+    }
+    for (int i = 0; i < 2; ++i) {
+      bar_init(af + 8 * i, 1);
+      bar_init(ae + 8 * i, 32 * EPI);
+    }
+    bar_init_fence();
+  }
+  if (warp == 1) tm_alloc(su32(slot), TM_COLS);
+  tc_before();
+  __syncthreads();
+  tc_after();
+  const uint32_t tm = *slot;
+  if (warp == 0) {
+    if (lane == 0) {
+      bar_expect(qf, 2 * Q_HALF);
+      for (int h = 0; h < 2; ++h) tma2d(base + S_Q + h * Q_HALF, &tmq, 64 * h, r0 * HI, qf);
+      for (int s = 0; s < steps; ++s) {
+        const int st = s & 1;
+        bar_wait(ke + 8 * st, ((s >> 1) & 1) ^ 1);
+        bar_expect(kf + 8 * st, K_STG);
+        for (int h = 0; h < 2; ++h) tma2d(base + S_K + st * K_STG + h * K_HALF, &tmk, 64 * h, b_begin + s * BM, kf + 8 * st);
+      }
+    }
+  } else if (warp == 1) {
+    bar_wait(qf, 0);
+    for (int s = 0; s < steps; ++s) {
+      const int st = s & 1, b = s & 1;
+      bar_wait(ae + 8 * b, ((s >> 1) & 1) ^ 1);
+      bar_wait(kf + 8 * st, (s >> 1) & 1);
+      tc_after();
+      const uint32_t ks = base + S_K + st * K_STG;
+#pragma unroll
+      for (int k = 0; k < DI / 16; ++k)
+        mma_s(tm + b * N, sdesc128(ks + (k >> 2) * K_HALF + (k & 3) * 32),
+              sdesc128(base + S_Q + (k >> 2) * Q_HALF + (k & 3) * 32), idesc_bf16(N), k > 0 ? 1u : 0u);
+      commit_e(ke + 8 * st);
+      commit_e(af + 8 * b);
+    }
+  } else {
+    const int q = warp & 3;
+    const uint64_t pol_last = v17_l2_policy_last();
+    for (int s = 0; s < steps; ++s) {
+      const int b = s & 1, blk = b_begin + s * BM + 32 * q + lane;
+      bar_wait(af + 8 * b, (s >> 1) & 1);
+      tc_after();
+      const uint32_t tl = tm + b * N + ((uint32_t)(32 * q) << 16);
+#pragma unroll 1
+      for (int gl = 0; gl < 2; ++gl) {
+        const int gr0 = r0 + 16 * gl;
+        if (gr0 >= rows) continue;
+        if (gr0 < exact_r0) {
+          // Body group: 16-query max-pooled BLK16 -> SC[gr0 * NB + blk]
+          const int complete_first = (pos0 + gr0 + 1) >> 2;
+          float g_max = 0.0f;
+#pragma unroll 1
+          for (int c2 = 0; c2 < 2; ++c2) {
+            uint32_t v[32];
+            ld32(tl + 32 * (2 * gl + c2), v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const int r = gr0 + 8 * c2 + i;
+              if (r < rows) {
+                float total = 0.0f;
+#pragma unroll
+                for (int h = 0; h < HI; ++h) total = __fadd_rn(total, fmaxf(__uint_as_float(v[HI * i + h]), 0.0f));
+                g_max = fmaxf(g_max, total);
+              }
+            }
+          }
+          if (complete_first > TOP && blk < complete_first) {
+            const uint16_t b16 = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(g_max, INV_SQRT_DI)));
+            st_l2_last_u16(SC + static_cast<long long>(gr0 >> 4) * NB + blk, b16, pol_last);
+          }
+        } else {
+          // Exact tail group: bit-exact per-row scores -> L2-contiguous SC[(groups + (r - exact_r0)) * NB + blk]
+          const int groups = (rows + 15) >> 4;
+#pragma unroll 1
+          for (int c2 = 0; c2 < 2; ++c2) {
+            uint32_t v[32];
+            ld32(tl + 32 * (2 * gl + c2), v);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const int r = gr0 + 8 * c2 + i;
+              const int complete = (pos0 + r + 1) >> 2;
+              float total = 0.0f;
+#pragma unroll
+              for (int h = 0; h < HI; ++h) total = __fadd_rn(total, fmaxf(__uint_as_float(v[HI * i + h]), 0.0f));
+              if (r < rows && complete > TOP && blk < complete) {
+                const int sc_row = groups + (r - exact_r0);
+                const uint16_t b16 = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(total, INV_SQRT_DI)));
+                st_l2_last_u16(SC + static_cast<long long>(sc_row) * NB + blk, b16, pol_last);
+              }
+            }
+          }
+        }
+      }
+      tc_before();
+      bar_arrive(ae + 8 * b);
+    }
+  }
+  tc_before();
+  __syncthreads();
+  tc_after();
+  if (warp == 1) tm_dealloc(tm, TM_COLS);
+#endif
+}
+}  // namespace thor_scores_v17
+
+extern "C" __global__ void __launch_bounds__(thor_scores_v17::THREADS, 2)
+    tf_thor_scores_bf16_blk16_hybrid(const int* __restrict__ POS0, uint16_t* __restrict__ SC, int NB, int rows,
+                                     int chunk, int exact_from_pos, const __grid_constant__ CUtensorMap tmq,
+                                     const __grid_constant__ CUtensorMap tmk) {
+  thor_scores_v17::scores_bf16_blk16_hybrid_impl(POS0, SC, NB, rows, chunk, exact_from_pos, tmq, tmk);
+}
+
