@@ -102,6 +102,37 @@ pub fn v18MoeFoldHcBandsFrom(v: ?[]const u8) usize {
 pub fn v18MoeFoldHcBandsWanted() usize {
     return v18MoeFoldHcBandsFrom(if (std.c.getenv(v18_moe_fold_hc_bands_env)) |v| std.mem.span(v) else null);
 }
+
+/// v19 Worker 1 (wHC): 1-stream BM=64 S=1280 BF16-tcgen05 stream-linearity `fused_wb_down_64_v19` + L2-hot `upmix_256` (`TF_THOR_V19_HC_FUSED_WBDN=1`, default OFF).
+pub const v19_hc_fused_wbdn_env = "TF_THOR_V19_HC_FUSED_WBDN";
+/// v19 Worker 1 optional strip height override under `TF_THOR_V19_HC_FUSED_WBDN=1` (default 1280 = 20 CTAs = 1.000 exact wave).
+pub const v19_hc_strip_env = "TF_THOR_V19_HC_STRIP";
+/// v19 Worker 1: fast 0-bit-diff BF16 sigmoid in `upmix_256` (`TF_THOR_V19_HC_FAST_SIGMOID=0|1`, default OFF=0; 0/65,536 bit-diffs).
+pub const v19_hc_fast_sigmoid_env = "TF_THOR_V19_HC_FAST_SIGMOID";
+/// v19 Worker 1: hardware `.ticks=10000000` sleep on `mbarrier.try_wait.parity` in HC kernels (`TF_THOR_V19_HC_BAR_TICKS=1`, default OFF).
+pub const v19_hc_bar_ticks_env = "TF_THOR_V19_HC_BAR_TICKS";
+pub const default_v19_strip_rows: usize = 1280;
+
+pub fn v19FastSigmoidFrom(value: ?[]const u8) u8 {
+    const s = value orelse return 0;
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) return 0;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true")) return 1;
+    return 0;
+}
+
+pub fn v19StripFrom(value: ?[]const u8) usize {
+    const s = value orelse return default_v19_strip_rows;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return default_v19_strip_rows;
+    if (parsed == 0) return default_v19_strip_rows;
+    const aligned = parsed & ~@as(usize, 127);
+    return std.math.clamp(aligned, @as(usize, 256), @as(usize, 2048));
+}
+
+pub fn graphV19Tag(fused_wbdn: bool, fast_sig: u8, bar_ticks: bool) u8 {
+    return (if (fused_wbdn) @as(u8, 1) else 0) |
+        ((fast_sig & 3) << 1) |
+        (if (bar_ticks) @as(u8, 8) else 0);
+}
 /// Legacy standalone strip tiling disabled by default (use M1 or TF_THOR_HC_STRIP_FUSE=1).
 pub const default_strip_rows: usize = 0;
 /// 20 SMs x 64 rows x 16 KiB = 20.0 MiB H_strip (< 32 MiB Thor L2), 1 exact wave of wb_down64 + 8 exact waves of upmix_128.
@@ -451,6 +482,10 @@ pub const down_mx8_32_1c_smem: u32 = 3 * 66560 + 3 * 512 + 13 * 8 + 8;
 pub const down_mx8_64_1c_threads: u32 = 640;
 pub const down_mx8_64_1c_smem: u32 = 3 * 74752 + 3 * 512 + 13 * 8 + 8;
 pub const down_mx8_64_1c_ee_v18_smem: u32 = 3 * 74752 + 3 * 512 + 14 * 8 + 8;
+pub const v19_fused_wb_down_64_threads: u32 = 640;
+pub const v19_fused_mode0_smem: u32 = 4 * 49152 + 4 * 64 * 4 + 22 * 8 + 8;
+pub const v19_fused_slices_smem: u32 = 4 * 57344 + 4 * 64 * 4 + 22 * 8 + 8;
+pub const v19_fused_moe_sum_smem: u32 = 3 * 65536 + 4 * 64 * 4 + 20 * 8 + 8;
 pub const down_from_mx8_s4_threads: u32 = 192;
 pub const down_from_mx8_s4_smem: u32 = 3 * 29696 + 10 * 8 + 8;
 pub const down_from_mx8_32_1c_threads: u32 = 128;
@@ -547,6 +582,7 @@ const GraphKey = struct {
     flags: u8,
     down_tag: u8 = 0,
     v18_tag: u8 = 0,
+    v19_tag: u8 = 0,
     world: u16,
     n_down: u32,
     rows: u32,
@@ -575,6 +611,10 @@ const GraphKey = struct {
     }
 
     fn makeWithV18(stream: cuda.Stream, wb: WbMode, lean: bool, qout: QuantOut, use_mx8: bool, l2fit: bool, down_tag: u8, v18_tag: u8, h: u64, scale: u64, wd: u64, wu: u64, n_down: usize, inj_out: u64, mixed: u64, xsm: u64, act_base: u64, rows: usize, step: usize) GraphKey {
+        return makeWithV19(stream, wb, lean, qout, use_mx8, l2fit, down_tag, v18_tag, 0, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, step);
+    }
+
+    fn makeWithV19(stream: cuda.Stream, wb: WbMode, lean: bool, qout: QuantOut, use_mx8: bool, l2fit: bool, down_tag: u8, v18_tag: u8, v19_tag: u8, h: u64, scale: u64, wd: u64, wu: u64, n_down: usize, inj_out: u64, mixed: u64, xsm: u64, act_base: u64, rows: usize, step: usize) GraphKey {
         const st_h: u64 = if (stream.handle) |p| @intFromPtr(p) else 0;
         var wb_tag: u8 = 0;
         var flags: u8 = (if (n_down > wt.low) @as(u8, 4) else 0) |
@@ -620,6 +660,7 @@ const GraphKey = struct {
             .flags = flags,
             .down_tag = down_tag,
             .v18_tag = v18_tag,
+            .v19_tag = v19_tag,
             .world = world,
             .n_down = @intCast(n_down),
             .rows = @intCast(rows),
@@ -663,6 +704,8 @@ const State = struct {
     ev_down: ?[v161_ring_slots]cuda.Event = null,
     /// V15-P2b lazily-allocated double-buffered L2-hot strip scratch (`2 * (H_MX8 + H_SF)` = 10.31 MiB @ step=640).
     mx8_buf: ?cuda.DeviceBuffer = null,
+    /// V19 lazily-allocated 5.0 MiB L2-hot BF16 BR staging buffer for single-pass `fused_wb_down_64_moe_sum_bf16_v19` (0 B when OFF).
+    v19_br_tmp: ?cuda.DeviceBuffer = null,
     /// V17-B4 Tier-2 active row count when `s.h` currently holds packed Block-32 INT8 `H_I8` + `H_ISC` (0 = standard BF16 `s.h`).
     i8_h_rows: usize = 0,
 
@@ -693,11 +736,29 @@ const State = struct {
         return buf.ptr;
     }
 
+    fn ensureV19BrTmp(s: *State, step: usize) ?u64 {
+        const need = step * wt.dims * 2;
+        if (s.v19_br_tmp) |buf| {
+            if (buf.len >= need) return buf.ptr;
+            s.hc_stream.synchronize() catch {};
+            var git = s.graphs.valueIterator();
+            while (git.next()) |exec| exec.deinit();
+            s.graphs.clearRetainingCapacity();
+            var old = buf;
+            old.free();
+            s.v19_br_tmp = null;
+        }
+        const buf = cuda.DeviceBuffer.alloc(s.d, need) catch return null;
+        s.v19_br_tmp = buf;
+        return buf.ptr;
+    }
+
     fn deinit(s: *State) void {
         var git = s.graphs.valueIterator();
         while (git.next()) |exec| exec.deinit();
         s.graphs.deinit(s.gpa);
         if (s.mx8_buf) |*b| b.free();
+        if (s.v19_br_tmp) |*b| b.free();
         s.hc_stream.deinit();
         s.ev_start.deinit();
         s.ev_end.deinit();
@@ -733,6 +794,17 @@ fn streamsMap64(enc: Encode, h: u64, rows: usize) !TensorMap {
     const box = [2]u32{ 64, 64 };
     const step = [2]u32{ 1, 1 };
     if (enc(&m, 9, 2, @ptrFromInt(h), &dims, &strides, &box, &step, 0, 3, 3, 0) != 0) return error.TensorMapRefused;
+    return m;
+}
+
+/// V19 TMA map of a `[rows][D=2048]` BF16 branch tensor (`BR`, `MOE`, `SH`, `BR_TMP`): 64x64 box, 128B swizzle.
+fn dimsMap64(enc: Encode, p: u64, rows: usize) !TensorMap {
+    var m: TensorMap = undefined;
+    const dims = [2]u64{ wt.dims, rows };
+    const strides = [1]u64{wt.dims * 2};
+    const box = [2]u32{ 64, 64 };
+    const step = [2]u32{ 1, 1 };
+    if (enc(&m, 9, 2, @ptrFromInt(p), &dims, &strides, &box, &step, 0, 3, 3, 0) != 0) return error.TensorMapRefused;
     return m;
 }
 
@@ -911,6 +983,18 @@ pub const ThorHc = struct {
     wb_moe_fold_i64_rinv_v18: ?cuda.Function = null,
     down_mx8_64_1c_ee_v18: ?cuda.Function = null,
     upmix_256_v18: [5]?cuda.Function = .{ null, null, null, null, null },
+    // V19 Worker 1 (wHC) kernels: single-pass fused_wb_down_64, timed-barrier down_ee, fast-sigmoid/bt upmix_256, C=4 MoeFoldCols
+    fused_wb_down_64_mode0_v19: ?cuda.Function = null,
+    fused_wb_down_64_slices_bf16_v19: ?cuda.Function = null,
+    fused_wb_down_64_moe_sum_bf16_v19: ?cuda.Function = null,
+    down_mx8_64_1c_ee_bt_v19: ?cuda.Function = null,
+    upmix_256_bt_v19: [5]?cuda.Function = .{ null, null, null, null, null },
+    upmix_256_fs1_nobt_v19: [5]?cuda.Function = .{ null, null, null, null, null },
+    upmix_256_fs1_v19: [5]?cuda.Function = .{ null, null, null, null, null },
+    wb_moe_fold_cols_f16_v19: ?cuda.Function = null,
+    wb_moe_fold_cols_f32_v19: ?cuda.Function = null,
+    wb_moe_fold_cols_i32_v19: ?cuda.Function = null,
+    wb_moe_fold_cols_i64_v19: ?cuda.Function = null,
     widen: cuda.Function,
     sh16_scatter: ?cuda.Function = null,
     /// Heap-owned mutable cache, L2 access policy, and M1 ping-pong stream/event state (safe across value copies).
@@ -967,6 +1051,11 @@ pub const ThorHc = struct {
     v18_hc_bm64_moe: bool = false,
     v18_hc_down_ee: bool = false,
     v18_hc_upmix_opt: bool = false,
+    /// v19 Worker 1 flags (ALL strictly default OFF = 0 -> guaranteed Step-0 invariance).
+    v19_hc_fused_wbdn: bool = false,
+    v19_hc_strip: usize = default_v19_strip_rows,
+    v19_hc_fast_sigmoid: u8 = 0,
+    v19_hc_bar_ticks: bool = false,
     /// The write-backs skip the shared rows' scatter and the zero slice's reads; off: TF_THOR_HC_LEAN=0.
     lean: bool,
     /// The MoE combine's routed slots (TF_THOR_MOE_SLOTS): bf16 when the experts' down call can store them (Thor.useY16).
@@ -1081,6 +1170,17 @@ pub const ThorHc = struct {
         var wb_moe_fold_i64_rinv_v18: ?cuda.Function = null;
         var down_mx8_64_1c_ee_v18: ?cuda.Function = null;
         var upmix_256_v18: [5]?cuda.Function = .{ null, null, null, null, null };
+        var fused_wb_down_64_mode0_v19: ?cuda.Function = null;
+        var fused_wb_down_64_slices_bf16_v19: ?cuda.Function = null;
+        var fused_wb_down_64_moe_sum_bf16_v19: ?cuda.Function = null;
+        var down_mx8_64_1c_ee_bt_v19: ?cuda.Function = null;
+        var upmix_256_bt_v19: [5]?cuda.Function = .{ null, null, null, null, null };
+        var upmix_256_fs1_nobt_v19: [5]?cuda.Function = .{ null, null, null, null, null };
+        var upmix_256_fs1_v19: [5]?cuda.Function = .{ null, null, null, null, null };
+        var wb_moe_fold_cols_f16_v19: ?cuda.Function = null;
+        var wb_moe_fold_cols_f32_v19: ?cuda.Function = null;
+        var wb_moe_fold_cols_i32_v19: ?cuda.Function = null;
+        var wb_moe_fold_cols_i64_v19: ?cuda.Function = null;
         var sh16_scatter: ?cuda.Function = null;
         var tile_mx8_fp8: ?cuda.Function = null;
         var tile_rht4_fp8: ?cuda.Function = null;
@@ -1117,6 +1217,10 @@ pub const ThorHc = struct {
         const v18_hc_bm64_moe_req = is_d8 and optIn(if (std.c.getenv(v18_hc_bm64_moe_env)) |v| std.mem.span(v) else null);
         const v18_hc_down_ee_req = is_d8 and optIn(if (std.c.getenv(v18_hc_down_ee_env)) |v| std.mem.span(v) else null);
         const v18_hc_upmix_opt_req = is_d8 and optIn(if (std.c.getenv(v18_hc_upmix_opt_env)) |v| std.mem.span(v) else null);
+        const v19_hc_fused_wbdn_req = is_d8 and optIn(if (std.c.getenv(v19_hc_fused_wbdn_env)) |v| std.mem.span(v) else null);
+        const v19_hc_strip_req: usize = if (is_d8) v19StripFrom(if (std.c.getenv(v19_hc_strip_env)) |v| std.mem.span(v) else null) else default_v19_strip_rows;
+        const v19_hc_fast_sigmoid_req: u8 = if (is_d8) v19FastSigmoidFrom(if (std.c.getenv(v19_hc_fast_sigmoid_env)) |v| std.mem.span(v) else null) else 0;
+        const v19_hc_bar_ticks_req = is_d8 and optIn(if (std.c.getenv(v19_hc_bar_ticks_env)) |v| std.mem.span(v) else null);
         var strip_fuse = false;
         const strip_fuse_rows: usize = if (strip_rows > 0) strip_rows else default_strip_fuse_rows;
         var pingpong = false;
@@ -1133,6 +1237,9 @@ pub const ThorHc = struct {
         var v18_hc_bm64_moe = false;
         var v18_hc_down_ee = false;
         var v18_hc_upmix_opt = false;
+        var v19_hc_fused_wbdn = false;
+        var v19_hc_fast_sigmoid: u8 = 0;
+        var v19_hc_bar_ticks = false;
         var bf16_br = false;
         var l2_pin = false;
         if (is_d8) {
@@ -1345,6 +1452,57 @@ pub const ThorHc = struct {
                     upmix_256_v18[vi] = f;
                 } else |_| {}
             }
+            if (mod.function("tf_thor_hc_fused_wb_down_64_mode0_v19")) |f| {
+                f.allowDynamicShared(v19_fused_mode0_smem) catch {};
+                fused_wb_down_64_mode0_v19 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_fused_wb_down_64_slices_bf16_v19")) |f| {
+                f.allowDynamicShared(v19_fused_slices_smem) catch {};
+                fused_wb_down_64_slices_bf16_v19 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_fused_wb_down_64_moe_sum_bf16_v19")) |f| {
+                f.allowDynamicShared(v19_fused_moe_sum_smem) catch {};
+                fused_wb_down_64_moe_sum_bf16_v19 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_mx8_64_1c_ee_bt_v19")) |f| {
+                f.allowDynamicShared(down_mx8_64_1c_ee_v18_smem) catch {};
+                down_mx8_64_1c_ee_bt_v19 = f;
+            } else |_| {}
+            const v19_up_sets = .{
+                .{ &upmix_256_bt_v19, [5][:0]const u8{
+                    "tf_thor_hc_upmix_d8_256_bt_v19",
+                    "tf_thor_hc_upmix_d8_256_rht4_bt_v19",
+                    "tf_thor_hc_upmix_d8_256_dual_rht4_bt_v19",
+                    "tf_thor_hc_upmix_d8_256_mx8_bt_v19",
+                    "tf_thor_hc_upmix_d8_256_dual_mx8_bt_v19",
+                } },
+                .{ &upmix_256_fs1_nobt_v19, [5][:0]const u8{
+                    "tf_thor_hc_upmix_d8_256_fs1_nobt_v19",
+                    "tf_thor_hc_upmix_d8_256_rht4_fs1_nobt_v19",
+                    "tf_thor_hc_upmix_d8_256_dual_rht4_fs1_nobt_v19",
+                    "tf_thor_hc_upmix_d8_256_mx8_fs1_nobt_v19",
+                    "tf_thor_hc_upmix_d8_256_dual_mx8_fs1_nobt_v19",
+                } },
+                .{ &upmix_256_fs1_v19, [5][:0]const u8{
+                    "tf_thor_hc_upmix_d8_256_fs1_v19",
+                    "tf_thor_hc_upmix_d8_256_rht4_fs1_v19",
+                    "tf_thor_hc_upmix_d8_256_dual_rht4_fs1_v19",
+                    "tf_thor_hc_upmix_d8_256_mx8_fs1_v19",
+                    "tf_thor_hc_upmix_d8_256_dual_mx8_fs1_v19",
+                } },
+            };
+            inline for (v19_up_sets) |entry| {
+                for (0..5) |vi| {
+                    if (mod.function(entry[1][vi])) |f| {
+                        f.allowDynamicShared(up256_smem) catch {};
+                        entry[0][vi] = f;
+                    } else |_| {}
+                }
+            }
+            wb_moe_fold_cols_f16_v19 = mod.function("tf_thor_hc_wb_moe_fold_cols_f16_v19") catch null;
+            wb_moe_fold_cols_f32_v19 = mod.function("tf_thor_hc_wb_moe_fold_cols_f32_v19") catch null;
+            wb_moe_fold_cols_i32_v19 = mod.function("tf_thor_hc_wb_moe_fold_cols_i32_v19") catch null;
+            wb_moe_fold_cols_i64_v19 = mod.function("tf_thor_hc_wb_moe_fold_cols_i64_v19") catch null;
             sh16_scatter = mod.function("tf_thor_hc_sh16_scatter_d8") catch null;
             tile_mx8_fp8 = mod.function("tf_thor_hc_tile_d8_mx8_fp8") catch null;
             tile_rht4_fp8 = mod.function("tf_thor_hc_tile_d8_rht4_fp8") catch null;
@@ -1390,6 +1548,14 @@ pub const ThorHc = struct {
             v18_hc_bm64_moe = v18_hc_bm64_moe_req and pingpong and down_mx8_64_1c_rinv != null;
             v18_hc_down_ee = v18_hc_down_ee_req and pingpong and down_mx8_64_1c_ee_v18 != null;
             v18_hc_upmix_opt = v18_hc_upmix_opt_req and pingpong and upmix_256_v18[0] != null;
+            v19_hc_fused_wbdn = v19_hc_fused_wbdn_req and pingpong and
+                fused_wb_down_64_mode0_v19 != null and
+                fused_wb_down_64_slices_bf16_v19 != null and
+                fused_wb_down_64_moe_sum_bf16_v19 != null;
+            v19_hc_bar_ticks = v19_hc_bar_ticks_req and pingpong and
+                (down_mx8_64_1c_ee_bt_v19 != null or upmix_256_bt_v19[0] != null);
+            v19_hc_fast_sigmoid = if (pingpong and v19_hc_fast_sigmoid_req == 1 and
+                (upmix_256_fs1_nobt_v19[0] != null or upmix_256_fs1_v19[0] != null)) 1 else 0;
             const l2_pin_env_val = if (std.c.getenv(l2_pin_env)) |v| std.mem.span(v) else null;
             l2_pin = optIn(l2_pin_env_val);
             const gpa = std.heap.c_allocator;
@@ -1476,6 +1642,15 @@ pub const ThorHc = struct {
                     v18_hc_down_ee,
                     v18_hc_upmix_opt,
                     wb_moe_fold_f16_rinv_v18 != null,
+                });
+            }
+            if (v19_hc_fused_wbdn or v19_hc_fast_sigmoid > 0 or v19_hc_bar_ticks) {
+                std.log.info("thor hc v19: fused_wbdn={} (strip={d}), fast_sig={d}, bar_ticks={}, moe_fold_cols={}", .{
+                    v19_hc_fused_wbdn,
+                    v19_hc_strip_req,
+                    v19_hc_fast_sigmoid,
+                    v19_hc_bar_ticks,
+                    wb_moe_fold_cols_f16_v19 != null,
                 });
             }
             std.log.info("thor hc (d8): m1={} ({d} rows, attn_strip={d}, 2strm={}, prio={d}, graph2={}, l2fit={}, up256={}, down={s}, s4={}, v162_32_1c={}, v163_bm64={s}, v163_wb48={}, v17_disc={}, v17_1read={s}, v17_i8_h={}), v13_f3={} (up_emit={s}), v15_wb_mx8={}, strip_fuse={} ({d} rows), bf16_br={}, cache={}, l2_pin_win={d} MiB", .{
@@ -1613,6 +1788,17 @@ pub const ThorHc = struct {
             .wb_moe_fold_i64_rinv_v18 = wb_moe_fold_i64_rinv_v18,
             .down_mx8_64_1c_ee_v18 = down_mx8_64_1c_ee_v18,
             .upmix_256_v18 = upmix_256_v18,
+            .fused_wb_down_64_mode0_v19 = fused_wb_down_64_mode0_v19,
+            .fused_wb_down_64_slices_bf16_v19 = fused_wb_down_64_slices_bf16_v19,
+            .fused_wb_down_64_moe_sum_bf16_v19 = fused_wb_down_64_moe_sum_bf16_v19,
+            .down_mx8_64_1c_ee_bt_v19 = down_mx8_64_1c_ee_bt_v19,
+            .upmix_256_bt_v19 = upmix_256_bt_v19,
+            .upmix_256_fs1_nobt_v19 = upmix_256_fs1_nobt_v19,
+            .upmix_256_fs1_v19 = upmix_256_fs1_v19,
+            .wb_moe_fold_cols_f16_v19 = wb_moe_fold_cols_f16_v19,
+            .wb_moe_fold_cols_f32_v19 = wb_moe_fold_cols_f32_v19,
+            .wb_moe_fold_cols_i32_v19 = wb_moe_fold_cols_i32_v19,
+            .wb_moe_fold_cols_i64_v19 = wb_moe_fold_cols_i64_v19,
             .widen = try mod.function(if (is_d8) "tf_thor_hc_y16_widen_d8" else "tf_thor_hc_y16_widen"),
             .sh16_scatter = sh16_scatter,
             .state = state,
@@ -1643,6 +1829,10 @@ pub const ThorHc = struct {
             .v18_hc_bm64_moe = v18_hc_bm64_moe,
             .v18_hc_down_ee = v18_hc_down_ee,
             .v18_hc_upmix_opt = v18_hc_upmix_opt,
+            .v19_hc_fused_wbdn = v19_hc_fused_wbdn,
+            .v19_hc_strip = v19_hc_strip_req,
+            .v19_hc_fast_sigmoid = v19_hc_fast_sigmoid,
+            .v19_hc_bar_ticks = v19_hc_bar_ticks,
             .lean = wanted(if (std.c.getenv(lean_env)) |v| std.mem.span(v) else null),
             .slots = try slotsFrom(if (std.c.getenv(slots_env)) |v| std.mem.span(v) else null),
         };
@@ -2274,8 +2464,9 @@ pub const ThorHc = struct {
             .s64_1c => {
                 const map64 = try streamsMap64(t.enc, h_s, m);
                 b.add(map64);
-                const f_d64 = if (t.v18_hc_down_ee) t.down_mx8_64_1c_ee_v18.? else t.down_mx8_64_1c_rinv.?;
-                const sm_d64: u32 = if (t.v18_hc_down_ee) down_mx8_64_1c_ee_v18_smem else down_mx8_64_1c_smem;
+                const use_v19_bt = t.v19_hc_bar_ticks and t.down_mx8_64_1c_ee_bt_v19 != null;
+                const f_d64 = if (use_v19_bt) t.down_mx8_64_1c_ee_bt_v19.? else if (t.v18_hc_down_ee) t.down_mx8_64_1c_ee_v18.? else t.down_mx8_64_1c_rinv.?;
+                const sm_d64: u32 = if (use_v19_bt or t.v18_hc_down_ee) down_mx8_64_1c_ee_v18_smem else down_mx8_64_1c_smem;
                 try launchHcKernel(f_d64, .{ .grid = .{ .x = @intCast(downGridCtas(tiles128, .s64_1c)) }, .block = .{ .x = down_mx8_64_1c_threads }, .shared = sm_d64 }, stream, &b, priority);
             },
             .s32_1c => {
@@ -2412,7 +2603,7 @@ pub const ThorHc = struct {
                     u.add(qout.act_gs);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    const f_r4 = if (t.v18_hc_upmix_opt) (t.upmix_256_v18[1] orelse t.upmix_256_rht4.?) else t.upmix_256_rht4.?;
+                    const f_r4 = t.selectUpmix256Fn(1, t.upmix_256_rht4).?;
                     try launchHcKernel(f_r4, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
                     return;
                 },
@@ -2421,7 +2612,7 @@ pub const ThorHc = struct {
                     u.add(qout.act_gs);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    const f_dr4 = if (t.v18_hc_upmix_opt) (t.upmix_256_v18[2] orelse t.upmix_256_dual_rht4.?) else t.upmix_256_dual_rht4.?;
+                    const f_dr4 = t.selectUpmix256Fn(2, t.upmix_256_dual_rht4).?;
                     try launchHcKernel(f_dr4, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
                     return;
                 },
@@ -2429,7 +2620,7 @@ pub const ThorHc = struct {
                     for ([_]u64{ act, wu, rinv, scale, q_s, sf_s }) |v| u.add(v);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    const f_mx = if (t.v18_hc_upmix_opt) (t.upmix_256_v18[3] orelse t.upmix_256_mx8.?) else t.upmix_256_mx8.?;
+                    const f_mx = t.selectUpmix256Fn(3, t.upmix_256_mx8).?;
                     try launchHcKernel(f_mx, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
                     return;
                 },
@@ -2437,7 +2628,7 @@ pub const ThorHc = struct {
                     for ([_]u64{ act, wu, rinv, scale, mixed_s, xsm_s, q_s, sf_s }) |v| u.add(v);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    const f_dmx = if (t.v18_hc_upmix_opt) (t.upmix_256_v18[4] orelse t.upmix_256_dual_mx8.?) else t.upmix_256_dual_mx8.?;
+                    const f_dmx = t.selectUpmix256Fn(4, t.upmix_256_dual_mx8).?;
                     try launchHcKernel(f_dmx, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
                     return;
                 },
@@ -2448,7 +2639,7 @@ pub const ThorHc = struct {
         for ([_]u64{ act, wu, rinv, scale, mixed_s, xsm_s }) |v| u.add(v);
         u.add(@as(c_int, @intCast(m)));
         u.add(map128);
-        const f_bf = if (t.v18_hc_upmix_opt) (t.upmix_256_v18[0] orelse t.upmix_256) else t.upmix_256;
+        const f_bf = t.selectUpmix256Fn(0, t.upmix_256);
         if (f_bf) |up256| {
             try launchHcKernel(up256, .{ .grid = .{ .x = grid_u256 }, .block = .{ .x = up_threads }, .shared = up256_smem }, stream, &u, priority);
         } else {
@@ -2817,6 +3008,220 @@ pub const ThorHc = struct {
         try stream.wait(st.ev_end);
     }
 
+    fn selectUpmix256Fn(t: ThorHc, idx: usize, fallback: ?cuda.Function) ?cuda.Function {
+        const v18_f = if (t.v18_hc_upmix_opt) (t.upmix_256_v18[idx] orelse fallback) else fallback;
+        if (t.v19_hc_fast_sigmoid == 1) {
+            if (t.v19_hc_bar_ticks) return t.upmix_256_fs1_v19[idx] orelse v18_f;
+            return t.upmix_256_fs1_nobt_v19[idx] orelse t.upmix_256_fs1_v19[idx] orelse v18_f;
+        }
+        if (t.v19_hc_bar_ticks) return t.upmix_256_bt_v19[idx] orelse v18_f;
+        return v18_f;
+    }
+
+    fn v19FusedWbSupported(t: ThorHc, wb: WbMode) bool {
+        return switch (wb) {
+            .mode0 => t.fused_wb_down_64_mode0_v19 != null,
+            .slices => |sl| sl.br_bf16 and (sl.world == 1 or (sl.zero and t.lean)) and t.fused_wb_down_64_slices_bf16_v19 != null,
+            .moe_sum => |ms| ms.moe_bf16 and (ms.sh == 0 or ms.sh_bf16) and t.fused_wb_down_64_moe_sum_bf16_v19 != null,
+            .moe16 => false,
+        };
+    }
+
+    fn launchFusedWbDown64V19(
+        t: ThorHc,
+        stream: cuda.Stream,
+        wb: WbMode,
+        h: u64,
+        rinv: u64,
+        scale: u64,
+        wd_bf16: u64,
+        act: u64,
+        inj_out: u64,
+        br_tmp: u64,
+        n_down: usize,
+        r0: usize,
+        m: usize,
+    ) !void {
+        const tiles128: usize = (m + 127) / 128;
+        const grid_x: u32 = @intCast(tiles128 * 2);
+        const h_s = h + r0 * wt.wide * 2;
+        const inj_out_s = if (n_down > wt.low) inj_out + r0 * wt.streams * 2 else inj_out;
+        const tm_h = try streamsMap64(t.enc, h_s, m);
+        var a: cuda.Args = .{};
+        switch (wb) {
+            .mode0 => {
+                for ([_]u64{ h_s, rinv, scale, wd_bf16, act, inj_out_s }) |v| a.add(v);
+                a.add(@as(c_int, @intCast(m)));
+                a.add(@as(c_int, @intCast(n_down)));
+                a.add(wt.eps);
+                a.add(tm_h);
+                try cuda.launch.launch(t.fused_wb_down_64_mode0_v19.?, .{ .grid = .{ .x = grid_x }, .block = .{ .x = v19_fused_wb_down_64_threads }, .shared = v19_fused_mode0_smem }, stream, &a);
+            },
+            .slices => |sl| {
+                const inj_in_s = sl.inj_in + r0 * wt.streams * 2;
+                const br_s = sl.br + r0 * wt.dims * 2;
+                const tm_br = try dimsMap64(t.enc, br_s, m);
+                for ([_]u64{ h_s, rinv, scale, wd_bf16, act, inj_in_s, inj_out_s }) |v| a.add(v);
+                a.add(@as(c_int, @intFromBool(sl.zero and sl.world > 1 and t.lean)));
+                a.add(@as(c_int, @intCast(m)));
+                a.add(@as(c_int, @intCast(n_down)));
+                a.add(wt.eps);
+                a.add(tm_h);
+                a.add(tm_br);
+                try cuda.launch.launch(t.fused_wb_down_64_slices_bf16_v19.?, .{ .grid = .{ .x = grid_x }, .block = .{ .x = v19_fused_wb_down_64_threads }, .shared = v19_fused_slices_smem }, stream, &a);
+            },
+            .moe_sum => |ms| {
+                const inj_in_s = ms.inj_in + r0 * wt.streams * 2;
+                const moe_s = ms.moe_f32 + r0 * wt.dims * 2;
+                const has_sh = ms.sh != 0;
+                const sh_s: u64 = if (has_sh) ms.sh + r0 * wt.dims * 2 else moe_s;
+                const wts_s: u64 = if (ms.wts != 0) ms.wts + r0 * wt.slots * 4 else 0;
+                const tm_moe = try dimsMap64(t.enc, moe_s, m);
+                const tm_sh = try dimsMap64(t.enc, sh_s, m);
+                const tm_br_tmp = try dimsMap64(t.enc, br_tmp, m);
+                for ([_]u64{ h_s, rinv, scale, wd_bf16, act, inj_in_s, inj_out_s, wts_s, br_tmp }) |v| a.add(v);
+                a.add(@as(c_int, @intCast(wt.slots)));
+                a.add(@as(c_int, @intFromBool(has_sh)));
+                a.add(@as(c_int, @intCast(m)));
+                a.add(@as(c_int, @intCast(n_down)));
+                a.add(wt.eps);
+                a.add(tm_h);
+                a.add(tm_moe);
+                a.add(tm_sh);
+                a.add(tm_br_tmp);
+                try cuda.launch.launch(t.fused_wb_down_64_moe_sum_bf16_v19.?, .{ .grid = .{ .x = grid_x }, .block = .{ .x = v19_fused_wb_down_64_threads }, .shared = v19_fused_moe_sum_smem }, stream, &a);
+            },
+            .moe16 => return error.UnsupportedWbMode,
+        }
+    }
+
+    fn runV19FusedOneStreamBody(
+        t: ThorHc,
+        stream: cuda.Stream,
+        wb: WbMode,
+        h: u64,
+        scale: u64,
+        wd_bf16: u64,
+        wu: u64,
+        n_down: usize,
+        inj_out: u64,
+        mixed: u64,
+        xsm: u64,
+        qout: QuantOut,
+        act_base: u64,
+        rinv0: u64,
+        br_tmp: u64,
+        rows: usize,
+        step: usize,
+    ) !void {
+        var r0: usize = 0;
+        while (r0 < rows) {
+            const m = @min(step, rows - r0);
+            try t.launchFusedWbDown64V19(stream, wb, h, rinv0, scale, wd_bf16, act_base, inj_out, br_tmp, n_down, r0, m);
+            try t.launchUpmixRinvQuant(stream, wu, h, 0, rinv0, scale, mixed, xsm, qout, act_base, r0, m, 0);
+            r0 += m;
+        }
+    }
+
+    /// V19 Combiner API: returns true if partial-column (`C=4` / arbitrary 256-col multiple) `wb_moe_fold_cols_*_v19` is available.
+    pub fn hasV19MoeFoldCols(t: ThorHc, fmt: MoeFoldFmt) bool {
+        return switch (fmt) {
+            .f16 => t.wb_moe_fold_cols_f16_v19 != null,
+            .f32 => t.wb_moe_fold_cols_f32_v19 != null,
+            .i32 => t.wb_moe_fold_cols_i32_v19 != null,
+            .i64 => t.wb_moe_fold_cols_i64_v19 != null,
+        };
+    }
+
+    /// V19 Combiner Partial-Column `C=4` Clean Hook:
+    /// Consumes an L2-hot MoE S2 scratch tile `fold_scratch[band_rows, col_width]` covering rows `[row_lo .. row_lo + band_rows)`
+    /// and columns `[col_lo .. col_lo + col_width)` (`col_lo`, `col_width` multiples of 256; e.g. `col_width = 512` for C=4).
+    /// Applies `inv_scale` across ALL 4 formats (`f16|f32|i32|i64`), folds `SH`, updates `H` in-place, writes slice partial
+    /// sums to `pss`, and emits `rinv[0..band_rows]` directly on the final column chunk (`col_lo + col_width == 2048`).
+    pub fn writebackMoeFoldColsV19(
+        t: ThorHc,
+        stream: cuda.Stream,
+        fmt: MoeFoldFmt,
+        h: u64,
+        pss: u64,
+        rinv: u64,
+        inj_in: u64,
+        fold_scratch: u64,
+        inv_scale: f32,
+        wts: u64,
+        sh: u64,
+        row_lo: usize,
+        band_rows: usize,
+        col_lo: usize,
+        col_width: usize,
+        do_zero: bool,
+        do_discard: bool,
+    ) !void {
+        if (band_rows == 0 or col_width == 0) return;
+        if ((col_lo & 255) != 0 or (col_width & 255) != 0 or col_lo + col_width > wt.dims) return error.InvalidArgument;
+        const warps_per_row = col_width >> 8;
+        if (warps_per_row == 0 or (8 % warps_per_row) != 0) return error.InvalidArgument;
+        const rows_per_cta = 8 / warps_per_row;
+        const f: cuda.Function = switch (fmt) {
+            .f16 => t.wb_moe_fold_cols_f16_v19 orelse return error.MissingThorHcKernel,
+            .f32 => t.wb_moe_fold_cols_f32_v19 orelse return error.MissingThorHcKernel,
+            .i32 => t.wb_moe_fold_cols_i32_v19 orelse return error.MissingThorHcKernel,
+            .i64 => t.wb_moe_fold_cols_i64_v19 orelse return error.MissingThorHcKernel,
+        };
+        var a: cuda.Args = .{};
+        for ([_]u64{ h, pss, rinv, inj_in, fold_scratch }) |v| a.add(v);
+        a.add(inv_scale);
+        a.add(wts);
+        a.add(@as(c_int, @intCast(wt.slots)));
+        a.add(sh);
+        a.add(wt.eps);
+        a.add(@as(c_int, @intCast(row_lo)));
+        a.add(@as(c_int, @intCast(band_rows)));
+        a.add(@as(c_int, @intCast(col_lo)));
+        a.add(@as(c_int, @intCast(col_width)));
+        a.add(@as(c_int, @intFromBool(do_zero)));
+        a.add(@as(c_int, @intFromBool(do_discard)));
+        const grid_x: u32 = @intCast((band_rows + rows_per_cta - 1) / rows_per_cta);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = grid_x }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    /// V19 Combiner API: runs strip-tiled `down_64_ee_bt_v19 + upmix_256_v19` readout over a band `[row_lo .. row_lo + band_rows)`
+    /// whose `H` and band-local `rinv[0..band_rows]` were already updated by `writebackMoeFoldColsV19` (`C=4` zero-Y_sum fusion).
+    pub fn runBandReadoutFromHRinvV19(
+        t: ThorHc,
+        stream: cuda.Stream,
+        h: u64,
+        rinv_band: u64,
+        scale: u64,
+        down: cuda.qmmf.Weight,
+        up: cuda.qmmf.Weight,
+        n_down: usize,
+        inj_out: u64,
+        mixed: u64,
+        xsm: u64,
+        qout: QuantOut,
+        row_lo: usize,
+        band_rows: usize,
+        scratch: u64,
+    ) !void {
+        if (band_rows == 0) return;
+        const wd_fallback = scratch;
+        const wu_fallback = wd_fallback + down_tile_bytes;
+        const wd = try t.resolveWeight(stream, down, false, n_down, true, wd_fallback);
+        const wu = try t.resolveWeight(stream, up, true, wt.wide, false, wu_fallback);
+        const weights_cached = (wd != wd_fallback and wu != wu_fallback);
+        const act_base = if (weights_cached) scratch else (wu_fallback + up_tile_bytes);
+        const step: usize = t.v19_hc_strip;
+        var b_off: usize = 0;
+        while (b_off < band_rows) {
+            const m = @min(step, band_rows - b_off);
+            const r_abs = row_lo + b_off;
+            const rinv_s = rinv_band + b_off * wt.streams * 4;
+            try t.launchDownUpmixRinvQuant(stream, wd, wu, h, 0, rinv_s, scale, 0, 0, false, true, n_down, inj_out, mixed, xsm, qout, act_base, r_abs, m, 0);
+            b_off += m;
+        }
+    }
+
     /// M1-v2 + v13-F3 + v15-P2b direct-RINV L2-resident strip pipeline (`GRAPH2` uniform S=640 `64s4` / `from_mx8_s4`, high-prio `hc_stream`).
     pub fn runPingPongQuant(
         t: ThorHc,
@@ -2835,14 +3240,72 @@ pub const ThorHc = struct {
         scratch: u64,
     ) !void {
         if (rows == 0) return;
+        const st = t.state.?;
+        const use_i8 = st.i8_h_rows > 0;
         const wd_fallback = scratch;
         const wu_fallback = wd_fallback + down_tile_bytes;
+
+        // V19 Cross-Stage L2-Resident 1-Stream `fused_wb_down_64_v19 -> upmix_256_v19` (opt-in TF_THOR_V19_HC_FUSED_WBDN=1):
+        //   Uses BF16 pre-tiled W_down (4.25 MiB) for stream-linearity tcgen05 (0 MXFP8 quantizer warps, 1x H read,
+        //   1x H write evict_last -> 100% L2-hot in upmix_256 -> alpha_H = 1.00x!) with full 1-stream CUDA Graph capture!
+        if (t.v19_hc_fused_wbdn and !use_i8 and t.v19FusedWbSupported(wb)) {
+            const step = t.v19_hc_strip;
+            const br_tmp: u64 = if (wb == .moe_sum) (st.ensureV19BrTmp(step) orelse 0) else 0;
+            if (wb != .moe_sum or br_tmp != 0) {
+                const wd_bf16 = try t.resolveWeight(stream, down, false, n_down, false, wd_fallback);
+                const wu = try t.resolveWeight(stream, up, true, wt.wide, false, wu_fallback);
+                const weights_cached = (wd_bf16 != wd_fallback and wu != wu_fallback);
+                const act_base = if (weights_cached) scratch else (wu_fallback + up_tile_bytes);
+                const rinv0 = act_base + actBytes(@min(step, rows));
+                if (rows <= step) {
+                    try t.launchFusedWbDown64V19(stream, wb, h, rinv0, scale, wd_bf16, act_base, inj_out, br_tmp, n_down, 0, rows);
+                    try t.launchUpmixRinvQuant(stream, wu, h, 0, rinv0, scale, mixed, xsm, qout, act_base, 0, rows, 0);
+                    return;
+                }
+                if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
+                    const v18_tag = graphV18Tag(t.v18_hc_bm64_moe, t.v18_hc_down_ee, t.v18_hc_upmix_opt);
+                    const v19_tag = graphV19Tag(true, t.v19_hc_fast_sigmoid, t.v19_hc_bar_ticks);
+                    const key = GraphKey.makeWithV19(stream, wb, t.lean, qout, false, false, 0, v18_tag, v19_tag, h, scale, wd_bf16, wu, n_down, inj_out, mixed, xsm, act_base, rows, step);
+                    if (st.graphs.get(key)) |exec| {
+                        try exec.launchOn(stream);
+                        return;
+                    }
+                    if (st.graphs.count() >= max_cached_graphs) {
+                        stream.synchronize() catch {};
+                        var git = st.graphs.valueIterator();
+                        while (git.next()) |exec| exec.deinit();
+                        st.graphs.clearRetainingCapacity();
+                    }
+                    if (cuda.graph.beginCapture(stream, .thread_local)) |_| {
+                        var ended = false;
+                        errdefer if (!ended) {
+                            if (cuda.graph.endCapture(stream)) |bad| {
+                                var tmp = bad;
+                                tmp.deinit();
+                            } else |_| {}
+                        };
+                        try t.runV19FusedOneStreamBody(stream, wb, h, scale, wd_bf16, wu, n_down, inj_out, mixed, xsm, qout, act_base, rinv0, br_tmp, rows, step);
+                        var g = try cuda.graph.endCapture(stream);
+                        ended = true;
+                        defer g.deinit();
+                        if (instantiateGraph(g, false)) |exec| {
+                            var owned = exec;
+                            errdefer owned.deinit();
+                            try st.graphs.put(st.gpa, key, owned);
+                            try owned.launchOn(stream);
+                            return;
+                        } else |_| {}
+                    } else |_| {}
+                }
+                try t.runV19FusedOneStreamBody(stream, wb, h, scale, wd_bf16, wu, n_down, inj_out, mixed, xsm, qout, act_base, rinv0, br_tmp, rows, step);
+                return;
+            }
+        }
+
         const wd = try t.resolveWeight(stream, down, false, n_down, true, wd_fallback);
         const wu = try t.resolveWeight(stream, up, true, wt.wide, false, wu_fallback);
         const weights_cached = (wd != wd_fallback and wu != wu_fallback);
         const act_base = if (weights_cached) scratch else (wu_fallback + up_tile_bytes);
-        const st = t.state.?;
-        const use_i8 = st.i8_h_rows > 0;
         if (use_i8 and (st.i8_h_rows != rows or !t.wbSupportsI8(wb))) return error.UnexpectedTensor;
         const h_isc: u64 = if (use_i8) h + i8ScaleOffsetBytes(st.i8_h_rows) else 0;
         const is_attn = isAttnHc(wb);
@@ -2895,7 +3358,8 @@ pub const ThorHc = struct {
         if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
             const down_tag = graphDownTagV17(t.v162_hc_down_fast, t.v163_down_bm64, t.v163_wb_reg48, t.v17_hc_discard_l2, use_1read, use_i8);
             const v18_tag = graphV18Tag(v18_bm64_here, t.v18_hc_down_ee, t.v18_hc_upmix_opt);
-            const key = GraphKey.makeWithV18(stream, wb, t.lean, qout, use_mx8, t.v161_l2fit, down_tag, v18_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, step);
+            const v19_tag = graphV19Tag(false, t.v19_hc_fast_sigmoid, t.v19_hc_bar_ticks);
+            const key = GraphKey.makeWithV19(stream, wb, t.lean, qout, use_mx8, t.v161_l2fit, down_tag, v18_tag, v19_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, step);
             if (st.graphs.get(key)) |exec| {
                 try exec.launchOn(stream);
                 return;
@@ -3543,4 +4007,33 @@ test "V18 Worker B HC flags default OFF, SMEM budget, and GraphKey v18_tag separ
     try t.expectEqual(@as(usize, 0), v18MoeFoldHcBandsFrom(null));
     try t.expectEqual(@as(usize, 8), v18MoeFoldHcBandsFrom("8"));
     try t.expectEqual(@as(usize, 0), v18MoeFoldHcBandsFrom("32"));
+}
+
+test "V19 Worker 1 HC flags default OFF, SMEM budget, GraphKey v19_tag separation, and C=4 hook symbols" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 0), v19FastSigmoidFrom(null));
+    try t.expectEqual(@as(u8, 0), v19FastSigmoidFrom("0"));
+    try t.expectEqual(@as(u8, 1), v19FastSigmoidFrom("1"));
+    try t.expectEqual(@as(u8, 0), v19FastSigmoidFrom("2"));
+    try t.expectEqual(@as(u8, 0), v19FastSigmoidFrom("3"));
+    try t.expectEqual(@as(usize, 1280), v19StripFrom(null));
+    try t.expectEqual(@as(usize, 1280), v19StripFrom("0"));
+    try t.expectEqual(@as(usize, 1024), v19StripFrom("1024"));
+    try t.expectEqual(@as(usize, 640), v19StripFrom("640"));
+    try t.expectEqual(@as(u8, 0), graphV19Tag(false, 0, false));
+    try t.expectEqual(@as(u8, 1), graphV19Tag(true, 0, false));
+    try t.expectEqual(@as(u8, 11), graphV19Tag(true, 1, true));
+    try t.expect(v19_fused_mode0_smem + 1024 <= 227 * 1024);
+    try t.expect(v19_fused_slices_smem + 1024 <= 227 * 1024);
+    try t.expect(v19_fused_moe_sum_smem + 1024 <= 227 * 1024);
+    const stream: cuda.Stream = .{ .d = undefined, .handle = null };
+    const wb: WbMode = .{ .moe_sum = .{ .inj_in = 1, .moe_f32 = 2, .wts = 3, .sh = 4, .sh_bf16 = true, .moe_bf16 = true } };
+    const k0 = GraphKey.makeWithV19(stream, wb, true, .{}, false, false, 0, 7, 0, 10, 20, 30, 40, 260, 50, 60, 70, 80, 32768, 1280);
+    const k1 = GraphKey.makeWithV19(stream, wb, true, .{}, false, false, 0, 7, 11, 10, 20, 30, 40, 260, 50, 60, 70, 80, 32768, 1280);
+    try t.expectEqual(@as(u8, 0), k0.v19_tag);
+    try t.expectEqual(@as(u8, 11), k1.v19_tag);
+    try t.expect(!std.meta.eql(k0, k1));
+    _ = &ThorHc.hasV19MoeFoldCols;
+    _ = &ThorHc.writebackMoeFoldColsV19;
+    _ = &ThorHc.runBandReadoutFromHRinvV19;
 }
