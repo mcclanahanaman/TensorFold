@@ -171,6 +171,17 @@ __device__ __forceinline__ void bar_wait(uint32_t b, uint32_t parity) {
         : "memory");
   } while (!ok);
 }
+// V19 Blackwell hardware-sleep mbarrier wait (PTX 8.0+ suspendTimeHint = 10M ns -> zero SMEM polling bank conflicts).
+__device__ __forceinline__ void bar_wait_timed(uint32_t b, uint32_t parity) {
+  uint32_t ok;
+  do {
+    asm volatile(
+        "{\n\t.reg .pred p;\n\tmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, 10000000;\n\tselp.u32 %0, 1, 0, p;\n\t}\n"
+        : "=r"(ok)
+        : "r"(b), "r"(parity)
+        : "memory");
+  } while (!ok);
+}
 __device__ __forceinline__ void bar_expect(uint32_t b, uint32_t bytes) {
   asm volatile("{\n\t.reg .b64 st;\n\tmbarrier.arrive.expect_tx.shared::cta.b64 st, [%0], %1;\n\t}\n" ::"r"(b), "r"(bytes)
                : "memory");
@@ -663,6 +674,18 @@ __device__ __forceinline__ void bulk_g2s_hint(uint32_t dst, const void* src, uin
 // -----------------------------------------------------------------------------
 #endif
 constexpr int STRIP_MAX_CHUNKS = 10;
+// V19 2D (G=4 head-groups x S=1280 rows) geometry: 4 K-heads + 8 V-heads per group, 3072 BF16 cols/row.
+constexpr int V19_G4_NK = 4;
+constexpr int V19_G4_NV = 8;
+constexpr int V19_G4_CG = 2 * V19_G4_NK * DK + V19_G4_NV * DV;   // 2048 conv channels/group
+constexpr int V19_G4_PW = V19_G4_CG + V19_G4_NV * DV;             // 3072 cols/row: [Q_g(512)|K_g(512)|V_g(1024)|Z_g(1024)]
+constexpr int V19_G4_MAX_SUB_CHUNKS = 20;                          // fits g63_sm[20] (80 B) inside S2_META (128 B)!
+// V19 2D (G=2 head-groups x S=256..768 rows) geometry: 8 K-heads + 16 V-heads per group, 6144 BF16 cols/row.
+constexpr int V19_G2_NK = 8;
+constexpr int V19_G2_NV = 16;
+constexpr int V19_G2_CG = 2 * V19_G2_NK * DK + V19_G2_NV * DV;   // 4096 conv channels/group
+constexpr int V19_G2_PW = V19_G2_CG + V19_G2_NV * DV;             // 6144 cols/row: [Q_g(1024)|K_g(1024)|V_g(2048)|Z_g(2048)]
+constexpr int V19_G2_MAX_SUB_CHUNKS = 12;                          // 12 * 16 * 80 KiB = 15.0 MiB/slot; fits g63_sm[20]!
 constexpr int S_B1 = 0;                                    // [-W ; Q~]: 128 x 128 fp16 (32,768 B)
 constexpr int S_VT = S_B1 + 128 * 128 * 2;                 // V^T:       128 x  64 fp16 (16,384 B)
 constexpr int S_TB = S_VT + 128 * 64 * 2;                  // T*diag(b):  64 x  64 fp16 ( 8,192 B)

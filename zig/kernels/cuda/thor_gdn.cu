@@ -2552,11 +2552,12 @@ __device__ __forceinline__ void back_rinv_32_v17(unsigned char* sm, float eps, i
   if (l16 < 4) rinv[8 * warp + 2 * l16 + sub_r] = rsqrt_(__fmaf_rn(ss_mine, 1.0f / (float)DV, eps));
 }
 
-template <bool DISCARD_P>
+template <bool DISCARD_P, int V19_GROUPS = 0>
 __device__ __forceinline__ void back_z_half_v17(const __nv_bfloat16* __restrict__ P, int r0, int n, int row_base,
                                                 int hv, int dv, uint4 (&z)[4], bool p_aligned128) {
   constexpr int NV_ = 32;
-  constexpr int C_ = Dim<NV_>::C, PW_ = Dim<NV_>::PW;
+  constexpr int C_ = (V19_GROUPS == 2) ? V19_G2_CG : ((V19_GROUPS == 4) ? V19_G4_CG : Dim<NV_>::C);
+  constexpr int PW_ = (V19_GROUPS == 2) ? V19_G2_PW : ((V19_GROUPS == 4) ? V19_G4_PW : Dim<NV_>::PW);
   const int g16 = dv & 15, rb = dv >> 4;
   const __nv_bfloat16* base = P + (size_t)r0 * PW_ + C_ + hv * DV + 8 * g16;
 #pragma unroll
@@ -3158,22 +3159,33 @@ __device__ __forceinline__ void tc_scan_strip_v17_body(
 }
 
 
-template <bool EMIT_MXFP8, bool DISCARD_STRIP>
+template <bool EMIT_MXFP8, bool DISCARD_STRIP, int V19_GROUPS = 0>
 __device__ __forceinline__ void tc_scan_strip_v18_body(
     const __nv_bfloat16* __restrict__ P, const float* state_in, float* state_out, int rows, int strip_c0,
     int strip_chunks, const __nv_bfloat16* __restrict__ norm_w, float eps, __nv_bfloat16* __restrict__ out,
     float* __restrict__ xs, uint8_t* __restrict__ out_mx8_q, uint8_t* __restrict__ out_mx8_sf,
     const unsigned char* __restrict__ strip_buf, const float* __restrict__ strip_g63,
-    int out_row_off = 0, int pad_total_rows = -1) {
+    int out_row_off = 0, int pad_total_rows = -1, int group_g = 0,
+    const __nv_bfloat16* __restrict__ conv_g_final = nullptr,
+    __nv_bfloat16* __restrict__ conv_dst_or_proj = nullptr, int conv_dst_stride = 0) {
+  constexpr bool G4_MODE = (V19_GROUPS > 0);
+  constexpr int GNK = (V19_GROUPS == 2) ? V19_G2_NK : V19_G4_NK;
+  constexpr int GNV = (V19_GROUPS == 2) ? V19_G2_NV : V19_G4_NV;
+  constexpr int GCG = (V19_GROUPS == 2) ? V19_G2_CG : V19_G4_CG;
+  constexpr int GPW = (V19_GROUPS == 2) ? V19_G2_PW : V19_G4_PW;
   constexpr int NV_ = 32;
-  constexpr int PW_ = Dim<NV_>::PW;
+  constexpr int PW_ = G4_MODE ? GPW : Dim<NV_>::PW;
   if (rows <= 0 || strip_chunks <= 0) return;
 
   extern __shared__ __align__(1024) unsigned char sm[];
-  const int hv = blockIdx.x, dv = threadIdx.x, warp = dv >> 5;
+  const int hv_loc = blockIdx.x;
+  const int hv = G4_MODE ? (GNV * group_g + hv_loc) : hv_loc;
+  const int hv_sb = G4_MODE ? hv_loc : hv;
+  const int dv = threadIdx.x, warp = dv >> 5;
   const uint64_t pol_last = l2_policy_evict_last();
   const uint64_t pol_first = l2_policy_evict_first();
-    const bool sb_aligned128 = ((reinterpret_cast<uintptr_t>(strip_buf) & 127u) == 0u);
+  const bool sb_aligned128 = ((reinterpret_cast<uintptr_t>(strip_buf) & 127u) == 0u);
+  const bool p_aligned128 = G4_MODE && ((reinterpret_cast<uintptr_t>(P) & 127u) == 0u);
 
   uint64_t* bars = reinterpret_cast<uint64_t*>(sm + S2_META);
   const uint32_t bar_g1_in = su32(&bars[0]), bar_g2_in = su32(&bars[1]);
@@ -3192,7 +3204,7 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;\n" ::"r"(su32(slot)) : "memory");
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\n" ::: "memory");
   }
-  if (dv < strip_chunks) g63_sm[dv] = __ldg(strip_g63 + (size_t)hv * strip_chunks + dv);
+  if (dv < strip_chunks) g63_sm[dv] = __ldg(strip_g63 + (size_t)hv_sb * strip_chunks + dv);
   tc_before();
   __syncthreads();
   tc_after();
@@ -3203,7 +3215,7 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
   const uint32_t tUHI = tD1;
 
   if (dv == 0) {
-    const unsigned char* slot0 = strip_buf + (size_t)hv * strip_chunks * S_SLOT_BYTES;
+    const unsigned char* slot0 = strip_buf + (size_t)hv_sb * strip_chunks * S_SLOT_BYTES;
     proxy_fence();
     bar_expect(bar_g1_in, S_G1_BYTES);
     bulk_g2s_hint(su32(sm + S2_B1), slot0, S_G1_BYTES, bar_g1_in, pol_first);
@@ -3249,7 +3261,7 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
   for (int c_local = 0; c_local < strip_chunks; ++c_local) {
     const int r0 = (strip_c0 + c_local) * CH;
     const int n = min(CH, rows - r0);
-    const unsigned char* cur_slot = strip_buf + ((size_t)hv * strip_chunks + c_local) * S_SLOT_BYTES;
+    const unsigned char* cur_slot = strip_buf + ((size_t)hv_sb * strip_chunks + c_local) * S_SLOT_BYTES;
 
     if (dv == 0) {
       proxy_fence();
@@ -3258,10 +3270,10 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
     }
 
     uint4 z_lo[4];
-    back_z_half_v17<false>(P, r0, n, 0, hv, dv, z_lo, false);
+    back_z_half_v17<G4_MODE, V19_GROUPS>(P, r0, n, 0, hv_sb, dv, z_lo, p_aligned128);
 
     const float gl = g63_sm[c_local];
-    bar_wait(bar_g1_in, p_g1_in);
+    if constexpr (G4_MODE) bar_wait_timed(bar_g1_in, p_g1_in); else bar_wait(bar_g1_in, p_g1_in);
     p_g1_in ^= 1u;
     tc_after();
 
@@ -3311,12 +3323,12 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
       }
     }
     st_wait();
-    bar_wait(g1_lo, p_lo);
+    if constexpr (G4_MODE) bar_wait_timed(g1_lo, p_lo); else bar_wait(g1_lo, p_lo);
     p_lo ^= 1u;
     tc_after();
 
     if (dv == 0 && c_local + 1 < strip_chunks) {
-      const unsigned char* next_slot = strip_buf + ((size_t)hv * strip_chunks + (c_local + 1)) * S_SLOT_BYTES;
+      const unsigned char* next_slot = strip_buf + ((size_t)hv_sb * strip_chunks + (c_local + 1)) * S_SLOT_BYTES;
       proxy_fence();
       bar_expect(bar_g1_in, S_G1_BYTES);
       bulk_g2s_hint(su32(sm + S2_B1), next_slot, S_G1_BYTES, bar_g1_in, pol_first);
@@ -3337,7 +3349,7 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
     tc_before();
     chain_bar();
 
-    bar_wait(bar_g2_in, p_g2_in);
+    if constexpr (G4_MODE) bar_wait_timed(bar_g2_in, p_g2_in); else bar_wait(bar_g2_in, p_g2_in);
     p_g2_in ^= 1u;
     tc_after();
 
@@ -3361,9 +3373,9 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
 
     uint4 z_nxt[4];
     const int n_halves = (n > 32) ? 2 : 1;
-    if (n_halves == 2) back_z_half_v17<false>(P, r0, n, 32, hv, dv, z_nxt, false);
+    if (n_halves == 2) back_z_half_v17<G4_MODE, V19_GROUPS>(P, r0, n, 32, hv_sb, dv, z_nxt, p_aligned128);
 
-    bar_wait(g2, p_g2);
+    if constexpr (G4_MODE) bar_wait_timed(g2, p_g2); else bar_wait(g2, p_g2);
     p_g2 ^= 1u;
     tc_after();
 #pragma unroll 1
@@ -3398,7 +3410,62 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
         for (int q = 0; q < 4; ++q) z_lo[q] = z_nxt[q];
       }
     }
+    if constexpr (G4_MODE) {
+      // Discard interior 3-row Q_g/K_g/V_g boundary lines between c_local and c_local+1 (already read by prep!).
+      if (p_aligned128 && c_local + 1 < strip_chunks && dv < 12) {
+        const int r_lim = rows - (TAPS - 1);
+        const int j_b = 61 + (dv >> 2);
+        const int r_abs = r0 + j_b;
+        const int line_k = dv & 3;
+        if (r_abs < r_lim) {
+          if (line_k < 2) {
+            v17c_l2_discard_128(P + (size_t)r_abs * PW_ + 2 * GNK * DK + hv_loc * DV + line_k * 64);
+          } else if ((hv_loc & 1) == 0) {
+            const int hk_l = hv_loc >> 1;
+            const int l2 = line_k - 2;
+            v17c_l2_discard_128(P + (size_t)r_abs * PW_ + hk_l * DK + l2 * 64);
+            v17c_l2_discard_128(P + (size_t)r_abs * PW_ + GNK * DK + hk_l * DK + l2 * 64);
+          }
+        }
+      }
+    }
     chain_bar();
+  }
+
+  if constexpr (G4_MODE) {
+    // On final sub-strip of P_tile: optionally copy final 3 causal conv rows -> in.conv or in.proj[n-3..n),
+    // and discard the final 3 rows of Q_g/K_g/V_g from P_tile so 100% of P_tile has 0 DRAM writeback!
+    if ((strip_c0 + strip_chunks) * CH >= rows) {
+      if (conv_g_final != nullptr && conv_dst_or_proj != nullptr && conv_dst_stride > 0 && dv < 48) {
+        const int t = dv >> 4;
+        const int d_off = (dv & 15) * 8;
+        const int v_loc = 2 * GNK * DK + hv_loc * DV + d_off;
+        const int v_glob = 2 * NK * DK + hv * DV + d_off;
+        st_cs_u4(conv_dst_or_proj + (size_t)t * conv_dst_stride + v_glob,
+                 ld_cs_u4(conv_g_final + (size_t)t * GCG + v_loc));
+        if ((hv_loc & 1) == 0) {
+          const int hk_l = hv_loc >> 1;
+          const int hk_g = GNK * group_g + hk_l;
+          st_cs_u4(conv_dst_or_proj + (size_t)t * conv_dst_stride + hk_g * DK + d_off,
+                   ld_cs_u4(conv_g_final + (size_t)t * GCG + hk_l * DK + d_off));
+          st_cs_u4(conv_dst_or_proj + (size_t)t * conv_dst_stride + NK * DK + hk_g * DK + d_off,
+                   ld_cs_u4(conv_g_final + (size_t)t * GCG + GNK * DK + hk_l * DK + d_off));
+        }
+      }
+      if (p_aligned128 && rows >= (TAPS - 1) && dv < 12) {
+        const int t = dv >> 2;
+        const int r_abs = rows - (TAPS - 1) + t;
+        const int line_k = dv & 3;
+        if (line_k < 2) {
+          v17c_l2_discard_128(P + (size_t)r_abs * PW_ + 2 * GNK * DK + hv_loc * DV + line_k * 64);
+        } else if ((hv_loc & 1) == 0) {
+          const int hk_l = hv_loc >> 1;
+          const int l2 = line_k - 2;
+          v17c_l2_discard_128(P + (size_t)r_abs * PW_ + hk_l * DK + l2 * 64);
+          v17c_l2_discard_128(P + (size_t)r_abs * PW_ + GNK * DK + hk_l * DK + l2 * 64);
+        }
+      }
+    }
   }
 
   if constexpr (EMIT_MXFP8) {
@@ -3565,6 +3632,78 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_thor_gdn_v18_strip_scan_
   tg::tc_scan_strip_v18_body<true, true>(P, state_in, state_out, rows, strip_c0, strip_chunks, norm_w, eps, nullptr,
                                          nullptr, out_mx8_q, out_mx8_sf, strip_buf, strip_g63, out_row_off,
                                          pad_total_rows);
+#else
+  __trap();
+#endif
+}
+
+
+// V19 Strike #2: 2D (G=4 head-groups x S=1,280 rows) L2-resident lossless GDN (`TF32_1TERM=false`, `+0.000` dNLL).
+// Prep: grid=(sub_chunks, 4), block=256, 4 CTAs/SM (80 CTAs = 1.000 exact wave @ sub_chunks=20), 0 B P/strip DRAM.
+extern "C" __global__ void __launch_bounds__(256, 4) tf_thor_gdn_v19_g4_prep(
+    const __nv_bfloat16* __restrict__ P_tile, const __nv_bfloat16* __restrict__ P_ab,
+    const __nv_bfloat16* __restrict__ cs_in, __nv_bfloat16* __restrict__ conv_g_out,
+    const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+    int group_g, int strip_r0, int strip_rows, int sub_c0, int sub_chunks, int ab_stride, int cs_is_global,
+    unsigned char* __restrict__ strip_buf, float* __restrict__ strip_g63) {
+#if TF_TG_TC
+  tg::wy_prep_strip_v18_body<false, 4>(P_tile, cs_in, cw, a_log, dt_bias, strip_rows, sub_c0, sub_chunks,
+                                       strip_buf, strip_g63, P_ab, conv_g_out, group_g, strip_r0, ab_stride,
+                                       cs_is_global);
+#else
+  __trap();
+#endif
+}
+
+// Scan (G=4): grid=(8, 1, 1), block=128, 2 CTAs/SM (= 4 SMs, leaving 16/20 SMs free for overlapped in_proj(g, s+1)!).
+// Timed hardware-sleep mbarriers + full P_tile & strip_buf discard.global.L2 + direct MXFP8 emission!
+extern "C" __global__ void __launch_bounds__(128, 2) tf_thor_gdn_v19_g4_scan_mx8(
+    const __nv_bfloat16* __restrict__ P_tile, const float* state_in, float* state_out, int group_g, int strip_r0,
+    int strip_rows, int sub_c0, int sub_chunks, const __nv_bfloat16* __restrict__ norm_w, float eps,
+    uint8_t* __restrict__ out_mx8_q, uint8_t* __restrict__ out_mx8_sf,
+    const unsigned char* __restrict__ strip_buf, const float* __restrict__ strip_g63, int pad_total_rows,
+    const __nv_bfloat16* __restrict__ conv_g_final, __nv_bfloat16* __restrict__ conv_dst_or_proj,
+    int conv_dst_stride) {
+#if TF_TG_TC
+  tg::tc_scan_strip_v18_body<true, true, 4>(P_tile, state_in, state_out, strip_rows, sub_c0, sub_chunks, norm_w,
+                                            eps, nullptr, nullptr, out_mx8_q, out_mx8_sf, strip_buf, strip_g63,
+                                            strip_r0, pad_total_rows, group_g, conv_g_final, conv_dst_or_proj,
+                                            conv_dst_stride);
+#else
+  __trap();
+#endif
+}
+
+// V19 Strike #2 (G=2): 2 head-groups (8 K-heads + 16 V-heads, PW=6144) â€” halves tc_scan critical path & X_in DRAM!
+// Prep (G=2): grid=(sub_chunks, 8), block=256, 4 CTAs/SM (80 CTAs = 1.000 exact wave @ S=640/10c; 64 CTAs @ S=512/8c).
+extern "C" __global__ void __launch_bounds__(256, 4) tf_thor_gdn_v19_g2_prep(
+    const __nv_bfloat16* __restrict__ P_tile, const __nv_bfloat16* __restrict__ P_ab,
+    const __nv_bfloat16* __restrict__ cs_in, __nv_bfloat16* __restrict__ conv_g_out,
+    const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+    int group_g, int strip_r0, int strip_rows, int sub_c0, int sub_chunks, int ab_stride, int cs_is_global,
+    unsigned char* __restrict__ strip_buf, float* __restrict__ strip_g63) {
+#if TF_TG_TC
+  tg::wy_prep_strip_v18_body<false, 2>(P_tile, cs_in, cw, a_log, dt_bias, strip_rows, sub_c0, sub_chunks,
+                                       strip_buf, strip_g63, P_ab, conv_g_out, group_g, strip_r0, ab_stride,
+                                       cs_is_global);
+#else
+  __trap();
+#endif
+}
+
+// Scan (G=2): grid=(16, 1, 1), block=128, 2 CTAs/SM (= 8 SMs, leaving 12/20 SMs free for overlapped in_proj+prep!).
+extern "C" __global__ void __launch_bounds__(128, 2) tf_thor_gdn_v19_g2_scan_mx8(
+    const __nv_bfloat16* __restrict__ P_tile, const float* state_in, float* state_out, int group_g, int strip_r0,
+    int strip_rows, int sub_c0, int sub_chunks, const __nv_bfloat16* __restrict__ norm_w, float eps,
+    uint8_t* __restrict__ out_mx8_q, uint8_t* __restrict__ out_mx8_sf,
+    const unsigned char* __restrict__ strip_buf, const float* __restrict__ strip_g63, int pad_total_rows,
+    const __nv_bfloat16* __restrict__ conv_g_final, __nv_bfloat16* __restrict__ conv_dst_or_proj,
+    int conv_dst_stride) {
+#if TF_TG_TC
+  tg::tc_scan_strip_v18_body<true, true, 2>(P_tile, state_in, state_out, strip_rows, sub_c0, sub_chunks, norm_w,
+                                            eps, nullptr, nullptr, out_mx8_q, out_mx8_sf, strip_buf, strip_g63,
+                                            strip_r0, pad_total_rows, group_g, conv_g_final, conv_dst_or_proj,
+                                            conv_dst_stride);
 #else
   __trap();
 #endif

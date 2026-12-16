@@ -1149,27 +1149,42 @@ __device__ __forceinline__ void wy_prep_strip_body(const __nv_bfloat16* __restri
   }
 }
 
-template <bool TF32_1TERM = false>
+template <bool TF32_1TERM = false, int V19_GROUPS = 0>
 __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __restrict__ P,
                                                    const __nv_bfloat16* __restrict__ cs,
                                                    const __nv_bfloat16* __restrict__ cw,
                                                    const float* __restrict__ a_log,
                                                    const float* __restrict__ dt_bias, int rows, int strip_c0,
                                                    int strip_chunks, unsigned char* __restrict__ strip_buf,
-                                                   float* __restrict__ strip_g63) {
+                                                   float* __restrict__ strip_g63,
+                                                   const __nv_bfloat16* __restrict__ P_ab = nullptr,
+                                                   __nv_bfloat16* __restrict__ conv_g_out = nullptr,
+                                                   int group_g = 0, int strip_r0 = 0, int ab_stride = 0,
+                                                   int cs_is_global = 1) {
+  constexpr bool G4_MODE = (V19_GROUPS > 0);
+  constexpr int GNK = (V19_GROUPS == 2) ? V19_G2_NK : V19_G4_NK;
+  constexpr int GNV = (V19_GROUPS == 2) ? V19_G2_NV : V19_G4_NV;
+  constexpr int CG_ = (V19_GROUPS == 2) ? V19_G2_CG : V19_G4_CG;
+  constexpr int GPW = (V19_GROUPS == 2) ? V19_G2_PW : V19_G4_PW;
   constexpr int NV_ = 32;
-  constexpr int C_ = Dim<NV_>::C, PW_ = Dim<NV_>::PW;
+  constexpr int C_ = Dim<NV_>::C;
+  constexpr int PW_ = G4_MODE ? GPW : Dim<NV_>::PW;
   extern __shared__ __align__(1024) unsigned char sm[];
 
-  const int c_local = blockIdx.x, hk = blockIdx.y;
-  const int hv0 = 2 * hk, hv1 = hv0 + 1;
+  const int c_local = blockIdx.x;
+  const int hk_loc = blockIdx.y;
+  const int hv_loc0 = 2 * hk_loc, hv_loc1 = hv_loc0 + 1;
+  const int hk = G4_MODE ? (GNK * group_g + hk_loc) : hk_loc;
+  const int hv0 = G4_MODE ? (GNV * group_g + hv_loc0) : hv_loc0;
+  const int hv1 = hv0 + 1;
   const int r0 = (strip_c0 + c_local) * CH;
   const int n = min(CH, rows - r0);
   if (n <= 0) return;
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   auto slot_dst = [&](int hd) -> unsigned char* {
-    return strip_buf + ((size_t)(hv0 + hd) * strip_chunks + c_local) * S_SLOT_BYTES;
+    const int hv_s = G4_MODE ? (hv_loc0 + hd) : (hv0 + hd);
+    return strip_buf + ((size_t)hv_s * strip_chunks + c_local) * S_SLOT_BYTES;
   };
   const uint64_t pol_last = l2_policy_evict_last();
 
@@ -1188,8 +1203,9 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
   if (tid < 64) {
     float l0 = 0.0f, b0 = 0.0f, l1 = 0.0f, b1 = 0.0f;
     if (tid < n) {
-      const unsigned short* pr =
-          reinterpret_cast<const unsigned short*>(P) + (size_t)(r0 + tid) * PW_ + C_ + NV_ * DV + hv0;
+      const unsigned short* pr = G4_MODE
+          ? (reinterpret_cast<const unsigned short*>(P_ab) + (size_t)(strip_r0 + r0 + tid) * ab_stride + hv0)
+          : (reinterpret_cast<const unsigned short*>(P) + (size_t)(r0 + tid) * PW_ + C_ + NV_ * DV + hv0);
       const uint32_t bb = __ldg(reinterpret_cast<const uint32_t*>(pr));        // b[hv0] (low), b[hv1] (high)
       const uint32_t aa = __ldg(reinterpret_cast<const uint32_t*>(pr + NV_));  // a[hv0] (low), a[hv1] (high)
       const float2 al2 = __ldg(reinterpret_cast<const float2*>(a_log + hv0));
@@ -1226,8 +1242,10 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
     sm_f(O_BG0)[tid] = b0 * fast_expf_(c0);
     sm_f(O_BG1)[tid] = b1 * fast_expf_(c1);
     if (tid == 63) {
-      st_l2_last_u32(strip_g63 + (size_t)hv0 * strip_chunks + c_local, __float_as_uint(expf(c0)), pol_last);
-      st_l2_last_u32(strip_g63 + (size_t)hv1 * strip_chunks + c_local, __float_as_uint(expf(c1)), pol_last);
+      const int hv_g0 = G4_MODE ? hv_loc0 : hv0;
+      const int hv_g1 = G4_MODE ? hv_loc1 : hv1;
+      st_l2_last_u32(strip_g63 + (size_t)hv_g0 * strip_chunks + c_local, __float_as_uint(expf(c0)), pol_last);
+      st_l2_last_u32(strip_g63 + (size_t)hv_g1 * strip_chunks + c_local, __float_as_uint(expf(c1)), pol_last);
     }
   }
 
@@ -1242,10 +1260,17 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
     return ld_cs_u32(P + (size_t)row_abs * PW_ + ch);
   };
 
-  auto load_conv_u2 = [&](int row_abs, int ch) -> uint2 {
+  auto load_conv_u2 = [&](int row_abs, int ch_loc, int ch_glob) -> uint2 {
     if (row_abs >= rows) return make_uint2(0u, 0u);
-    if (row_abs < 0) return ld_cs_u2(cs + (size_t)(row_abs + TAPS - 1) * C_ + ch);
-    return ld_cs_u2(P + (size_t)row_abs * PW_ + ch);
+    if (row_abs < 0) {
+      if constexpr (G4_MODE) {
+        return cs_is_global ? ld_cs_u2(cs + (size_t)(row_abs + TAPS - 1) * C_ + ch_glob)
+                            : ld_cs_u2(cs + (size_t)(row_abs + TAPS - 1) * CG_ + ch_loc);
+      } else {
+        return ld_cs_u2(cs + (size_t)(row_abs + TAPS - 1) * C_ + ch_glob);
+      }
+    }
+    return ld_cs_u2(P + (size_t)row_abs * PW_ + ch_loc);
   };
 
   // V18 Phase 2a: 4x-vectorized 8B ld_cs_u2 V0 & V1 conv4+SiLU -> FP16 VT (256B/warp coalesced, 0 B spills!).
@@ -1256,12 +1281,13 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
 #pragma unroll 1
     for (int hd = 0; hd < 2; ++hd) {
       const int hv = hv0 + hd;
-      const int ch0 = 2 * NK * DK + hv * DV + dv0;
+      const int ch_glob = 2 * NK * DK + hv * DV + dv0;
+      const int ch_loc = G4_MODE ? (2 * GNK * DK + (hv_loc0 + hd) * DV + dv0) : ch_glob;
       unsigned char* dst_vt = slot_dst(hd) + S_VT;
       uint32_t rx[11], ry[11];
       const bool fast_in = (r0 + j0 >= TAPS - 1) && (j0 + 8 <= n);
       if (fast_in) {
-        const uint2* pr = reinterpret_cast<const uint2*>(P + (size_t)(r0 + j0 - (TAPS - 1)) * PW_ + ch0);
+        const uint2* pr = reinterpret_cast<const uint2*>(P + (size_t)(r0 + j0 - (TAPS - 1)) * PW_ + ch_loc);
 #pragma unroll
         for (int k = 0; k < 11; ++k) {
           const uint2 u = ld_cs_u2(pr + (size_t)k * (PW_ / 4));
@@ -1272,13 +1298,13 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
 #pragma unroll
         for (int k = 0; k < 11; ++k) {
           const int rel = j0 + k - (TAPS - 1);
-          const uint2 u = (rel < n) ? load_conv_u2(r0 + rel, ch0) : make_uint2(0u, 0u);
+          const uint2 u = (rel < n) ? load_conv_u2(r0 + rel, ch_loc, ch_glob) : make_uint2(0u, 0u);
           rx[k] = u.x;
           ry[k] = u.y;
         }
       }
       auto emit_ch = [&](const uint32_t (&arr)[11], int c_off, bool is_hi) {
-        const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(cw + (ch0 + c_off) * TAPS));
+        const uint2 w2 = __ldg(reinterpret_cast<const uint2*>(cw + (ch_glob + c_off) * TAPS));
         const float w0 = blo(w2.x), w1 = bhi(w2.x), w2_ = blo(w2.y), w3 = bhi(w2.y);
         uint32_t out4[4];
 #pragma unroll
@@ -1312,10 +1338,11 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
     const int rw = warp & 3;
     const int j0 = 16 * rw;
     const int c4 = 4 * lane;
-    const int ch0 = isk * NK * DK + hk * DK + c4;
+    const int ch_glob = isk * NK * DK + hk * DK + c4;
+    const int ch_loc = G4_MODE ? (isk * GNK * DK + hk_loc * DK + c4) : ch_glob;
     unsigned char* qk_dst = sm + (isk ? S1_K : S1_Q);
     const bool fast_in = (r0 + j0 >= TAPS - 1) && (j0 + 16 <= n);
-    const uint2* pr = reinterpret_cast<const uint2*>(P + (size_t)(r0 + j0 - (TAPS - 1)) * PW_ + ch0);
+    const uint2* pr = reinterpret_cast<const uint2*>(P + (size_t)(r0 + j0 - (TAPS - 1)) * PW_ + ch_loc);
     uint32_t rx[11], ry[11];
     if (fast_in) {
 #pragma unroll
@@ -1328,7 +1355,7 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
 #pragma unroll
       for (int k = 0; k < 11; ++k) {
         const int rel = j0 + k - (TAPS - 1);
-        const uint2 u = (rel < n) ? load_conv_u2(r0 + rel, ch0) : make_uint2(0u, 0u);
+        const uint2 u = (rel < n) ? load_conv_u2(r0 + rel, ch_loc, ch_glob) : make_uint2(0u, 0u);
         rx[k] = u.x;
         ry[k] = u.y;
       }
@@ -1349,14 +1376,14 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
             const int rel = j0 + 8 + j;
-            const uint2 u = (rel < n) ? load_conv_u2(r0 + rel, ch0) : make_uint2(0u, 0u);
+            const uint2 u = (rel < n) ? load_conv_u2(r0 + rel, ch_loc, ch_glob) : make_uint2(0u, 0u);
             rx[3 + j] = u.x;
             ry[3 + j] = u.y;
           }
         }
       }
       {
-        const uint4 wa = __ldg(reinterpret_cast<const uint4*>(cw + ch0 * TAPS));
+        const uint4 wa = __ldg(reinterpret_cast<const uint4*>(cw + ch_glob * TAPS));
         const float w00 = blo(wa.x), w01 = bhi(wa.x), w02 = blo(wa.y), w03 = bhi(wa.y);
         const float w10 = blo(wa.z), w11 = bhi(wa.z), w12 = blo(wa.w), w13 = bhi(wa.w);
 #pragma unroll
@@ -1369,7 +1396,7 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
         }
       }
       {
-        const uint4 wb = __ldg(reinterpret_cast<const uint4*>(cw + (ch0 + 2) * TAPS));
+        const uint4 wb = __ldg(reinterpret_cast<const uint4*>(cw + (ch_glob + 2) * TAPS));
         const float w20 = blo(wb.x), w21 = bhi(wb.x), w22 = blo(wb.y), w23 = bhi(wb.y);
         const float w30 = blo(wb.z), w31 = bhi(wb.z), w32 = blo(wb.w), w33 = bhi(wb.w);
 #pragma unroll
@@ -1385,21 +1412,41 @@ __device__ __forceinline__ void wy_prep_strip_v18_body(const __nv_bfloat16* __re
   }
 
   __syncthreads();
-  if constexpr (false) {
-    // Discard strictly exclusive Q/K/V rows [r0 .. min(r0+60, rows-4)] owned solely by chunk c (zero cross-chunk race).
+  if constexpr (G4_MODE) {
+    // 1. Fused 3-row causal conv tail save: last chunk of P_tile writes [rows-3 .. rows-1] Q_g|K_g|V_g -> conv_g_out (12 KiB L2-hot).
+    if (conv_g_out != nullptr && (r0 + CH >= rows) && rows >= (TAPS - 1) && tid < 64) {
+      const int kind = tid >> 4;
+      const int d_off = (tid & 15) * 8;
+      const int ch_l = (kind == 0) ? (hk_loc * DK + d_off)
+                     : (kind == 1) ? (GNK * DK + hk_loc * DK + d_off)
+                     : (kind == 2) ? (2 * GNK * DK + hv_loc0 * DV + d_off)
+                                   : (2 * GNK * DK + hv_loc1 * DV + d_off);
+#pragma unroll
+      for (int t = 0; t < TAPS - 1; ++t) {
+        const uint4 v4 = ld_cs_u4(P + (size_t)(rows - (TAPS - 1) + t) * PW_ + ch_l);
+        st_l2_last_u4(conv_g_out + (size_t)t * CG_ + ch_l, v4, pol_last);
+      }
+    }
+    // 2. Discard strictly exclusive Q_g/K_g/V_g rows [r0 .. min(r0+61, rows-3)) plus prior sub-strip 3-row boundary (zero race).
     if ((reinterpret_cast<uintptr_t>(P) & 127u) == 0u) {
+      const int row_sub = tid >> 3, line_k = tid & 7;
+      const int col_off = (line_k < 2) ? (hk_loc * DK + line_k * 64)
+                        : (line_k < 4) ? (GNK * DK + hk_loc * DK + (line_k - 2) * 64)
+                        : (line_k < 6) ? (2 * GNK * DK + hv_loc0 * DV + (line_k - 4) * 64)
+                                       : (2 * GNK * DK + hv_loc1 * DV + (line_k - 6) * 64);
       const int r_end = min(r0 + 61, rows - (TAPS - 1));
       const int n_disc = r_end - r0;
       if (n_disc > 0) {
-        const int row_sub = tid >> 3, line_k = tid & 7;
-        const int col_off = (line_k < 2) ? (hk * DK + line_k * 64)
-                          : (line_k < 4) ? (NK * DK + hk * DK + (line_k - 2) * 64)
-                          : (line_k < 6) ? (2 * NK * DK + hv0 * DV + (line_k - 4) * 64)
-                                         : (2 * NK * DK + hv1 * DV + (line_k - 6) * 64);
 #pragma unroll
         for (int s = 0; s < 2; ++s) {
           const int j = row_sub + 32 * s;
           if (j < n_disc) v17c_l2_discard_128(P + (size_t)(r0 + j) * PW_ + col_off);
+        }
+      }
+      if (c_local == 0 && strip_c0 > 0 && row_sub < (TAPS - 1)) {
+        const int r_prev = r0 - (TAPS - 1) + row_sub;
+        if (r_prev >= 0 && r_prev < rows - (TAPS - 1)) {
+          v17c_l2_discard_128(P + (size_t)r_prev * PW_ + col_off);
         }
       }
     }
