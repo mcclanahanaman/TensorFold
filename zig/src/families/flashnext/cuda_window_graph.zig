@@ -94,6 +94,18 @@ pub fn v18SharedGraphSplitEnabled() bool {
 /// `cuGraphInstantiateWithFlags` churn while leaving pure solo C1/Voice streams untouched (`capture_after=1`).
 /// Default `0` = OFF (exact V17); value in `2..32` sets `capture_after` for drain-tail solo stragglers.
 pub const v18_drain_solo_capture_env = "TF_THOR_V18_DRAIN_SOLO_CAPTURE";
+/// V19.1: Include paged vs contiguous (`pg.pt != 0`) in `Key.shape` so mixed solo/drain transitions
+/// never trigger `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE` (error 910) + ~15 ms re-instantiation.
+pub const v191_key_shape_fix_env = "TF_THOR_V191_KEY_SHAPE_FIX";
+pub fn v191KeyShapeFixEnabledFor(v: ?[]const u8) bool {
+    const str = v orelse return false;
+    const t = std.mem.trim(u8, str, " \t\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+pub fn v191KeyShapeFixEnabled() bool {
+    const v = if (std.c.getenv(v191_key_shape_fix_env)) |p| std.mem.span(p) else null;
+    return v191KeyShapeFixEnabledFor(v);
+}
 
 pub fn v18DrainSoloCaptureFor(v: ?[]const u8) u8 {
     const s = v orelse return 0;
@@ -270,6 +282,14 @@ pub const Key = struct {
         }
         h.fixed(hooks.head_k);
         h.fixed(@intFromBool(s.part_zero));
+        if (v191KeyShapeFixEnabled()) {
+            const S = switch (@typeInfo(@TypeOf(seq))) {
+                .pointer => |p| p.child,
+                else => @TypeOf(seq),
+            };
+            const pg = if (@hasField(S, "pg")) seq.pg else seq.pg();
+            h.fixed(@intFromBool(pg.pt != 0));
+        }
         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };

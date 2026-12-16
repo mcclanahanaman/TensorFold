@@ -14,6 +14,9 @@ pub const v19_corpus_env = "TF_THOR_V19_SLOT_SAM_CORPUS";
 pub const v19_graft_min_env = "TF_THOR_V19_SAM_GRAFT_MIN_MATCH";
 pub const v19_min_ctx_env = "TF_THOR_V19_SLOT_SAM_MIN_CTX";
 pub const v19_bypass_run_env = "TF_THOR_V19_SLOT_SAM_BYPASS_RUN";
+pub const v191_sam_gate_env = "TF_THOR_V191_SAM_GATE";
+pub const v191_sam_min_prompt_env = "TF_THOR_V191_SAM_MIN_PROMPT";
+pub const v191_sam_min_max_new_env = "TF_THOR_V191_SAM_MIN_MAX_NEW";
 
 pub const default_corpus_path = "/home/brendanmcclanahan/thor-hf-cache/aldrise-qwen4-35b-sm121/q4_slot_sam_corpus_v4_clean.ssam3";
 
@@ -49,6 +52,64 @@ pub fn enabledFor(raw: ?[]const u8) bool {
 pub fn enabled() bool {
     const raw = if (std.c.getenv(v19_slot_sam_env)) |v| std.mem.span(v) else null;
     return enabledFor(raw);
+}
+
+var g_active_streams: std.atomic.Value(u32) = .init(0);
+
+pub fn setActiveStreams(n: usize) void {
+    const capped: u32 = @intCast(@min(n, std.math.maxInt(u32)));
+    g_active_streams.store(capped, .release);
+}
+
+pub fn activeStreams() u32 {
+    return g_active_streams.load(.acquire);
+}
+
+pub fn gateEnabledFor(raw: ?[]const u8) bool {
+    return enabledFor(raw);
+}
+
+pub fn gateEnabled() bool {
+    const raw = if (std.c.getenv(v191_sam_gate_env)) |v| std.mem.span(v) else null;
+    return gateEnabledFor(raw);
+}
+
+pub fn gateMinPrompt() usize {
+    if (std.c.getenv(v191_sam_min_prompt_env)) |v| {
+        const str = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        if (std.fmt.parseInt(usize, str, 10)) |n| return n else |_| {}
+    }
+    return 512;
+}
+
+pub fn gateMinMaxNew() usize {
+    if (std.c.getenv(v191_sam_min_max_new_env)) |v| {
+        const str = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        if (std.fmt.parseInt(usize, str, 10)) |n| return n else |_| {}
+    }
+    return 65;
+}
+
+/// V19.1 opt-in Slot-SAM gate (`TF_THOR_V191_SAM_GATE=1`, default OFF):
+/// Skips Slot-SAM v3 corpus/3-gram overhead when multi-stream (`active_streams > 1`),
+/// short voice/chat replies (`max_new <= 64`), or short prompts (`prompt_len < 512`).
+pub fn allowedForStreamEx(
+    gate_on: bool,
+    active_streams: u32,
+    prompt_len: usize,
+    max_new: usize,
+    min_prompt: usize,
+    min_max_new: usize,
+) bool {
+    if (!gate_on) return true;
+    if (active_streams > 1) return false;
+    if (max_new > 0 and max_new < min_max_new) return false;
+    if (prompt_len > 0 and prompt_len < min_prompt) return false;
+    return true;
+}
+
+pub fn allowedForStream(prompt_len: usize, max_new: usize) bool {
+    return allowedForStreamEx(gateEnabled(), activeStreams(), prompt_len, max_new, gateMinPrompt(), gateMinMaxNew());
 }
 
 pub fn graftMinMatch() i32 {
@@ -1010,4 +1071,26 @@ test "V19 Lever B: Slot-SAM v3 De-Bruijn identifier rebinding across renamed sco
     try t.expectEqual(@as(usize, 32), confirmedCopyRampWidth(0, false, 160));
     try t.expectEqual(@as(usize, 64), confirmedCopyRampWidth(1, false, 160));
     try t.expectEqual(@as(usize, 160), confirmedCopyRampWidth(2, false, 160));
+}
+
+test "V19.1 TF_THOR_V191_SAM_GATE policy preserves default OFF and gates multi-stream/voice/short prompts" {
+    const t = std.testing;
+    try t.expect(!gateEnabledFor(null));
+    try t.expect(!gateEnabledFor("0"));
+    try t.expect(gateEnabledFor("1"));
+    try t.expect(allowedForStreamEx(false, 32, 98, 48, 512, 65));
+    try t.expect(allowedForStreamEx(false, 64, 2400, 16, 512, 65));
+
+    try t.expect(!allowedForStreamEx(true, 2, 753, 512, 512, 65));
+    try t.expect(!allowedForStreamEx(true, 32, 753, 512, 512, 65));
+    try t.expect(!allowedForStreamEx(true, 1, 2438, 48, 512, 65));
+    try t.expect(!allowedForStreamEx(true, 1, 2438, 64, 512, 65));
+    try t.expect(!allowedForStreamEx(true, 1, 98, 384, 512, 65));
+    try t.expect(allowedForStreamEx(true, 1, 753, 512, 512, 65));
+    try t.expect(allowedForStreamEx(true, 0, 753, 512, 512, 65));
+
+    setActiveStreams(32);
+    try t.expectEqual(@as(u32, 32), activeStreams());
+    setActiveStreams(0);
+    try t.expectEqual(@as(u32, 0), activeStreams());
 }

@@ -633,7 +633,7 @@ pub fn queryGraftBranch(maybe_proposer: ?Proposer, history: []const u32, pending
             } else |_| {}
             if (ds.isInThink()) return &.{};
         }
-        if (slot_sam.enabled()) {
+        if (slot_sam.enabled() and slot_sam.allowedForStream(s.stream_prompt_len, s.stream_max_new)) {
             if (slot_sam.globalCorpus()) |corpus| {
                 if (s.slot_session == null) s.slot_session = .{};
                 if (s.slot_session) |*ss| {
@@ -658,10 +658,24 @@ pub fn syncStreamHints(maybe_proposer: ?Proposer, prompt_len: usize, think_open:
     const p = maybe_proposer orelse return;
     if (p.vtable == &SuffixLookup.vtable) {
         const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
+        s.stream_prompt_len = prompt_len;
         if (s.dual_sam) |*ds| ds.setStreamHints(prompt_len, think_open, think_end);
     } else if (p.vtable == &DualSam.vtable) {
         const ds: *DualSam = @ptrCast(@alignCast(p.ptr));
         ds.setStreamHints(prompt_len, think_open, think_end);
+    }
+}
+
+/// V19.1: Feed stream prompt_len and max_new budget into `SuffixLookup` for `TF_THOR_V191_SAM_GATE=1`.
+pub fn syncStreamLimits(maybe_proposer: ?Proposer, prompt_len: usize, max_new: usize) void {
+    const p = maybe_proposer orelse return;
+    if (p.vtable == &SuffixLookup.vtable) {
+        const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
+        s.stream_prompt_len = prompt_len;
+        s.stream_max_new = max_new;
+        if (s.dual_sam) |*ds| {
+            ds.enable_gram3 = slot_sam.enabled() and slot_sam.graftMinMatch() <= 3 and slot_sam.allowedForStream(prompt_len, max_new);
+        }
     }
 }
 
@@ -700,6 +714,8 @@ pub const SuffixLookup = struct {
     slot_session: ?slot_sam.Session = null,
     slot_hits: u64 = 0,
     slot_tokens: u64 = 0,
+    stream_prompt_len: usize = 0,
+    stream_max_new: usize = 0,
 
     pub fn init(gpa: Allocator, params: Params) !SuffixLookup {
         if (params.ngram < 1 or params.ngram > max_ngram) return error.BadNgram;
@@ -814,7 +830,7 @@ pub const SuffixLookup = struct {
             // V19 Lever B (opt-in `TF_THOR_V19_SLOT_SAM=1`, default OFF):
             // (1) Short-match 3-gram graft on drafted tails (`--sam-graft-min-match 3`),
             // (2) Universal `Slot-SAM v3` De-Bruijn structural copy (corpus + intra-request).
-            if (slot_sam.enabled() and s.params.min_match <= 64) {
+            if (slot_sam.enabled() and s.params.min_match <= 64 and slot_sam.allowedForStream(s.stream_prompt_len, s.stream_max_new)) {
                 const limit: usize = @min(@as(usize, @intCast(max_draft)), slot_sam.k_max_run);
                 var tmp_buf: [slot_sam.k_max_run]u32 = undefined;
                 if (tail.len > 0 and ds.enable_gram3) {
