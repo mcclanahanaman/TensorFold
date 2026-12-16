@@ -552,14 +552,15 @@ pub fn wantsMoeFusedSum(pass: anytype, world: usize, n: usize, pt: usize, l: cud
     const th = pass.k.thor_hc orelse return false;
     const t = pass.k.thor orelse return false;
     const v151_b1_on = if (@hasField(@TypeOf(t), "v151_dn_sum_b1_on")) t.v151_dn_sum_b1_on else false;
-    const v17_l2pair_on = wantsMoeFusedSumL2PairV17(pass) and n >= cuda.thor_experts.Thor.v161_l2sum_min_rows;
-    const v162_l2sum_det_on = !v17_l2pair_on and wantsMoeFusedSumL2Det(pass) and n >= cuda.thor_experts.Thor.v161_l2sum_min_rows;
-    const v161_l2sum_on = !v17_l2pair_on and !v162_l2sum_det_on and wantsMoeFusedSumL2(pass) and n >= cuda.thor_experts.Thor.v161_l2sum_min_rows;
+    const v18_s2det_on = wantsMoeFusedSumV18Det(pass) and n >= cuda.thor_experts.Thor.v161_l2sum_min_rows;
+    const v17_l2pair_on = !v18_s2det_on and wantsMoeFusedSumL2PairV17(pass) and n >= cuda.thor_experts.Thor.v161_l2sum_min_rows;
+    const v162_l2sum_det_on = !v18_s2det_on and !v17_l2pair_on and wantsMoeFusedSumL2Det(pass) and n >= cuda.thor_experts.Thor.v161_l2sum_min_rows;
+    const v161_l2sum_on = !v18_s2det_on and !v17_l2pair_on and !v162_l2sum_det_on and wantsMoeFusedSumL2(pass) and n >= cuda.thor_experts.Thor.v161_l2sum_min_rows;
     const v151_bf16_on = if (@hasField(@TypeOf(t), "v151_dn_sum_bf16_on"))
         (t.v151_dn_sum_bf16_on and t.hasW4A4SumBf16V151() and th.hasWbMoeSumBf16())
     else
         false;
-    const moe_bf16_on = v17_l2pair_on or v162_l2sum_det_on or v161_l2sum_on or v151_bf16_on;
+    const moe_bf16_on = v18_s2det_on or v17_l2pair_on or v162_l2sum_det_on or v161_l2sum_on or v151_bf16_on;
     const v15_env = if (std.c.getenv("TF_THOR_V15_MOE_DN_SUM")) |v| std.mem.span(v) else null;
     const v15_master = if (std.c.getenv("TF_THOR_V15")) |v| std.mem.span(v) else null;
     const v15_on = thor_hc.v13MasterFlag(v15_env, v15_master) or v151_b1_on or moe_bf16_on;
@@ -588,6 +589,17 @@ pub fn wantsMoeFusedSum(pass: anytype, world: usize, n: usize, pt: usize, l: cud
 /// (`TF_THOR_V162_L2SUM_DET=1`) is opted in and both its V16.2 kernels and `tf_thor_hc_wb_moe_sum_bf16*_d8` are loaded.
 /// True when V17 Zero-Y16 deterministic Q14.17 int32 L2-resident striped MoE S2 (`TF_THOR_V17_L2_MOE_PAIR=1`)
 /// is opted in and both its V17 kernels and `tf_thor_hc_wb_moe_sum_bf16*_d8` are loaded.
+/// True when V18 Track 1 100% deterministic W-resident-SMEM 128-bit vector L2-folded MoE S2
+/// (`TF_THOR_V18_MOE_S2_DET=1`) is opted in and both its V18 kernels and `tf_thor_hc_wb_moe_sum_bf16*_d8` are loaded.
+pub fn wantsMoeFusedSumV18Det(pass: anytype) bool {
+    if (!thor_hc.is_d8 or !isPrompt(pass)) return false;
+    if (!@hasField(@TypeOf(pass.k.*), "thor_hc") or !@hasField(@TypeOf(pass.k.*), "thor")) return false;
+    const th = pass.k.thor_hc orelse return false;
+    const t = pass.k.thor orelse return false;
+    if (!@hasField(@TypeOf(t), "v18_s2_det_on")) return false;
+    return t.v18_s2_det_on and t.hasW4A4S2DetV18() and th.hasWbMoeSumBf16();
+}
+
 pub fn wantsMoeFusedSumL2PairV17(pass: anytype) bool {
     if (!thor_hc.is_d8 or !isPrompt(pass)) return false;
     if (!@hasField(@TypeOf(pass.k.*), "thor_hc") or !@hasField(@TypeOf(pass.k.*), "thor")) return false;
@@ -620,7 +632,7 @@ pub fn wantsMoeFusedSumL2(pass: anytype) bool {
 /// Row-checked BF16 MoE-sum predicate: enforces `n >= Thor.v161_l2sum_min_rows` for both V16.2 L2SUM_DET and V16.1 L2SUM
 /// so smaller passes (`512 <= n < 2048`) never mismatch FP32 fused-sum vs BF16 L2-sum.
 pub fn wantsMoeFusedSumBf16For(pass: anytype, n: usize) bool {
-    if (n >= cuda.thor_experts.Thor.v161_l2sum_min_rows and (wantsMoeFusedSumL2PairV17(pass) or wantsMoeFusedSumL2Det(pass) or wantsMoeFusedSumL2(pass))) return true;
+    if (n >= cuda.thor_experts.Thor.v161_l2sum_min_rows and (wantsMoeFusedSumV18Det(pass) or wantsMoeFusedSumL2PairV17(pass) or wantsMoeFusedSumL2Det(pass) or wantsMoeFusedSumL2(pass))) return true;
     if (!thor_hc.is_d8 or !isPrompt(pass)) return false;
     if (!@hasField(@TypeOf(pass.k.*), "thor_hc") or !@hasField(@TypeOf(pass.k.*), "thor")) return false;
     const th = pass.k.thor_hc orelse return false;
@@ -637,7 +649,7 @@ pub fn wantsMoeFusedSumBf16(pass: anytype) bool {
 /// True when `cuda_moe_native.zig` may skip `cuMemsetD8Async(s.moe_f32, 0, n*dims*2)` because V16.2 `L2SUM_DET`'s
 /// `i64_tile_to_bf16_zero_v162` deterministically overwrites 100% of every `[n, dims]` BF16 element (saves 5.4 GB/40L!).
 pub fn skipsMoeFusedSumMemset(pass: anytype, n: usize) bool {
-    return n >= cuda.thor_experts.Thor.v161_l2sum_min_rows and (wantsMoeFusedSumL2PairV17(pass) or wantsMoeFusedSumL2Det(pass));
+    return n >= cuda.thor_experts.Thor.v161_l2sum_min_rows and (wantsMoeFusedSumV18Det(pass) or wantsMoeFusedSumL2PairV17(pass) or wantsMoeFusedSumL2Det(pass));
 }
 
 /// Whether routed NVFP4 down projection writes V_Y16 bf16 slots directly for writeback (prompt passes only).
@@ -679,7 +691,8 @@ pub fn wantsSharedDirectWith(pass: anytype, st: cuda.Stream, world: usize, n: us
     if (isPrompt(pass)) {
         const ok_lean = if (pass.k.thor_hc) |th| th.lean else (dims == 2048 and pass.k.thor_hc_lean and pass.tri.writebackOwned());
         const on_main = st.handle == pass.stream.handle;
-        const on_side = if (@import("cuda_shared_split.zig").v17AsyncDeferEnabled() and @hasField(@TypeOf(pass.s.*), "side"))
+        const ss = @import("cuda_shared_split.zig");
+        const on_side = if ((ss.v17AsyncDeferEnabled() or ss.v18SharedOverlapEnabled()) and @hasField(@TypeOf(pass.s.*), "side"))
             if (pass.s.side) |x| st.handle == x.stream.handle else false
         else
             false;

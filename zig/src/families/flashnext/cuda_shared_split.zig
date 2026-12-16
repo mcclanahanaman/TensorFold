@@ -19,6 +19,8 @@ pub const stitch_env = "TF_THOR_V15_SHARED_STITCH";
 pub const v16_unchunk_env = "TF_THOR_V16_SHARED_UNCHUNK";
 pub const v17_async_defer_env = "TF_THOR_V17_SHARED_ASYNC_DEFER";
 pub const v17_shared_strip_env = "TF_THOR_V17_SHARED_STRIP";
+pub const v18_shared_overlap_env = "TF_THOR_V18_SHARED_OVERLAP";
+pub const v18_shared_strip_env = "TF_THOR_V18_SHARED_STRIP";
 pub const default_strip_rows: usize = 4096;
 pub const min_strip_rows: usize = 1024;
 pub const max_fp4_scale_ratio: f32 = 4.0;
@@ -57,6 +59,17 @@ pub fn v17AsyncDeferEnabled() bool {
 /// Optional sub-toggle (`TF_THOR_V17_DEFER_FOLD=1` folds shared_out inside S2; default false because HC ping-pong already hides SH -> -16 ms).
 pub fn v17DeferFoldEnabled() bool {
     return stitchEnabledFrom(envSlice("TF_THOR_V17_DEFER_FOLD"));
+}
+
+/// V18 Track 3 opt-in L2-hot `aux_stream` Shared Expert overlap (`TF_THOR_V18_SHARED_OVERLAP=1`, default OFF):
+/// pairs `aux_stream` fork with L2-hot strip override (`TF_THOR_V18_SHARED_STRIP`, e.g. 12288/16384 w/ stitch)
+/// and skips wasted cold-DRAM `discard.global.L2` when `m * width * 4 > 24 MiB`.
+pub fn v18SharedOverlapEnabledFrom(v: ?[]const u8) bool {
+    return stitchEnabledFrom(v);
+}
+
+pub fn v18SharedOverlapEnabled() bool {
+    return v18SharedOverlapEnabledFrom(envSlice(v18_shared_overlap_env));
 }
 
 pub const PromptSide = struct {
@@ -463,7 +476,7 @@ fn runFusedSharedSwiGLUGu(
 /// `runFusedSharedSwiGLU` + L2 discard on dead gate/up -> `shared_down` BF16) concurrently with Routed MoE!
 /// Returns null when `TF_THOR_V17_SHARED_ASYNC_DEFER` is OFF or any safety precondition is unmet (exact V16.6 fallback).
 pub fn forkPrompt(self: anytype, native: *const mixed.Owned, n: usize) !?PromptSide {
-    if (!v17AsyncDeferEnabled()) return null;
+    if (!v17AsyncDeferEnabled() and !v18SharedOverlapEnabled()) return null;
     if (!@hasField(@TypeOf(self.*), "hooks") or !self.hooks.prompt) return null;
     if (native.split_shared or native.world != 1 or native.rank != 0) return null;
     if (native.shared[0].exl3 != null or native.shared[1].exl3 != null or native.shared[2].exl3 != null) return null;
@@ -479,8 +492,11 @@ pub fn forkPrompt(self: anytype, native: *const mixed.Owned, n: usize) !?PromptS
     const w1 = native.shared[1].native orelse return null;
     const w2 = native.shared[2].native orelse return null;
     const out_kind: cuda.qmmf.Out = if (sh_bf16) .bf16 else .f32;
+    const v18_strip = if (v18SharedOverlapEnabled()) envSlice(v18_shared_strip_env) else null;
     const v17_strip = envSlice(v17_shared_strip_env);
-    const strip = if (v17_strip != null)
+    const strip = if (v18_strip != null)
+        v16SharedStripRowsFrom(v18_strip, envSlice(strip_env), tl.f1_epiq_on, n)
+    else if (v17_strip != null)
         v16SharedStripRowsFrom(v17_strip, envSlice(strip_env), tl.f1_epiq_on, n)
     else
         v16SharedStripRowsFrom(envSlice(v16_unchunk_env), envSlice(strip_env), tl.f1_epiq_on, n);
@@ -543,8 +559,11 @@ fn runOnStream(self: anytype, st: cuda.Stream, native: *const mixed.Owned, n: us
                 const sh_bf16 = direct and thor_pass.wantsSharedBf16(self, st, native.world, n);
                 const out_kind: cuda.qmmf.Out = if (sh_bf16) .bf16 else .f32;
                 const out_stride: usize = dims * (if (sh_bf16) @as(usize, 2) else 4);
+                const v18_strip = if (v17_discard and v18SharedOverlapEnabled()) envSlice(v18_shared_strip_env) else null;
                 const v17_strip = if (v17_discard) envSlice(v17_shared_strip_env) else null;
-                const strip = if (v17_strip != null)
+                const strip = if (v18_strip != null)
+                    v16SharedStripRowsFrom(v18_strip, envSlice(strip_env), tl.f1_epiq_on, n)
+                else if (v17_strip != null)
                     v16SharedStripRowsFrom(v17_strip, envSlice(strip_env), tl.f1_epiq_on, n)
                 else
                     v16SharedStripRowsFrom(envSlice(v16_unchunk_env), envSlice(strip_env), tl.f1_epiq_on, n);
@@ -579,7 +598,7 @@ fn runOnStream(self: anytype, st: cuda.Stream, native: *const mixed.Owned, n: us
                                         try tl.runStrip(st, x_s, dims, m, w0, s.shared_gate, .bf16);
                                         try tl.runStrip(st, x_s, dims, m, w1, s.shared_up, .bf16);
                                         try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, m, width);
-                                    } else if (v17_discard) {
+                                    } else if (v17_discard and (!v18SharedOverlapEnabled() or m * width * 4 <= 24 << 20)) {
                                         if (self.k.thor) |*th| th.discardL2(st, s.shared_gate, m * width * 4) catch {};
                                     }
                                     try tl.runStrip(st, s.shared_act, width, m, w2, y_s, out_kind);
@@ -605,7 +624,7 @@ fn runOnStream(self: anytype, st: cuda.Stream, native: *const mixed.Owned, n: us
                         try tl.runStrip(st, x_s, dims, m, w1, s.shared_up, .bf16);
                         const fused_ok = try tl.runFusedSharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, m, width, w2, out_kind);
                         if (!fused_ok) try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, m, width);
-                        if (v17_discard) {
+                        if (v17_discard and (!v18SharedOverlapEnabled() or m * width * 4 <= 24 << 20)) {
                             if (self.k.thor) |*th| {
                                 th.discardL2(st, s.shared_gate, m * width * 2) catch {};
                                 th.discardL2(st, s.shared_up, m * width * 2) catch {};
@@ -780,4 +799,11 @@ test "V17 TF_THOR_V17_SHARED_ASYNC_DEFER strict default-OFF invariance" {
     try std.testing.expect(!v17AsyncDeferEnabledFrom("false"));
     try std.testing.expect(v17AsyncDeferEnabledFrom("1"));
     try std.testing.expect(v17AsyncDeferEnabledFrom("true"));
+}
+
+test "V18 shared L2-hot overlap opt-in default-OFF invariance" {
+    const t = std.testing;
+    try t.expect(!v18SharedOverlapEnabledFrom(null));
+    try t.expect(!v18SharedOverlapEnabledFrom("0"));
+    try t.expect(v18SharedOverlapEnabledFrom("1"));
 }

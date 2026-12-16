@@ -145,7 +145,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
                         const clear_bytes = n * dims * (if (moe_bf16) @as(usize, 2) else 4);
                         try self.stream.d.check(self.stream.d.api.cuMemsetD8Async(s.moe_f32, 0, clear_bytes, self.stream.handle), "cuMemsetD8Async");
                     }
-                    const fold_shared = use_v12 and moe_bf16 and thor_pass.wantsMoeFusedSumL2PairV17(self) and
+                    const fold_shared = use_v12 and moe_bf16 and (thor_pass.wantsMoeFusedSumV18Det(self) or thor_pass.wantsMoeFusedSumL2PairV17(self)) and
                         prompt_side != null and prompt_side.?.sh_bf16 and shared_split.v17DeferFoldEnabled();
                     if (fold_shared) {
                         try self.k.thor.?.runW4A4SumV12ModeFold(self.stream, s.mixed, view, plan, s.moe_act, s.wts, s.moe_f32, n, s.slots, items, skip, prequantized, moe_bf16, s.shared_out, prompt_side.?.side.join);
