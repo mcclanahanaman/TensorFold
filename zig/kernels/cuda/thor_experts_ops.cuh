@@ -55,6 +55,25 @@ __device__ __forceinline__ void bar_wait(uint32_t b, uint32_t parity) {
         : "memory");
   } while (!ok);
 }
+// V23 FAST DOWN explicit untimed spin-wait (NEVER alters 68c2036 bar_wait/bar_wait_t used by V22 DET kernels).
+__device__ __forceinline__ void bar_wait_spin_v23(uint32_t b, uint32_t parity) {
+  uint32_t ok;
+  do {
+    asm volatile(
+        "{\n\t.reg .pred p;\n\tmbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n\tselp.u32 %0, 1, 0, p;\n\t}\n"
+        : "=r"(ok)
+        : "r"(b), "r"(parity)
+        : "memory");
+  } while (!ok);
+}
+// V23 FAST DOWN single-lane hardware-elected untimed spin-wait (32x fewer SMEM mbarrier polls per warp).
+__device__ __forceinline__ void bar_wait_elect_spin_v23(uint32_t b, uint32_t parity) {
+  uint32_t is_leader;
+  asm volatile("{\n\t.reg .pred p;\n\telect.sync _|p, 0xffffffff;\n\tselp.u32 %0, 1, 0, p;\n\t}\n"
+               : "=r"(is_leader));
+  if (is_leader) bar_wait_spin_v23(b, parity);
+  __syncwarp();
+}
 __device__ __forceinline__ uint64_t evict_first() {
   uint64_t p;
   asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));

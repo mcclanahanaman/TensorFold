@@ -1231,6 +1231,230 @@ __device__ __forceinline__ void select_blk16_hybrid_bf16_impl(const uint16_t* __
                                                         groups + exact_idx);
     }
 }
+
+// V23 Target 5B (`TF_THOR_V23_PF_TOPK=<N>`, default OFF):
+// Opt-in prefill-only sparse block budget `pf_top` (aligned to multiple of 16 blocks, e.g. 384=1536k or 256=1024k)
+// on BLK16 body groups while ALWAYS preserving:
+//   1. A contiguous local causal recent window of `local_win_blks` blocks immediately before `complete` (default 32 blks = 128 toks)
+//   2. All intra-group causal blocks [complete .. comp_r-1] + tail_r
+//   3. Strictly ascending, duplicate-free block IDs with `spr[r] = 2` whenever `(top_prior & 15) == 12` (full V18/V23 union fast-path!)
+template <int THREADS, int KPT>
+__device__ __forceinline__ void select_blk16_bf16_v23_core(SelectSmem<THREADS / 32>& sm, const uint16_t* __restrict__ sc,
+                                                           const int* __restrict__ pos0, int* __restrict__ ids,
+                                                           int* __restrict__ nkr, int* __restrict__ spr, int nb, int idw,
+                                                           int top, int ratio, int rows, int pf_top,
+                                                           int local_win_blks) {
+    constexpr int SEG = 32 * KPT, TILE = THREADS * KPT;
+    static_assert(THREADS % 32 == 0, "whole warps");
+    int* const hist = sm.hist;
+    int* const wsum = sm.wsum;
+    int* const wa = sm.wa;
+    int* const we = sm.we;
+    int* const found = sm.found;
+    const int g = blockIdx.x, r0 = g * 16, nr = min(16, rows - r0);
+    if (nr <= 0) return;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int p0_val = __ldg(pos0);
+    const int complete = (p0_val + r0 + 1) / ratio;
+    const int eff_top = (pf_top > 0 && pf_top < top) ? pf_top : top;
+    if (complete <= eff_top) {
+        if (threadIdx.x < nr) {
+            const int r = r0 + threadIdx.x;
+            nkr[r] = p0_val + r + 1;
+            spr[r] = 0;
+        }
+        return;
+    }
+    const int top_prior = max(eff_top - 4, 1);
+    const int local_win = min(max(local_win_blks, 0), max(top_prior - 16, 0));
+    const int far_complete = complete - local_win;
+    const int top_far = top_prior - local_win;
+    const uint16_t* const row = sc + static_cast<long long>(g) * nb;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+    uint32_t key2[KPT / 2];
+    uint32_t cut = 0u;
+    int need = top_far;
+    bool all_nonneg = false;
+
+    if (far_complete <= TILE) {
+        const bool neg_seen = load_tile_bf16<KPT>(key2, row, w * SEG, far_complete, lane, aligned16);
+        clear_hist<THREADS, 256>(hist);
+        if (threadIdx.x == 0) {
+            found[2] = 1;
+            found[4] = 0;
+        }
+        all_nonneg = (__syncthreads_or(neg_seen) == 0);
+        if (all_nonneg) {
+            int zc = 0;
+#pragma unroll
+            for (int i = 0; i < KPT / 2; ++i) {
+                const uint32_t pair = key2[i];
+                const uint32_t k0 = pair & 0xFFFFu;
+                const uint32_t k1 = pair >> 16;
+                if (k0 == ZERO_KEY16) { ++zc; } else if (k0 != 0u) { atomicAdd(&hist[(k0 >> 7) & 0xFFu], 1); }
+                if (k1 == ZERO_KEY16) { ++zc; } else if (k1 != 0u) { atomicAdd(&hist[(k1 >> 7) & 0xFFu], 1); }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) zc += __shfl_xor_sync(FULL, zc, o);
+            if (lane == 0 && zc > 0) {
+                atomicAdd(&hist[0], zc);
+                atomicAdd(&found[4], zc);
+            }
+            __syncthreads();
+            find<THREADS, 256>(hist, wsum, found, need, w, lane);
+            const int d0 = found[0];
+            need = found[1];
+            const int cand0 = found[3];
+            const int z_tot = found[4];
+            cut = ZERO_KEY16 | (static_cast<uint32_t>(d0) << 7);
+            if (d0 == 0 && cand0 == z_tot) {
+                cut = ZERO_KEY16;
+            } else if (cand0 == 1) {
+                uint32_t single = 0u;
+                const uint32_t p0_pref = cut >> 7;
+#pragma unroll
+                for (int i = 0; i < KPT / 2; ++i) {
+                    const uint32_t pair = key2[i];
+                    const uint32_t k0 = pair & 0xFFFFu;
+                    const uint32_t k1 = pair >> 16;
+                    if ((k0 >> 7) == p0_pref) single = k0;
+                    if ((k1 >> 7) == p0_pref) single = k1;
+                }
+                single = __reduce_or_sync(FULL, single);
+                if (lane == 0) wa[w] = static_cast<int>(single);
+                __syncthreads();
+                uint32_t merged = 0u;
+                if (threadIdx.x == 0) {
+                    for (int ww = 0; ww < THREADS / 32; ++ww) merged |= static_cast<uint32_t>(wa[ww]);
+                    found[0] = static_cast<int>(merged);
+                }
+                __syncthreads();
+                cut = static_cast<uint32_t>(found[0]);
+                need = 1;
+            } else {
+                clear_hist<THREADS, 128>(hist);
+                __syncthreads();
+                const uint32_t p0_pref = cut >> 7;
+#pragma unroll
+                for (int i = 0; i < KPT / 2; ++i) {
+                    const uint32_t pair = key2[i];
+                    const uint32_t k0 = pair & 0xFFFFu;
+                    const uint32_t k1 = pair >> 16;
+                    if ((k0 >> 7) == p0_pref) atomicAdd(&hist[k0 & 0x7Fu], 1);
+                    if ((k1 >> 7) == p0_pref) atomicAdd(&hist[k1 & 0x7Fu], 1);
+                }
+                __syncthreads();
+                find<THREADS, 128>(hist, wsum, found, need, w, lane);
+                cut |= static_cast<uint32_t>(found[0]);
+                need = found[1];
+            }
+        } else {
+            uint32_t prefix = 0u;
+            step_generic_bf16<0, THREADS, KPT>(hist, wsum, found, key2, row, far_complete, prefix, need, w, lane, aligned16);
+            step_generic_bf16<1, THREADS, KPT>(hist, wsum, found, key2, row, far_complete, prefix, need, w, lane, aligned16);
+            cut = prefix;
+        }
+    } else {
+        if (threadIdx.x == 0) found[2] = (far_complete + TILE - 1) / TILE;
+        __syncthreads();
+        uint32_t prefix = 0u;
+        step_generic_bf16<0, THREADS, KPT>(hist, wsum, found, key2, row, far_complete, prefix, need, w, lane, aligned16);
+        step_generic_bf16<1, THREADS, KPT>(hist, wsum, found, key2, row, far_complete, prefix, need, w, lane, aligned16);
+        cut = prefix;
+    }
+
+    // Place top_far selected blocks into hist[0 .. top_far) in ascending order, then append local recent causal window [far_complete .. complete)!
+    const bool compact = idw < 0;
+    const int id_stride = compact ? -idw : idw;
+    const int tiles = found[2];
+    int eq_carry = 0, placed = 0;
+    for (int t = 0; t < tiles && placed < top_far; ++t) {
+        const int base = t * TILE + w * SEG;
+        if (tiles > 1) (void)load_tile_bf16<KPT>(key2, row, base, far_complete, lane, aligned16);
+        place_tile_bf16<THREADS, KPT>(hist, wa, we, key2, cut, need, base, far_complete, all_nonneg, true, compact,
+                                      nullptr, ratio, w, lane, eq_carry, placed);
+    }
+    for (int i = threadIdx.x; i < local_win; i += THREADS) {
+        hist[top_far + i] = far_complete + i;
+    }
+    __syncthreads();
+
+    const int br0 = blockIdx.x * 16;
+    const int bnr = min(16, rows - br0);
+    const int bp0 = __ldg(pos0);
+    for (int j = 0; j < bnr; ++j) {
+        const int r = br0 + j;
+        const int comp_r = (bp0 + r + 1) / ratio;
+        const int tail_r = (bp0 + r + 1) - ratio * comp_r;
+        const int extra = comp_r - complete;
+        int* const out = ids + static_cast<long long>(r) * id_stride;
+        if (compact) {
+            if (((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) && ((top_prior & 3) == 0)) {
+                const int n4 = top_prior >> 2;
+                for (int i = threadIdx.x; i < n4; i += THREADS) {
+                    *reinterpret_cast<int4*>(out + 4 * i) = *reinterpret_cast<const int4*>(hist + 4 * i);
+                }
+            } else {
+                for (int i = threadIdx.x; i < top_prior; i += THREADS) out[i] = hist[i];
+            }
+            if (threadIdx.x < extra) out[top_prior + threadIdx.x] = complete + threadIdx.x;
+            if (tail_r > 0 && threadIdx.x == 0) out[top_prior + extra] = comp_r;
+        } else if (ratio == 4 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
+            for (int p = threadIdx.x; p < top_prior; p += THREADS) {
+                const int b4 = hist[p] * 4;
+                *reinterpret_cast<int4*>(out + 4 * p) = make_int4(b4, b4 + 1, b4 + 2, b4 + 3);
+            }
+            if (threadIdx.x < extra) {
+                const int b4 = (complete + threadIdx.x) * 4;
+                *reinterpret_cast<int4*>(out + 4 * (top_prior + threadIdx.x)) = make_int4(b4, b4 + 1, b4 + 2, b4 + 3);
+            }
+            if (threadIdx.x < tail_r) out[(top_prior + extra) * 4 + threadIdx.x] = 4 * comp_r + threadIdx.x;
+        } else {
+            for (int p = threadIdx.x; p < top_prior; p += THREADS) {
+                const int b = hist[p];
+                for (int k = 0; k < ratio; ++k) out[p * ratio + k] = b * ratio + k;
+            }
+            if (threadIdx.x < extra) {
+                const int b = complete + threadIdx.x;
+                for (int k = 0; k < ratio; ++k) out[(top_prior + threadIdx.x) * ratio + k] = b * ratio + k;
+            }
+            if (threadIdx.x < tail_r) out[(top_prior + extra) * ratio + threadIdx.x] = ratio * comp_r + threadIdx.x;
+        }
+    }
+    if (threadIdx.x < bnr) {
+        const int r = br0 + threadIdx.x;
+        const int comp_r = (bp0 + r + 1) / ratio;
+        const int tail_r = (bp0 + r + 1) - ratio * comp_r;
+        const int extra = comp_r - complete;
+        nkr[r] = (top_prior + extra) * ratio + tail_r;
+        spr[r] = (compact && bnr == 16 && ratio == 4 && top_prior >= 12 && top_prior <= 508 && (top_prior & 15) == 12) ? 2 : 1;
+    }
+}
+
+template <int THREADS, int KPT>
+__device__ __forceinline__ void select_blk16_hybrid_v23_impl(const uint16_t* __restrict__ sc,
+                                                             const int* __restrict__ pos0, int* __restrict__ ids,
+                                                             int* __restrict__ nkr, int* __restrict__ spr, int nb,
+                                                             int idw, int top, int ratio, int rows,
+                                                             int exact_from_pos, int pf_top, int local_win_blks) {
+    __shared__ SelectSmem<THREADS / 32> sm;
+    const int groups = (rows + 15) >> 4;
+    const int p0_val = __ldg(pos0);
+    const int exact_r0 = v18_hybrid_exact_r0(p0_val, rows, exact_from_pos);
+    const int bid = static_cast<int>(blockIdx.x);
+    if (bid < groups) {
+        if (bid * 16 >= exact_r0) return;
+        select_blk16_bf16_v23_core<THREADS, KPT>(sm, sc, pos0, ids, nkr, spr, nb, idw, top, ratio, rows, pf_top,
+                                                 local_win_blks);
+    } else {
+        // Exact tail rows (NIAH / Hard-21 / reply window) ALWAYS keep full exact `top` (512 blocks = 2048 keys)!
+        const int exact_idx = bid - groups;
+        const int r = exact_r0 + exact_idx;
+        if (r >= rows) return;
+        select_row_bf16_core<THREADS, KPT, false, true>(sm, sc, pos0, ids, nkr, spr, nb, idw, top, ratio, r,
+                                                        groups + exact_idx);
+    }
+}
 }  // namespace thor_sel
 
 // V18 Hybrid Tail-Exact QSA_BLK16 select entries (`TF_THOR_V18_QSA_HYBRID=1` / `TF_THOR_V18_QSA_BLK16_TAIL_EXACT=N`, default OFF).
@@ -1266,6 +1490,23 @@ TF_THOR_SELECT_V22_BLK16_HYBRID(256, 16, 4)
 TF_THOR_SELECT_V22_BLK16_HYBRID(256, 32, 4)
 TF_THOR_SELECT_V22_BLK16_HYBRID(512, 32, 2)
 TF_THOR_SELECT_V22_BLK16_HYBRID(512, 64, 1)
+
+// V23 Target 5B: Opt-in prefill-only sparse block budget (`TF_THOR_V23_PF_TOPK`, default OFF) with local causal window preserved.
+#define TF_THOR_SELECT_V23_BLK16_HYBRID(T, K, MIN_B)                                                                   \
+    extern "C" __global__ void __launch_bounds__(T, MIN_B)                                                             \
+        tf_thor_select_v23_blk16_hybrid_##T##_##K(const uint16_t* __restrict__ sc, const int* __restrict__ pos0,       \
+                                                  int* __restrict__ ids, int* __restrict__ nkr,                        \
+                                                  int* __restrict__ spr, int nb, int idw, int top, int ratio,          \
+                                                  int rows, int exact_from_pos, int pf_top, int local_win_blks) {      \
+        thor_sel::select_blk16_hybrid_v23_impl<T, K>(sc, pos0, ids, nkr, spr, nb, idw, top, ratio, rows,               \
+                                                     exact_from_pos, pf_top, local_win_blks);                          \
+    }
+TF_THOR_SELECT_V23_BLK16_HYBRID(128, 8, 8)
+TF_THOR_SELECT_V23_BLK16_HYBRID(128, 16, 8)
+TF_THOR_SELECT_V23_BLK16_HYBRID(256, 16, 4)
+TF_THOR_SELECT_V23_BLK16_HYBRID(256, 32, 4)
+TF_THOR_SELECT_V23_BLK16_HYBRID(512, 32, 2)
+TF_THOR_SELECT_V23_BLK16_HYBRID(512, 64, 1)
 
 
 

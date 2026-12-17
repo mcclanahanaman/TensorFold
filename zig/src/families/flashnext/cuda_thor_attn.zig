@@ -54,6 +54,10 @@ pub const v22_attn_split_opt_env = "TF_THOR_V22_ATTN_SPLIT_OPT";
 /// 2 = Prep-only (lean v22_kv4_prep_strip_mxf8)
 /// 3 = Scores+Select-only (unified 64-row scores_v22 + warp-hist zero-dead-store select_v22)
 pub const v22_kv4_scores_opt_env = "TF_THOR_V22_KV4_SCORES_OPT";
+/// V23 opt-in lossless DET attention optimization (default OFF = 0):
+/// 1 = 672T BT=64 bit-exact deferred-b_or async overlap + 64ns bar_wait + lean bit-exact epilogue + L1 gate prefetch + coalesced X_SF
+/// 3 = 672T BT=64 bit-exact OPT=1 + deep 4-stage 5-group cp.async K/V prefetch + bar_wait_t64 (64ns) + GATE_GUARD=32
+pub const v23_attn_opt_env = "TF_THOR_V23_ATTN_OPT";
 pub const capability = 110;
 pub const symbol = "tf_thor_attn";
 pub const union_d8_symbol = "tf_thor_union_d8";
@@ -139,6 +143,14 @@ pub const split_merge_mxf8_v22_symbol = "tf_thor_attn_split_merge_mxf8_v22";
 pub const v22_prep_strip_mxf8_symbol = "tf_thor_v22_kv4_prep_strip_mxf8";
 pub const v22_prep_strip_mxf8_paged_symbol = "tf_thor_v22_kv4_prep_strip_mxf8_paged";
 pub const v22_scores_blk16_hybrid_symbol = "tf_thor_scores_v22_blk16_hybrid";
+pub const tc_d8_mxf8_hv_v23_opt1_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt1";
+pub const tc_d8_mxf8_hv_v23_opt1_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt1_split";
+pub const tc_d8_mxf8_hv_v23_opt1_epiq_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt1_epiq";
+pub const tc_d8_mxf8_hv_v23_opt1_epiq_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt1_epiq_split";
+pub const tc_d8_mxf8_hv_v23_opt3_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt3";
+pub const tc_d8_mxf8_hv_v23_opt3_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt3_split";
+pub const tc_d8_mxf8_hv_v23_opt3_epiq_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt3_epiq";
+pub const tc_d8_mxf8_hv_v23_opt3_epiq_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v23_opt3_epiq_split";
 pub const threads: u32 = 128;
 
 /// thor_attn::smem_bytes: 4 warps' key slots (16 rows of 528 bytes) and value slots (64 rows of 144 bytes), the 16 x 72
@@ -304,6 +316,42 @@ pub fn v22Kv4ScoresOptFrom(v: ?[]const u8) u8 {
     if (std.mem.eql(u8, trimmed, "2")) return 2;
     if (std.mem.eql(u8, trimmed, "3")) return 3;
     return 0;
+}
+
+/// Parse `TF_THOR_V23_ATTN_OPT` (`0`=OFF default bit-exact V22-Final, `1`=BT=64 async+epilogue,
+/// `3`=BT=64 deep 4-stage prefetch + bar_wait_t64 + GATE_GUARD=32).
+pub fn v23AttnOptFrom(v: ?[]const u8) u8 {
+    const raw = v orelse return 0;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false") or std.ascii.eqlIgnoreCase(trimmed, "off")) return 0;
+    if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "opt1")) return 1;
+    if (std.mem.eql(u8, trimmed, "3") or std.ascii.eqlIgnoreCase(trimmed, "opt3") or std.ascii.eqlIgnoreCase(trimmed, "deep") or std.ascii.eqlIgnoreCase(trimmed, "deep64")) return 3;
+    return 0;
+}
+
+pub const V23Bt64Symbols = struct {
+    fwd: [:0]const u8,
+    split: [:0]const u8,
+    epiq: [:0]const u8,
+    epiq_split: [:0]const u8,
+};
+
+pub fn v23Bt64Symbols(mode: u8) ?V23Bt64Symbols {
+    return switch (mode) {
+        1 => .{
+            .fwd = tc_d8_mxf8_hv_v23_opt1_symbol,
+            .split = tc_d8_mxf8_hv_v23_opt1_split_symbol,
+            .epiq = tc_d8_mxf8_hv_v23_opt1_epiq_symbol,
+            .epiq_split = tc_d8_mxf8_hv_v23_opt1_epiq_split_symbol,
+        },
+        3 => .{
+            .fwd = tc_d8_mxf8_hv_v23_opt3_symbol,
+            .split = tc_d8_mxf8_hv_v23_opt3_split_symbol,
+            .epiq = tc_d8_mxf8_hv_v23_opt3_epiq_symbol,
+            .epiq_split = tc_d8_mxf8_hv_v23_opt3_epiq_split_symbol,
+        },
+        else => null,
+    };
 }
 
 /// Wave-aligned block chunk for `tf_thor_scores_v22_blk16_hybrid` (64 rows/CTA, 1 CTA/SM -> 20 CTAs/wave on Thor).
@@ -922,6 +970,11 @@ pub const ThorAttn = struct {
     v22_prep_strip_mxf8_fn: ?cuda.Function = null,
     v22_prep_strip_mxf8_paged_fn: ?cuda.Function = null,
     v22_scores_blk16_hybrid_fn: ?cuda.Function = null,
+    v23_attn_opt: u8 = 0,
+    tc_fwd_mxf8_hv_v23_opt1: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v23_opt1_split: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v23_opt1_epiq: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v23_opt1_epiq_split: ?cuda.Function = null,
 
     /// The kernel on compute capability 11.0 unless TF_THOR_ATTN=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorAttn {
@@ -969,6 +1022,7 @@ pub const ThorAttn = struct {
             v22_prep_strip_mxf8_paged_fn = mod.function(v22_prep_strip_mxf8_paged_symbol) catch null;
         }
         const v19_attn_tma_bt128 = thor_scores.v17FusedTopkWanted(envSlice(v19_attn_tma_bt128_env));
+        const v23_attn_opt = v23AttnOptFrom(envSlice(v23_attn_opt_env));
         var tma_encode: ?Encode = null;
         if (v19_attn_tma_bt128 or v22_kv4_scores_opt == 1 or v22_kv4_scores_opt == 3) {
             var lib = d.lib;
@@ -992,6 +1046,10 @@ pub const ThorAttn = struct {
         var tc_fwd_v19_tma_bt128_split: ?cuda.Function = null;
         var tc_fwd_v19_tma_bt128_epiq: ?cuda.Function = null;
         var tc_fwd_v19_tma_bt128_epiq_split: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v23_opt1: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v23_opt1_split: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v23_opt1_epiq: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v23_opt1_epiq_split: ?cuda.Function = null;
         var tc_union: ?cuda.Function = null;
         var tc_union_dyn: ?cuda.Function = null;
         var tc_union_v18_blk16: ?cuda.Function = null;
@@ -1225,7 +1283,7 @@ pub const ThorAttn = struct {
                         fn16es.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
                         tc_fwd_mxf8_hv_v16_nobar_epiq_split = fn16es;
                     } else |_| {}
-                    if (v18_attn_blk16_fast or v19_attn_tma_bt128) {
+                    if (v18_attn_blk16_fast or v19_attn_tma_bt128 or v23_attn_opt != 0) {
                         if (mod.function(tc_union_v18_blk16_symbol)) |uf18| {
                             uf18.allowDynamicShared(tc_union_smem) catch {};
                             tc_union_v18_blk16 = uf18;
@@ -1285,6 +1343,24 @@ pub const ThorAttn = struct {
                         if (mod.function(tc_d8_v19_tma_bt128_epiq_split_symbol)) |f19es| {
                             f19es.allowDynamicShared(tc_fwd_v19_bt128_smem) catch {};
                             tc_fwd_v19_tma_bt128_epiq_split = f19es;
+                        } else |_| {}
+                    }
+                    if (v23Bt64Symbols(v23_attn_opt)) |s23| {
+                        if (mod.function(s23.fwd)) |f23| {
+                            f23.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                            tc_fwd_mxf8_hv_v23_opt1 = f23;
+                        } else |_| {}
+                        if (mod.function(s23.split)) |f23s| {
+                            f23s.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                            tc_fwd_mxf8_hv_v23_opt1_split = f23s;
+                        } else |_| {}
+                        if (mod.function(s23.epiq)) |f23e| {
+                            f23e.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                            tc_fwd_mxf8_hv_v23_opt1_epiq = f23e;
+                        } else |_| {}
+                        if (mod.function(s23.epiq_split)) |f23es| {
+                            f23es.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                            tc_fwd_mxf8_hv_v23_opt1_epiq_split = f23es;
                         } else |_| {}
                     }
                     split_merge = mod.function(split_merge_symbol) catch null;
@@ -1440,6 +1516,11 @@ pub const ThorAttn = struct {
             .v22_prep_strip_mxf8_fn = v22_prep_strip_mxf8_fn,
             .v22_prep_strip_mxf8_paged_fn = v22_prep_strip_mxf8_paged_fn,
             .v22_scores_blk16_hybrid_fn = v22_scores_blk16_hybrid_fn,
+            .v23_attn_opt = v23_attn_opt,
+            .tc_fwd_mxf8_hv_v23_opt1 = tc_fwd_mxf8_hv_v23_opt1,
+            .tc_fwd_mxf8_hv_v23_opt1_split = tc_fwd_mxf8_hv_v23_opt1_split,
+            .tc_fwd_mxf8_hv_v23_opt1_epiq = tc_fwd_mxf8_hv_v23_opt1_epiq,
+            .tc_fwd_mxf8_hv_v23_opt1_epiq_split = tc_fwd_mxf8_hv_v23_opt1_epiq_split,
         };
     }
 
@@ -2235,12 +2316,13 @@ pub const ThorAttn = struct {
                         }
                         recordDequantDone(st, kc, vc, pg.pt, kv, pos, lim, rng.used_direct, rng.t1);
 
-                        // Select V19 TMA BT=128 -> V18 BLK16-Direct Fast -> V17 (mode=1/2) -> V15 GR=8 -> V16 NOBAR -> V15 Fast PV -> V14.
+                        // Select V23 OPT=1/3 (672T BT=64 bit-exact) -> V19 TMA BT=128 -> V18 BLK16-Direct Fast -> V17 -> V15 GR=8 -> V16 NOBAR -> V15 Fast PV -> V14.
                         const use_gr8_v17 = t.v17_dsa_2cta_mode == 2 and t.tc_union_gr8_dyn != null and t.tc_fwd_mxf8_hv_gr8_v17 != null;
                         const use_gr8_v15 = !use_gr8_v17 and t.v15_dsa_gr8 and t.tc_union_gr8_dyn != null and t.tc_fwd_mxf8_hv_gr8 != null;
                         const use_gr8 = use_gr8_v17 or use_gr8_v15;
-                        const use_v19_tma_bt128 = !use_gr8 and t.v19_attn_tma_bt128 and t.tma_encode != null and t.tc_fwd_v19_tma_bt128 != null;
-                        const use_v18_blk16_fast = !use_gr8 and !use_v19_tma_bt128 and t.v18_attn_blk16_fast and t.tc_union_v18_blk16 != null and t.tc_fwd_mxf8_hv_v18_blk16 != null;
+                        const use_v23_opt1 = !use_gr8 and v23Bt64Symbols(t.v23_attn_opt) != null and t.tc_fwd_mxf8_hv_v23_opt1 != null;
+                        const use_v19_tma_bt128 = !use_gr8 and !use_v23_opt1 and t.v19_attn_tma_bt128 and t.tma_encode != null and t.tc_fwd_v19_tma_bt128 != null;
+                        const use_v18_blk16_fast = !use_gr8 and !use_v23_opt1 and !use_v19_tma_bt128 and t.v18_attn_blk16_fast and t.tc_union_v18_blk16 != null and t.tc_fwd_mxf8_hv_v18_blk16 != null;
                         const use_v22_blk16 = use_v18_blk16_fast and (t.v22_attn_split_opt >= 1 and t.v22_attn_split_opt <= 3) and t.tc_fwd_mxf8_hv_v22_blk16 != null;
                         const use_v22_merge = use_v22_blk16 and t.split_merge_v22 != null and t.split_merge_mxf8_v22 != null;
                         if (q_row_off == 0) st.snake_flip = false;
@@ -2249,17 +2331,17 @@ pub const ThorAttn = struct {
                             st.snake_flip = !st.snake_flip;
                         };
                         const tok_stride_arg: c_int = if (flip_hk) -@as(c_int, @intCast(tok_stride)) else @as(c_int, @intCast(tok_stride));
-                        const use_v17_opt = !use_gr8 and !use_v19_tma_bt128 and !use_v18_blk16_fast and t.v17_dsa_2cta_mode == 1 and t.tc_fwd_mxf8_hv_v17_opt != null;
-                        const use_v16_nobar = !use_gr8 and !use_v19_tma_bt128 and !use_v18_blk16_fast and !use_v17_opt and t.v16_dsa_nobar and t.tc_fwd_mxf8_hv_v16_nobar != null;
-                        const use_fast = !use_gr8 and !use_v19_tma_bt128 and !use_v18_blk16_fast and !use_v17_opt and !use_v16_nobar and t.v15_dsa_fast_pv and t.tc_fwd_mxf8_hv_fast != null;
+                        const use_v17_opt = !use_gr8 and !use_v23_opt1 and !use_v19_tma_bt128 and !use_v18_blk16_fast and t.v17_dsa_2cta_mode == 1 and t.tc_fwd_mxf8_hv_v17_opt != null;
+                        const use_v16_nobar = !use_gr8 and !use_v23_opt1 and !use_v19_tma_bt128 and !use_v18_blk16_fast and !use_v17_opt and t.v16_dsa_nobar and t.tc_fwd_mxf8_hv_v16_nobar != null;
+                        const use_fast = !use_gr8 and !use_v23_opt1 and !use_v19_tma_bt128 and !use_v18_blk16_fast and !use_v17_opt and !use_v16_nobar and t.v15_dsa_fast_pv and t.tc_fwd_mxf8_hv_fast != null;
                         const hv_g: usize = if (use_gr8) (rows + tc_gr8 - 1) / tc_gr8 else g;
                         const hv_threads: u32 = if (use_gr8_v17) tc_fwd_mxf8_hv_gr8_v17_threads else if (use_gr8_v15) tc_fwd_mxf8_hv_gr8_threads else if (use_v19_tma_bt128) tc_fwd_v19_bt128_threads else tc_fwd_mxf8_hv_threads;
                         const hv_smem: u32 = if (use_gr8_v17) tc_fwd_mxf8_hv_gr8_v17_smem else if (use_gr8_v15) tc_fwd_mxf8_hv_gr8_smem else if (use_v19_tma_bt128) tc_fwd_v19_bt128_smem else tc_fwd_mxf8_hv_smem;
                         const hv_merge_threads: u32 = if (use_gr8) 128 else 256;
-                        const hv_fwd: cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17.? else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8.? else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128.? else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16.? else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16.? else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt.? else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar.? else if (use_fast) t.tc_fwd_mxf8_hv_fast.? else t.tc_fwd_mxf8_hv.?;
-                        const hv_fwd_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_split else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_split else t.tc_fwd_mxf8_hv_split;
-                        const hv_fwd_epiq: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_epiq else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq else t.tc_fwd_mxf8_hv_epiq;
-                        const hv_fwd_epiq_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq_split else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_epiq_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq_split else t.tc_fwd_mxf8_hv_epiq_split;
+                        const hv_fwd: cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17.? else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8.? else if (use_v23_opt1) t.tc_fwd_mxf8_hv_v23_opt1.? else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128.? else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16.? else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16.? else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt.? else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar.? else if (use_fast) t.tc_fwd_mxf8_hv_fast.? else t.tc_fwd_mxf8_hv.?;
+                        const hv_fwd_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_split else if (use_v23_opt1) t.tc_fwd_mxf8_hv_v23_opt1_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_split else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_split else t.tc_fwd_mxf8_hv_split;
+                        const hv_fwd_epiq: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq else if (use_v23_opt1) t.tc_fwd_mxf8_hv_v23_opt1_epiq else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_epiq else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq else t.tc_fwd_mxf8_hv_epiq;
+                        const hv_fwd_epiq_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq_split else if (use_v23_opt1) t.tc_fwd_mxf8_hv_v23_opt1_epiq_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq_split else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_epiq_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq_split else t.tc_fwd_mxf8_hv_epiq_split;
                         const tmk_opt: ?TensorMap = if (use_v19_tma_bt128) try kvTmaMap(t.tma_encode.?, kf, lim, tok_stride, kv) else null;
                         const tmv_opt: ?TensorMap = if (use_v19_tma_bt128) try kvTmaMap(t.tma_encode.?, vf, lim, tok_stride, kv) else null;
                         const hv_merge: ?cuda.Function = if (use_gr8) t.split_merge_gr8 else if (use_v22_merge) t.split_merge_v22 else t.split_merge;
@@ -2298,7 +2380,7 @@ pub const ThorAttn = struct {
                         const epiq_this = st.epiq_active and st.epiq_kc == kc and st.epiq_pg_pt == pg.pt and q_row_off + rows <= st.epiq_total_rows;
                         if (use_gr8) {
                             try t.launchUnionGr8(stream, ids, nk, sparse, pos, rows, idw_arg, pt, seqk, bits, hv_g, lim);
-                        } else if ((use_v19_tma_bt128 or use_v18_blk16_fast) and t.tc_union_v18_blk16 != null) {
+                        } else if ((use_v23_opt1 or use_v19_tma_bt128 or use_v18_blk16_fast) and t.tc_union_v18_blk16 != null) {
                             try t.launchUnionV18Blk16(stream, ids, nk, sparse, pos, rows, idw_arg, pt, seqk, bits, g, lim);
                         } else {
                             try t.launchUnion(stream, ids, nk, sparse, pos, rows, idw_arg, pt, seqk, bits, g, lim);
@@ -2921,4 +3003,22 @@ test "V22 DSA Strike D1/D2 flag defaults, smart split plan, and scores chunking"
     try std.testing.expectEqual(@as(usize, 5), (8192 + c2048 - 1) / c2048);
     const c2560 = v22ScoresChunk(2560, 8192);
     try std.testing.expectEqual(@as(usize, 2), (8192 + c2560 - 1) / c2560);
+}
+
+test "V23 DSA OPT=1/3 flag defaults and symbol contract (OPT=2/4 pruned)" {
+    try std.testing.expectEqualStrings("TF_THOR_V23_ATTN_OPT", v23_attn_opt_env);
+    try std.testing.expectEqual(@as(u8, 0), v23AttnOptFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), v23AttnOptFrom("0"));
+    try std.testing.expectEqual(@as(u8, 0), v23AttnOptFrom("off"));
+    try std.testing.expectEqual(@as(u8, 1), v23AttnOptFrom("1"));
+    try std.testing.expectEqual(@as(u8, 1), v23AttnOptFrom("opt1"));
+    try std.testing.expectEqual(@as(u8, 0), v23AttnOptFrom("2"));
+    try std.testing.expectEqual(@as(u8, 3), v23AttnOptFrom("3"));
+    try std.testing.expectEqual(@as(u8, 3), v23AttnOptFrom("deep"));
+    try std.testing.expectEqual(@as(u8, 0), v23AttnOptFrom("4"));
+    try std.testing.expect(v23Bt64Symbols(0) == null);
+    try std.testing.expect(v23Bt64Symbols(2) == null);
+    try std.testing.expect(v23Bt64Symbols(4) == null);
+    try std.testing.expectEqualStrings("tf_thor_attn_tc_d8_mxf8_hv_v23_opt1_epiq", v23Bt64Symbols(1).?.epiq);
+    try std.testing.expectEqualStrings("tf_thor_attn_tc_d8_mxf8_hv_v23_opt3_epiq", v23Bt64Symbols(3).?.epiq);
 }

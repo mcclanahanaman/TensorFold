@@ -13,19 +13,24 @@ pub const v15_select_bf16_env = "TF_THOR_V15_SELECT_BF16";
 pub const v15_master_env = "TF_THOR_V15";
 pub const v17_dsa_fused_topk_env = "TF_THOR_V17_DSA_FUSED_TOPK";
 pub const v17_qsa_blk16_env = "TF_THOR_V17_QSA_BLK16";
+/// V23 Target 5B/D-D opt-in FAST prefill-only sparse key budget (`TF_THOR_V23_PF_TOPK=1536|1280|1024|768`, default 0 = exact 2048).
+/// Decode always stays exact 2048; BLK16 body uses reduced budget with local causal recent window intact; exact tail keeps 2048.
+pub const v23_pf_topk_env = "TF_THOR_V23_PF_TOPK";
+/// Optional local causal recent window in tokens preserved under `TF_THOR_V23_PF_TOPK` (default 128 tokens = 32 blocks).
+pub const v23_pf_local_win_env = "TF_THOR_V23_PF_LOCAL_WIN";
 pub const capability = 110;
 /// attnRows calls from this many rows: a prompt pass (shared decode rounds keep fn_qsa_select).
 pub const min_rows = 256;
 
 /// A launch config: threads a CTA and keys a thread (a tile of threads x kpt blocks; a wider row is read in tiles).
-pub const Config = struct { threads: u32, kpt: u32, symbol: [:0]const u8, bf16_symbol: [:0]const u8, bf16_v17_symbol: [:0]const u8, bf16_blk16_symbol: [:0]const u8, bf16_blk16_hybrid_symbol: [:0]const u8 };
+pub const Config = struct { threads: u32, kpt: u32, symbol: [:0]const u8, bf16_symbol: [:0]const u8, bf16_v17_symbol: [:0]const u8, bf16_blk16_symbol: [:0]const u8, bf16_blk16_hybrid_symbol: [:0]const u8, bf16_blk16_hybrid_v23_symbol: [:0]const u8 };
 pub const configs = [_]Config{
-    .{ .threads = 128, .kpt = 8, .symbol = "tf_thor_select_128_8", .bf16_symbol = "tf_thor_select_bf16_128_8", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_8", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_8", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_128_8" },
-    .{ .threads = 128, .kpt = 16, .symbol = "tf_thor_select_128_16", .bf16_symbol = "tf_thor_select_bf16_128_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_16", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_128_16" },
-    .{ .threads = 256, .kpt = 16, .symbol = "tf_thor_select_256_16", .bf16_symbol = "tf_thor_select_bf16_256_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_16", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_256_16" },
-    .{ .threads = 256, .kpt = 32, .symbol = "tf_thor_select_256_32", .bf16_symbol = "tf_thor_select_bf16_256_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_32", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_256_32" },
-    .{ .threads = 512, .kpt = 32, .symbol = "tf_thor_select_512_32", .bf16_symbol = "tf_thor_select_bf16_512_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_32", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_512_32" },
-    .{ .threads = 512, .kpt = 64, .symbol = "tf_thor_select_512_64", .bf16_symbol = "tf_thor_select_bf16_512_64", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_64", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_64", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_512_64" },
+    .{ .threads = 128, .kpt = 8, .symbol = "tf_thor_select_128_8", .bf16_symbol = "tf_thor_select_bf16_128_8", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_8", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_8", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_128_8", .bf16_blk16_hybrid_v23_symbol = "tf_thor_select_v23_blk16_hybrid_128_8" },
+    .{ .threads = 128, .kpt = 16, .symbol = "tf_thor_select_128_16", .bf16_symbol = "tf_thor_select_bf16_128_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_128_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_128_16", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_128_16", .bf16_blk16_hybrid_v23_symbol = "tf_thor_select_v23_blk16_hybrid_128_16" },
+    .{ .threads = 256, .kpt = 16, .symbol = "tf_thor_select_256_16", .bf16_symbol = "tf_thor_select_bf16_256_16", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_16", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_16", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_256_16", .bf16_blk16_hybrid_v23_symbol = "tf_thor_select_v23_blk16_hybrid_256_16" },
+    .{ .threads = 256, .kpt = 32, .symbol = "tf_thor_select_256_32", .bf16_symbol = "tf_thor_select_bf16_256_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_256_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_256_32", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_256_32", .bf16_blk16_hybrid_v23_symbol = "tf_thor_select_v23_blk16_hybrid_256_32" },
+    .{ .threads = 512, .kpt = 32, .symbol = "tf_thor_select_512_32", .bf16_symbol = "tf_thor_select_bf16_512_32", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_32", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_32", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_512_32", .bf16_blk16_hybrid_v23_symbol = "tf_thor_select_v23_blk16_hybrid_512_32" },
+    .{ .threads = 512, .kpt = 64, .symbol = "tf_thor_select_512_64", .bf16_symbol = "tf_thor_select_bf16_512_64", .bf16_v17_symbol = "tf_thor_select_bf16_v17_512_64", .bf16_blk16_symbol = "tf_thor_select_bf16_blk16_512_64", .bf16_blk16_hybrid_symbol = "tf_thor_select_bf16_blk16_hybrid_512_64", .bf16_blk16_hybrid_v23_symbol = "tf_thor_select_v23_blk16_hybrid_512_64" },
 };
 
 /// The config for rows of up to `blocks` complete blocks (the Thor Python recipe's choice).
@@ -48,6 +53,41 @@ pub fn bf16Wanted(specific: ?[]const u8, master: ?[]const u8) bool {
     return std.mem.eql(u8, m, "1") or std.ascii.eqlIgnoreCase(m, "true") or std.ascii.eqlIgnoreCase(m, "on");
 }
 
+/// Single source of truth for aligning `TF_THOR_V23_PF_TOPK` keys (`1536|1280|1024|768|...`) into 16-block-aligned
+/// budgets in `[64, default_top)` so `top_prior = blks - 4` always satisfies `(top_prior & 15) == 12` for V18/V23 union!
+pub fn v23PfTopkBlocksForKeys(keys: usize, ratio: usize, default_top: usize) usize {
+    if (ratio == 0 or default_top < 64 or keys == 0 or keys >= default_top * ratio) return 0;
+    const blks = keys / ratio;
+    const aligned = (blks / 16) * 16;
+    const clamped = std.math.clamp(aligned, @as(usize, 64), default_top);
+    return if (clamped >= default_top) 0 else clamped;
+}
+
+/// Parse `TF_THOR_V23_PF_TOPK` (in keys, e.g. `1536`, `1280`, `1024`, `768`; default `0` = exact 2048 OFF).
+/// Returns aligned block budget (`multiple of 16` in `[64, default_top)`, e.g. `384`, `320`, `256`, `192`) or `0` when OFF.
+pub fn v23PfTopkBlocks(raw: ?[]const u8, ratio: usize, default_top: usize) usize {
+    const s_raw = raw orelse return 0;
+    const s = std.mem.trim(u8, s_raw, " \t\r\n");
+    if (s.len == 0 or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) return 0;
+    const keys = std.fmt.parseInt(usize, s, 10) catch return 0;
+    return v23PfTopkBlocksForKeys(keys, ratio, default_top);
+}
+
+pub fn v23LocalWinBlocksForToks(toks: usize, ratio: usize) usize {
+    if (ratio == 0) return 0;
+    return @min(toks / ratio, @as(usize, 128));
+}
+
+/// Parse `TF_THOR_V23_PF_LOCAL_WIN` (in tokens, default 128 tokens = 32 blocks at ratio=4).
+pub fn v23LocalWinBlocks(raw: ?[]const u8, ratio: usize) usize {
+    if (ratio == 0) return 0;
+    const s_raw = raw orelse return v23LocalWinBlocksForToks(128, ratio);
+    const s = std.mem.trim(u8, s_raw, " \t\r\n");
+    if (s.len == 0) return v23LocalWinBlocksForToks(128, ratio);
+    const toks = std.fmt.parseInt(usize, s, 10) catch return v23LocalWinBlocksForToks(128, ratio);
+    return v23LocalWinBlocksForToks(toks, ratio);
+}
+
 pub const ThorSelect = struct {
     mod: cuda.Module,
     fns: [configs.len]cuda.Function,
@@ -55,7 +95,10 @@ pub const ThorSelect = struct {
     fns_bf16_v17: ?[configs.len]cuda.Function = null,
     fns_bf16_blk16: ?[configs.len]cuda.Function = null,
     fns_bf16_blk16_hybrid: ?[configs.len]cuda.Function = null,
+    fns_bf16_blk16_hybrid_v23: ?[configs.len]cuda.Function = null,
     v18_tail_exact: usize = 0,
+    v23_pf_topk_keys: usize = 0,
+    v23_pf_local_win_toks: usize = 128,
 
     /// The kernels on compute capability 11.0 unless TF_THOR_SELECT=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorSelect {
@@ -123,7 +166,29 @@ pub const ThorSelect = struct {
             }
             if (okh) fns_bf16_blk16_hybrid = tmph;
         }
-        return .{ .mod = mod, .fns = fns, .fns_bf16 = fns_bf16, .fns_bf16_v17 = fns_bf16_v17, .fns_bf16_blk16 = fns_bf16_blk16, .fns_bf16_blk16_hybrid = fns_bf16_blk16_hybrid, .v18_tail_exact = v18_tail_exact };
+        const v23_pf_topk_env_s = if (std.c.getenv(v23_pf_topk_env)) |v| std.mem.span(v) else null;
+        const v23_pf_topk_keys: usize = if (v23_pf_topk_env_s) |s_raw| blk: {
+            const s = std.mem.trim(u8, s_raw, " \t\r\n");
+            break :blk std.fmt.parseInt(usize, s, 10) catch 0;
+        } else 0;
+        const v23_pf_local_win_env_s = if (std.c.getenv(v23_pf_local_win_env)) |v| std.mem.span(v) else null;
+        const v23_pf_local_win_toks: usize = if (v23_pf_local_win_env_s) |s_raw| blk: {
+            const s = std.mem.trim(u8, s_raw, " \t\r\n");
+            break :blk std.fmt.parseInt(usize, s, 10) catch 128;
+        } else 128;
+        var fns_bf16_blk16_hybrid_v23: ?[configs.len]cuda.Function = null;
+        if (v23_pf_topk_keys > 0 and v18_tail_exact > 0 and fns_bf16 != null) {
+            var tmp23: [configs.len]cuda.Function = undefined;
+            var ok23 = true;
+            for (configs, &tmp23) |c, *f| {
+                f.* = mod.function(c.bf16_blk16_hybrid_v23_symbol) catch {
+                    ok23 = false;
+                    break;
+                };
+            }
+            if (ok23) fns_bf16_blk16_hybrid_v23 = tmp23;
+        }
+        return .{ .mod = mod, .fns = fns, .fns_bf16 = fns_bf16, .fns_bf16_v17 = fns_bf16_v17, .fns_bf16_blk16 = fns_bf16_blk16, .fns_bf16_blk16_hybrid = fns_bf16_blk16_hybrid, .fns_bf16_blk16_hybrid_v23 = fns_bf16_blk16_hybrid_v23, .v18_tail_exact = v18_tail_exact, .v23_pf_topk_keys = v23_pf_topk_keys, .v23_pf_local_win_toks = v23_pf_local_win_toks };
     }
 
     pub fn unload(t: *ThorSelect) void {
@@ -166,6 +231,20 @@ pub const ThorSelect = struct {
                     ha.add(exact_from);
                     const groups: usize = (rows + 15) / 16;
                     const exact_cap: usize = @min(rows, ((t.v18_tail_exact + 15) & ~@as(usize, 15)) + 16);
+                    if (rows >= min_rows and t.v23_pf_topk_keys > 0) {
+                        if (t.fns_bf16_blk16_hybrid_v23) |fnsh23| {
+                            const ratio_us: usize = @intCast(ratio_u);
+                            const top_us: usize = @intCast(top_u);
+                            const pf_top_us = v23PfTopkBlocksForKeys(t.v23_pf_topk_keys, ratio_us, top_us);
+                            if (pf_top_us > 0) {
+                                const local_win_blks: c_int = @intCast(v23LocalWinBlocksForToks(t.v23_pf_local_win_toks, ratio_us));
+                                ha.add(@as(c_int, @intCast(pf_top_us)));
+                                ha.add(local_win_blks);
+                                try cuda.launch.launch(fnsh23[i], .{ .grid = .{ .x = @intCast(groups + exact_cap) }, .block = .{ .x = configs[i].threads } }, stream, &ha);
+                                return;
+                            }
+                        }
+                    }
                     try cuda.launch.launch(fnsh[i], .{ .grid = .{ .x = @intCast(groups + exact_cap) }, .block = .{ .x = configs[i].threads } }, stream, &ha);
                     return;
                 };
@@ -254,4 +333,35 @@ test "a picked config's tile holds its widest row up to 32,768 blocks; wider row
         try std.testing.expect(c.threads * c.kpt >= b);
     }
     try std.testing.expectEqual(@as(usize, configs.len - 1), pick(1 << 20));
+}
+
+
+test "V23 Target 5B/D-D TF_THOR_V23_PF_TOPK default OFF and 16-block alignment (1536/1280/1024/768) + local window" {
+    try std.testing.expectEqualStrings("TF_THOR_V23_PF_TOPK", v23_pf_topk_env);
+    try std.testing.expectEqualStrings("TF_THOR_V23_PF_LOCAL_WIN", v23_pf_local_win_env);
+    try std.testing.expectEqual(@as(usize, 0), v23PfTopkBlocks(null, 4, 512));
+    try std.testing.expectEqual(@as(usize, 0), v23PfTopkBlocks("0", 4, 512));
+    try std.testing.expectEqual(@as(usize, 0), v23PfTopkBlocks("2048", 4, 512));
+    try std.testing.expectEqual(@as(usize, 384), v23PfTopkBlocks("1536", 4, 512));
+    try std.testing.expectEqual(@as(usize, 320), v23PfTopkBlocks("1280", 4, 512));
+    try std.testing.expectEqual(@as(usize, 256), v23PfTopkBlocks("1024", 4, 512));
+    try std.testing.expectEqual(@as(usize, 192), v23PfTopkBlocks("768", 4, 512));
+    try std.testing.expectEqual(@as(usize, 64), v23PfTopkBlocks("100", 4, 512));
+    for ([_]struct { s: []const u8, blks: usize, top_prior: usize, full_tiles: usize }{
+        .{ .s = "1536", .blks = 384, .top_prior = 380, .full_tiles = 23 },
+        .{ .s = "1280", .blks = 320, .top_prior = 316, .full_tiles = 19 },
+        .{ .s = "1024", .blks = 256, .top_prior = 252, .full_tiles = 15 },
+        .{ .s = "768", .blks = 192, .top_prior = 188, .full_tiles = 11 },
+    }) |c| {
+        const b = v23PfTopkBlocks(c.s, 4, 512);
+        try std.testing.expectEqual(c.blks, b);
+        const tp = b - 4;
+        try std.testing.expectEqual(c.top_prior, tp);
+        try std.testing.expectEqual(@as(usize, 12), tp & 15);
+        try std.testing.expectEqual(c.full_tiles, tp >> 4);
+        try std.testing.expect((tp >> 2) < 128);
+    }
+    try std.testing.expectEqual(@as(usize, 32), v23LocalWinBlocks(null, 4));
+    try std.testing.expectEqual(@as(usize, 64), v23LocalWinBlocks("256", 4));
+    try std.testing.expectEqual(@as(usize, 0), v23LocalWinBlocks("0", 4));
 }

@@ -175,6 +175,10 @@ pub const Thor = struct {
     /// V22 Strike M1 opt-in L2-fit S2 schedule (`TF_THOR_V22_MOE_S2_PLAN`: 0=off, 1=cg8 16MiB, 2=actfit 8MiB B2_CG8, 3=b2c4 16MiB).
     v22_moe_s2_plan: u8 = 0,
     v22_pair_meta_buf: ?memory.DeviceBuffer = null,
+    /// V23 Track 1B opt-in FAST direct 128-bit REDG.BF16x8 MoE DOWN (`TF_THOR_V23_MOE_FAST_SCATTER=1`, default OFF).
+    v23_fast_scatter: u8 = 0,
+    /// Optional explicit CG override for `TF_THOR_V23_MOE_FAST_SCATTER` (`TF_THOR_V23_MOE_FAST_CG`, 0=auto).
+    v23_fast_cg: usize = 0,
 
     pub const Exp = struct { up: Function, down: Function, down16: Function };
     pub const B36 = struct { up: Function, down: Function, down16: Function };
@@ -233,6 +237,8 @@ pub const Thor = struct {
         down_v22_det_v4f32_snake: ?Function = null,
         band_bounds_v22_lpt: ?Function = null,
         pregather_pair_meta_v22: ?Function = null,
+        seed_out_bf16_v23: ?Function = null,
+        down_v23_fast_2cta: ?Function = null,
     };
     pub const NativeDecode = struct {
         up16: Function,
@@ -573,6 +579,8 @@ pub const Thor = struct {
     pub const v22_moe_up_opt_env = "TF_THOR_V22_MOE_UP_OPT";
     pub const v22_moe_down_opt_env = "TF_THOR_V22_MOE_DOWN_OPT";
     pub const v22_moe_s2_plan_env = "TF_THOR_V22_MOE_S2_PLAN";
+    pub const v23_moe_fast_scatter_env = "TF_THOR_V23_MOE_FAST_SCATTER";
+    pub const v23_moe_fast_cg_env = "TF_THOR_V23_MOE_FAST_CG";
     pub const v22_pair_meta_max_pairs: usize = 589824; // up to 65,536 rows x 9 slots (4.5 MiB, allocated only when V22_MOE_DOWN_OPT>0)
     pub const v22_pair_meta_buf_bytes: usize = v22_pair_meta_max_pairs * 8;
     pub const v18_s2_default_tile_mb: usize = 24;
@@ -1415,14 +1423,55 @@ pub const Thor = struct {
         return pin_sf | (@as(i32, @intCast(pin_e)) << 1);
     }
 
+    pub fn v23FastScatterFrom(v: ?[]const u8) u8 {
+        const s = v orelse return 0;
+        const t = std.mem.trim(u8, s, " \t\r\n");
+        if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "fast") or std.ascii.eqlIgnoreCase(t, "nobt") or std.ascii.eqlIgnoreCase(t, "spin") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on")) return 1;
+        return 0;
+    }
+
+    /// L2-hot BF16 direct-REDG 2-CTA schedule for V23 Track 1B (`TF_THOR_V23_MOE_FAST_SCATTER=1`, 0 scratch, 0 fold):
+    /// 16 MiB cap: 4K -> B1/CG1, 8K -> B1/CG2, 16K -> B1/CG4 (16 MiB W-res), 32K -> B2/CG4 (16 MiB), 64K -> B4/CG4.
+    pub fn v23FastScatterPlan(n: usize, dims: usize, req_cg: usize) L2SumPlan {
+        const tiles = @max(@as(usize, 1), dims / 128);
+        const l2_cap: usize = 16 << 20;
+        const full_bytes: usize = n * dims * 2;
+        const eff_cg: usize = if (req_cg > 0)
+            @min(tiles, req_cg)
+        else if (full_bytes <= l2_cap)
+            1
+        else if (n <= 16384) blk: {
+            const min_cg = (full_bytes + l2_cap - 1) / l2_cap;
+            break :blk @min(tiles, @max(@as(usize, 1), min_cg));
+        } else @min(tiles, @as(usize, 4));
+        const tpu: usize = @max(@as(usize, 1), (tiles + eff_cg - 1) / eff_cg);
+        const num_cgs = (tiles + tpu - 1) / tpu;
+        const cg_cols = tpu * 128;
+        const row_bytes = cg_cols * 2;
+        const max_rows_l2 = @max(@as(usize, 1), l2_cap / row_bytes);
+        const bands = if (n == 0) @as(usize, 1) else @min(@as(usize, 16), @min(n, (n + max_rows_l2 - 1) / max_rows_l2));
+        const max_band_rows = if (n == 0) @as(usize, 0) else (n + bands - 1) / bands;
+        const tile_bytes = max_band_rows * row_bytes;
+        return .{
+            .bands = bands,
+            .num_cgs = num_cgs,
+            .tpu = tpu,
+            .cg_cols = cg_cols,
+            .max_band_rows = max_band_rows,
+            .tile_bytes = tile_bytes,
+            .fits_l2 = tile_bytes <= l2_cap,
+        };
+    }
+
     pub fn moeV13Wanted() bool {
         const spec = if (std.c.getenv(v13_moe2cta_env)) |v| std.mem.span(v) else null;
         if (spec != null) return moeV13WantedFor(spec, null);
         const mast = if (std.c.getenv("TF_THOR_V13")) |v| std.mem.span(v) else null;
+        const v23_fast = v23FastScatterFrom(if (std.c.getenv(v23_moe_fast_scatter_env)) |v| std.mem.span(v) else null) > 0;
         return moeV13WantedFor(null, mast) or moeV15DnSumWanted() or moeV151DnSumB1Wanted() or
             moeV151DnSumBf16Wanted() or moeV16UpBankfixWanted() or moeV161DnL2SumWanted() or
             moeV162DnL2SumDetWanted() or moeV17UpV2Wanted() or moeV17L2PairWanted() or
-            moeV18S2DetWanted();
+            moeV18S2DetWanted() or v23_fast;
     }
 
     /// Native pre-packed decode toggle (`TF_THOR_V13_NATIVE_DECODE=0` disables unified native decode).
@@ -1668,6 +1717,9 @@ pub const Thor = struct {
                                         t.v22_moe_up_opt = v22MoeUpOptFrom(if (std.c.getenv(v22_moe_up_opt_env)) |lx| std.mem.span(lx) else null);
                                         t.v22_moe_down_opt = v22MoeDownOptFrom(if (std.c.getenv(v22_moe_down_opt_env)) |lx| std.mem.span(lx) else null);
                                         t.v22_moe_s2_plan = v22MoeS2PlanFrom(if (std.c.getenv(v22_moe_s2_plan_env)) |lx| std.mem.span(lx) else null);
+                                        t.v23_fast_scatter = v23FastScatterFrom(if (std.c.getenv(v23_moe_fast_scatter_env)) |lx| std.mem.span(lx) else null);
+                                        t.v23_fast_cg = v17L2MoeCgFrom(if (std.c.getenv(v23_moe_fast_cg_env)) |lx| std.mem.span(lx) else null);
+                                        if (t.v23_fast_scatter > 0) t.v18_s2_det_on = true;
                                         if (moeV13Wanted()) {
                                             if (t.mod.function("tf_thor_up_w4a4_v13")) |up13| {
                                                 if (t.mod.function("tf_thor_down_w4a4_y16_v13")) |dy16_13| {
@@ -1787,6 +1839,12 @@ pub const Thor = struct {
                                                     } else |_| {}
                                                     const bb22_lpt: ?Function = t.mod.function("tf_thor_v22_band_bounds_lpt") catch null;
                                                     const pg22_meta: ?Function = t.mod.function("tf_thor_v22_pregather_pair_meta") catch null;
+                                                    const seed23: ?Function = t.mod.function("tf_thor_v23_seed_out_bf16") catch null;
+                                                    var dn23_2: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_v23_fast_2cta")) |f| {
+                                                        try f.allowDynamicShared(w4_dn18_smem);
+                                                        dn23_2 = f;
+                                                    } else |_| {}
                                                     t.w4_v13 = .{
                                                         .up_v13 = up13,
                                                         .down_y16_v13 = dy16_13,
@@ -1824,6 +1882,8 @@ pub const Thor = struct {
                                                         .down_v22_det_v4f32_snake = d22_snake,
                                                         .band_bounds_v22_lpt = bb22_lpt,
                                                         .pregather_pair_meta_v22 = pg22_meta,
+                                                        .seed_out_bf16_v23 = seed23,
+                                                        .down_v23_fast_2cta = dn23_2,
                                                     };
                                                     var lib = d.lib;
                                                     t.stream_set_attr = lib.lookup(StreamSetAttr, "cuStreamSetAttribute");
@@ -1921,7 +1981,7 @@ pub const Thor = struct {
                 try sb.fill8(0, null);
                 t.singleton_buf = sb;
             }
-            if (t.v22_moe_down_opt > 0 and t.w4_v13 != null and t.w4_v13.?.pregather_pair_meta_v22 != null) {
+            if ((t.v22_moe_down_opt > 0 or t.v23_fast_scatter > 0) and t.w4_v13 != null and t.w4_v13.?.pregather_pair_meta_v22 != null) {
                 var pmb = try memory.DeviceBuffer.alloc(d, v22_pair_meta_buf_bytes);
                 errdefer pmb.free();
                 try pmb.fill8(0, null);
@@ -2074,6 +2134,16 @@ pub const Thor = struct {
     pub fn upV17SmemBytes(t: *const Thor, v13: W4V13) u32 {
         if (t.v22_moe_up_opt > 0 and v13.up_v22 != null) return w4_up22_smem;
         return w4_up16_smem;
+    }
+
+    pub fn hasW4A4V23FastScatter(t: *const Thor) bool {
+        if (!t.hasW4A4V13()) return false;
+        const v13 = t.w4_v13.?;
+        return v13.seed_out_bf16_v23 != null and
+            v13.down_v23_fast_2cta != null and
+            v13.band_bounds_v22_lpt != null and
+            v13.pregather_pair_meta_v22 != null and
+            t.v22_pair_meta_buf != null;
     }
 
     pub fn hasW4A4S2DetV18(t: *const Thor) bool {
@@ -3028,6 +3098,12 @@ pub const Thor = struct {
         // Join overlapped async shared expert right after UP completes and before S2 fold consumes `shared_bf16`.
         if (pre_dn_wait_event) |ev| try s.wait(ev);
 
+        // 3v23. V23 Track 1B opt-in FAST Direct 128-bit REDG.BF16x8 S2 (`TF_THOR_V23_MOE_FAST_SCATTER=1`, 0 scratch, 0 fold!)
+        if (t.v23_fast_scatter > 0 and out_bf16 and n >= v161_l2sum_min_rows and pairs <= v22_pair_meta_max_pairs and t.hasW4A4V23FastScatter()) {
+            try t.runW4A4V23FastScatter(s, l, nat, p, sc, wts, out_sum, shared_bf16, n, slots, items, skip);
+            return;
+        }
+
         // 3v18. V18 Track 1: 100% Deterministic W-Resident-SMEM 128-bit Vector L2-Folded S2 + Combiner Handoff
         if (use_v18_s2det) {
             try t.runW4A4V18DetStage2WithConsumer(s, l, nat, p, sc, wts, out_sum, shared_bf16, n, slots, items, skip, {}, null);
@@ -3656,6 +3732,243 @@ pub const Thor = struct {
                 }
             }
         }
+    }
+
+    /// V23 Track 1B opt-in non-deterministic FAST MoE S2 (`TF_THOR_V23_MOE_FAST_SCATTER=1`, 2-CTA nobt CG=4):
+    /// Pre-seeds each `(band, cg)` slice of `out_sum` (BF16) hot in L2 (fusing `sh_wt * shared_bf16` when present,
+    /// or zeroing in L2 otherwise), then scatters directly via native Blackwell 128-bit `REDG.E.ADD.BF16x8` --
+    /// eliminating the `Y_slot` buffer, `scratch` tile, and standalone `fold` kernel completely, captured in 1 CUDA Graph.
+    pub fn runW4A4V23FastScatter(
+        t: *const Thor,
+        s: Stream,
+        l: experts.Layer,
+        nat: *const NativeLayer,
+        p: grouped.Plan,
+        sc: W4Scratch,
+        wts: u64,
+        out_sum: u64,
+        shared_bf16: u64,
+        n: usize,
+        slots: usize,
+        items: usize,
+        skip: i32,
+    ) !void {
+        const v13 = t.w4_v13 orelse return error.OptionNotBuilt;
+        const enc = t.rows_map orelse return error.OptionNotBuilt;
+        const ctr = t.dyn_ctr orelse return error.OptionNotBuilt;
+        const bbuf = t.band_buf orelse return error.OptionNotBuilt;
+        const pm_buf = t.v22_pair_meta_buf orelse return error.OptionNotBuilt;
+        const seed_fn = v13.seed_out_bf16_v23 orelse return error.OptionNotBuilt;
+        const bb_lpt_fn = v13.band_bounds_v22_lpt orelse return error.OptionNotBuilt;
+        const pg_meta_fn = v13.pregather_pair_meta_v22 orelse return error.OptionNotBuilt;
+        const dn_fn = v13.down_v23_fast_2cta orelse return error.OptionNotBuilt;
+        const dgrid: u32 = clusterGridX(items, t.sms);
+        const pairs = n * slots;
+        const plan23 = v23FastScatterPlan(n, l.dims, t.v23_fast_cg);
+        const band_tile: i32 = if (t.dn_band_tile_set) t.dn_band_tile else 1024;
+        const band_offs_ptr = bbuf.ptr;
+        const band_items_ptr = bbuf.ptr + 256;
+        const nb = l.dims / 32;
+        const kg = l.width / 32;
+        const tiles = nb / 4;
+        const tpu_i: i32 = @intCast(plan23.tpu);
+        const tmx_act = try rowsMapFp4Box128(enc, sc.act_q, l.width / 2, pairs);
+        const act_pin_flags: i32 = v20ActPinFlags(plan23.max_band_rows, slots, l.width, l.experts, plan23.tile_bytes, plan23.num_cgs, false, t.v20_s2_act_pin_mb);
+        const do_disc = t.v18_s2_discard;
+
+        const emitFastBody = struct {
+            fn go(
+                th: *const Thor,
+                st: Stream,
+                pg_fn: Function,
+                bb_fn: Function,
+                sd_fn: Function,
+                dn_k: Function,
+                grid_x: u32,
+                plan_p: L2SumPlan,
+                act_pin_in: i32,
+                do_disc_in: bool,
+                p_in: grouped.Plan,
+                l_in: experts.Layer,
+                nat_in: *const NativeLayer,
+                sc_in: W4Scratch,
+                wts_p: u64,
+                out_p: u64,
+                shared_p: u64,
+                pm_p: u64,
+                band_items_p: u64,
+                band_offs_p: u64,
+                ctr_p: u64,
+                tmx_a: TensorMap,
+                n_in: usize,
+                slots_in: usize,
+                items_in: usize,
+                skip_in: i32,
+                band_tile_in: i32,
+                kg_in: usize,
+                nb_in: usize,
+                tiles_in: usize,
+                tpu_arg: i32,
+            ) !void {
+                {
+                    const pairs_in = n_in * slots_in;
+                    var pa: launch_.Args = .{};
+                    pa.add(p_in.members);
+                    pa.add(wts_p);
+                    pa.add(@as(i32, @intCast(slots_in)));
+                    pa.add(@as(i32, @intCast(pairs_in)));
+                    pa.add(pm_p);
+                    const pgrid: u32 = @intCast(@min(@max(@as(usize, 1), (pairs_in + 255) / 256), th.sms * 8));
+                    try launch_.launch(pg_fn, .{ .grid = .{ .x = pgrid, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, st, &pa);
+                }
+                {
+                    var ba: launch_.Args = .{};
+                    ba.add(p_in.items);
+                    ba.add(p_in.counts);
+                    ba.add(p_in.members);
+                    ba.add(@as(i32, @intCast(items_in)));
+                    ba.add(@as(i32, @intCast(l_in.experts)));
+                    ba.add(@as(i32, @intCast(n_in)));
+                    ba.add(@as(i32, @intCast(slots_in)));
+                    ba.add(skip_in);
+                    ba.add(@as(i32, @intCast(plan_p.bands)));
+                    ba.add(band_tile_in);
+                    ba.add(@as(i32, @intCast(max_band_items)));
+                    ba.add(band_items_p);
+                    ba.add(band_offs_p);
+                    try launch_.launch(bb_fn, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 512, .y = 1, .z = 1 } }, st, &ba);
+                }
+                const total_epochs = plan_p.bands * plan_p.num_cgs;
+                const act_q_stride: i32 = @intCast(l_in.width / 2);
+                for (0..total_epochs) |ep| {
+                    const b = ep / plan_p.num_cgs;
+                    const cg = ep % plan_p.num_cgs;
+                    const rr = bandRowRange(n_in, plan_p.bands, b);
+                    const band_rows = rr.hi - rr.lo;
+                    const col_lo = cg * plan_p.tpu * 128;
+                    const cur_nt = @min(plan_p.tpu, tiles_in - cg * plan_p.tpu);
+                    const tile_cols = cur_nt * 128;
+                    if (band_rows == 0 or tile_cols == 0) continue;
+                    {
+                        const seed_whole_band = (band_rows * l_in.dims * 2 <= (16 << 20));
+                        if (!seed_whole_band or cg == 0) {
+                            const s_col_lo: usize = if (seed_whole_band) 0 else col_lo;
+                            const s_tile_cols: usize = if (seed_whole_band) l_in.dims else tile_cols;
+                            var sa: launch_.Args = .{};
+                            sa.add(out_p);
+                            sa.add(shared_p);
+                            sa.add(wts_p);
+                            sa.add(@as(i32, @intCast(slots_in)));
+                            sa.add(@as(i32, @intCast(rr.lo)));
+                            sa.add(@as(i32, @intCast(band_rows)));
+                            sa.add(@as(i32, @intCast(s_col_lo)));
+                            sa.add(@as(i32, @intCast(s_tile_cols)));
+                            sa.add(@as(i32, @intCast(l_in.dims)));
+                            sa.add(@as(i32, if (do_disc_in) 1 else 0));
+                            // 120 CTAs on 20-SM Thor = 1.000 exact wave at __launch_bounds__(256, 6) (no 40-CTA tail wave).
+                            const sgrid: u32 = @intCast(@min(@max(@as(usize, 1), (band_rows + 7) / 8), th.sms * 6));
+                            try launch_.launch(sd_fn, .{ .grid = .{ .x = sgrid, .y = 1, .z = 1 }, .block = .{ .x = 256, .y = 1, .z = 1 } }, st, &sa);
+                        }
+                    }
+                    {
+                        const discard_act: i32 = if (do_disc_in and (cg + 1 == plan_p.num_cgs)) 1 else 0;
+                        var da: launch_.Args = .{};
+                        da.add(sc_in.act_sf);
+                        da.add(@as(i32, @intCast(l_in.width / 16)));
+                        da.add(nat_in.w_dn_sfa.ptr);
+                        da.add(l_in.down_scale);
+                        da.add(@as(i32, @intCast(kg_in)));
+                        da.add(@as(i32, @intCast(nb_in)));
+                        da.add(band_items_p);
+                        da.add(band_offs_p);
+                        da.add(pm_p);
+                        da.add(out_p);
+                        da.add(@as(i32, @intCast(n_in)));
+                        da.add(@as(i32, @intCast(l_in.dims)));
+                        da.add(@as(i32, @intCast(plan_p.bands)));
+                        da.add(tmx_a);
+                        da.add(nat_in.tmx_w_dn);
+                        da.add(ctr_p);
+                        da.add(tpu_arg);
+                        da.add(@as(i32, @intCast(cg)));
+                        da.add(@as(i32, @intCast(b)));
+                        da.add(sc_in.act_q);
+                        da.add(act_q_stride);
+                        da.add(discard_act);
+                        da.add(act_pin_in);
+                        try launch_.launch(dn_k, .{
+                            .grid = .{ .x = grid_x, .y = 1, .z = 1 },
+                            .block = .{ .x = w4_dn13_threads, .y = 1, .z = 1 },
+                            .shared = w4_dn18_smem,
+                            .cluster = .{ .x = 2, .y = 1, .z = 1 },
+                        }, st, &da);
+                    }
+                }
+            }
+        }.go;
+
+        if (t.v18_s2_graph) if (t.l2det_graphs) |gcache| {
+            if ((graph_.captureStatus(s) catch .active) == .none) {
+                const gkey: L2DetGraphKey = .{
+                    .stream = if (s.handle) |h| @intFromPtr(h) else 0,
+                    .act_q = sc.act_q,
+                    .w_dn_sfa = nat.w_dn_sfa.ptr,
+                    .dn_scale = l.down_scale,
+                    .items_ptr = p.items,
+                    .counts_ptr = p.counts,
+                    .members_ptr = p.members,
+                    .wts = wts,
+                    .out_sum = out_sum,
+                    .n = @intCast(n),
+                    .dims = @intCast(l.dims),
+                    .width = @intCast(l.width),
+                    .experts = @intCast(l.experts),
+                    .items = @intCast(items),
+                    .band_tile = band_tile,
+                    .skip = skip,
+                    .slots = @intCast(slots),
+                    .bands = @intCast(plan23.bands),
+                    .tpu = @intCast(plan23.tpu),
+                    .cg_outer = false,
+                    .shared_bf16 = shared_bf16,
+                    .is_v17 = false,
+                    .v17_mode = 0,
+                    .v17_discard = do_disc,
+                    .is_v18 = false,
+                    .v18_mode = 23,
+                    .v18_q_shift = 0,
+                    .v18_l2hot_mode = 0,
+                    .ext_hash0 = 0,
+                    .ext_hash1 = 0,
+                    .v20_flags = 0x80000000 |
+                        (@as(u32, t.v23_fast_scatter) << 24) |
+                        (@as(u32, @bitCast(act_pin_flags)) & 0xFFFFF),
+                };
+                if (gcache.map.get(gkey)) |exec| {
+                    try exec.launchOn(s);
+                    return;
+                }
+                if (gcache.map.count() >= gcache.max_graphs) gcache.clear(s);
+                if (graph_.beginCapture(s, .thread_local)) |_| {
+                    const emit_ok = if (emitFastBody(t, s, pg_meta_fn, bb_lpt_fn, seed_fn, dn_fn, dgrid, plan23, act_pin_flags, do_disc, p, l, nat, sc, wts, out_sum, shared_bf16, pm_buf.ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i)) true else |_| false;
+                    if (graph_.endCapture(s)) |captured| {
+                        var g = captured;
+                        defer g.deinit();
+                        if (emit_ok) {
+                            if (g.instantiate()) |exec| {
+                                var owned = exec;
+                                errdefer owned.deinit();
+                                try gcache.map.put(gcache.gpa, gkey, owned);
+                                try owned.launchOn(s);
+                                return;
+                            } else |_| {}
+                        }
+                    } else |_| {}
+                } else |_| {}
+            }
+        };
+
+        try emitFastBody(t, s, pg_meta_fn, bb_lpt_fn, seed_fn, dn_fn, dgrid, plan23, act_pin_flags, do_disc, p, l, nat, sc, wts, out_sum, shared_bf16, pm_buf.ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i);
     }
 
     /// V18 Track 1 clean Combiner/Worker-B handoff entry: runs deterministic W-resident-SMEM 128-bit vector S2 and
@@ -5164,4 +5477,42 @@ test "V22 Silicon-Saturation TF_THOR_V22_MOE_{UP_OPT,DOWN_OPT,S2_PLAN} default-O
     // UP22 SMEM budget fits cleanly inside 227 KiB optin SMEM (221,312 + 4,096 = 225,408 <= 232,448)
     try t.expectEqual(@as(u32, 221312), Thor.w4_up22_smem);
     try t.expect(Thor.w4_up22_smem + 4096 + 1024 <= 232448);
+}
+
+test "V23 Track 1B TF_THOR_V23_MOE_FAST_SCATTER default-OFF invariance and 2-CTA CG=4 L2 plans" {
+    const t = std.testing;
+    try t.expectEqualStrings("TF_THOR_V23_MOE_FAST_SCATTER", Thor.v23_moe_fast_scatter_env);
+    try t.expectEqualStrings("TF_THOR_V23_MOE_FAST_CG", Thor.v23_moe_fast_cg_env);
+    try t.expectEqual(@as(u8, 0), Thor.v23FastScatterFrom(null));
+    try t.expectEqual(@as(u8, 0), Thor.v23FastScatterFrom("0"));
+    try t.expectEqual(@as(u8, 1), Thor.v23FastScatterFrom("1"));
+    try t.expectEqual(@as(u8, 1), Thor.v23FastScatterFrom("fast"));
+    try t.expectEqual(@as(u8, 1), Thor.v23FastScatterFrom("nobt"));
+    try t.expectEqual(@as(u8, 0), Thor.v23FastScatterFrom("2"));
+    try t.expectEqual(@as(u8, 0), Thor.v23FastScatterFrom("3"));
+
+    const p4k = Thor.v23FastScatterPlan(4096, 2048, 0);
+    try t.expectEqual(@as(usize, 1), p4k.bands);
+    try t.expectEqual(@as(usize, 1), p4k.num_cgs);
+    try t.expectEqual(@as(usize, 16), p4k.tpu);
+    try t.expect(p4k.fits_l2);
+
+    const p16k = Thor.v23FastScatterPlan(16384, 2048, 0);
+    try t.expectEqual(@as(usize, 1), p16k.bands);
+    try t.expectEqual(@as(usize, 4), p16k.num_cgs);
+    try t.expectEqual(@as(usize, 4), p16k.tpu);
+    try t.expectEqual(@as(usize, 16 << 20), p16k.tile_bytes);
+    try t.expect(p16k.fits_l2);
+
+    const p32k = Thor.v23FastScatterPlan(32768, 2048, 0);
+    try t.expectEqual(@as(usize, 2), p32k.bands);
+    try t.expectEqual(@as(usize, 4), p32k.num_cgs);
+    try t.expectEqual(@as(usize, 16 << 20), p32k.tile_bytes);
+    try t.expect(p32k.fits_l2);
+
+    const p64k = Thor.v23FastScatterPlan(65536, 2048, 0);
+    try t.expectEqual(@as(usize, 4), p64k.bands);
+    try t.expectEqual(@as(usize, 4), p64k.num_cgs);
+    try t.expectEqual(@as(usize, 16 << 20), p64k.tile_bytes);
+    try t.expect(p64k.fits_l2);
 }

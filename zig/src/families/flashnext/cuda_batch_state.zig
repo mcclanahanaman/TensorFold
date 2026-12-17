@@ -57,6 +57,48 @@ pub const lanes_bytes: usize = @max(lanes_ptrs + (4 * attn_lanes + att_rows) * 4
 pub const default_chunk: usize = 3072;
 /// The most rows TF_FLASHNEXT_CHUNK may ask for (the largest measured pass; its scratch is about 13 GiB more).
 pub const max_chunk: usize = 16384;
+
+/// V23 opt-in single-pass 32K prefill chunk gate (`TF_THOR_V23_CHUNK32K=1`, default OFF -> bit-exact V22 16384).
+/// Raises Thor 35B (`wt.dims == 2048`) solo prompt chunk default from 16,384 to 32,768 across BOTH
+/// `flashnext-score-35b` (`cuda_prompt.zig`) and `tensorfold-native` (`cuda_lanes_load.zig`), halving active
+/// NVFP4 weight streaming on 32K/64K/128K prefills (`1x32K`, `2x32K`, `4x32K` instead of `2x16K`, `4x16K`, `8x16K`).
+pub const v23_chunk32k_env = "TF_THOR_V23_CHUNK32K";
+/// V23 explicit Thor chunk-row override (`TF_THOR_V23_CHUNK_ROWS=16384|24576|32768`, default unset) for clean sweeps.
+pub const v23_chunk_rows_env = "TF_THOR_V23_CHUNK_ROWS";
+
+pub fn v23Chunk32kEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn parseV23ChunkRowsFor(raw: ?[]const u8, max_rows: usize) ?usize {
+    const s = raw orelse return null;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0) return null;
+    const parsed = std.fmt.parseInt(usize, t, 10) catch return null;
+    if (parsed < 1 or parsed > max_rows) return null;
+    return parsed;
+}
+
+/// Canonical Thor solo chunk-row resolver shared by `flashnext-score-35b` and `tensorfold-native` via `cuda_thor_lane.defaultChunk`.
+/// Precedence:
+///   1. `TF_THOR_V23_CHUNK_ROWS` (if valid in `1..max_rows`) — explicit sweep override (`16384 / 24576 / 32768`)
+///   2. `TF_THOR_CHUNK_SOLO` (if valid in `1..max_rows`) — preserves explicit tight-RAM caps (e.g. `8192` memcheck, `16384` C64)
+///   3. `TF_THOR_V23_CHUNK32K=1` — enables single-pass `max_rows` (`32768` on 35B, `16384` on 80B)
+///   4. `base_default` (`16384` on 35B, `11264` on 80B — bit-exact V22 default OFF).
+pub fn resolveThorChunkRows(
+    base_default: usize,
+    max_rows: usize,
+    legacy_solo_raw: ?[]const u8,
+    v23_chunk32k_raw: ?[]const u8,
+    v23_chunk_rows_raw: ?[]const u8,
+) usize {
+    if (parseV23ChunkRowsFor(v23_chunk_rows_raw, max_rows)) |rows| return rows;
+    if (parseV23ChunkRowsFor(legacy_solo_raw, max_rows)) |rows| return rows;
+    if (v23Chunk32kEnabledFor(v23_chunk32k_raw)) return max_rows;
+    return base_default;
+}
 const ratio = wt.index_ratio;
 const top = wt.index_top;
 const idw = wt.index_idw;
@@ -734,6 +776,61 @@ test "32K single-pass EXL3 scratch budget fits safely inside Thor's 66 GiB free 
         try std.testing.expect(b32k > b16k);
         // 35B single-pass 32K scratch (~16.2 GiB) leaves ~50 GiB free out of 66 GiB on 128 GiB Thor.
         try std.testing.expect(b32k < @as(usize, 20) << 30);
+    }
+}
+
+test "V23 chunk32k policy: strict default-OFF invariance, opt-in 32K, and 16K/24K/32K sweep safety" {
+    const t = std.testing;
+    // Strict default-OFF invariance (matches V22 16384 on 35B and 11264 on 80B)
+    try t.expect(!v23Chunk32kEnabledFor(null));
+    try t.expect(!v23Chunk32kEnabledFor(""));
+    try t.expect(!v23Chunk32kEnabledFor("0"));
+    try t.expect(!v23Chunk32kEnabledFor("false"));
+    try t.expect(!v23Chunk32kEnabledFor("off"));
+    try t.expect(v23Chunk32kEnabledFor("1"));
+    try t.expect(v23Chunk32kEnabledFor("true"));
+    try t.expect(v23Chunk32kEnabledFor("on"));
+    try t.expect(v23Chunk32kEnabledFor(" 1 "));
+
+    try t.expectEqual(@as(usize, 16384), resolveThorChunkRows(16384, 32768, null, null, null));
+    try t.expectEqual(@as(usize, 16384), resolveThorChunkRows(16384, 32768, null, "0", null));
+    try t.expectEqual(@as(usize, 11264), resolveThorChunkRows(11264, 16384, null, null, null));
+
+    // Opt-in TF_THOR_V23_CHUNK32K=1 selects 32768 on 35B (max_rows=32768) and 16384 on 80B (max_rows=16384)
+    try t.expectEqual(@as(usize, 32768), resolveThorChunkRows(16384, 32768, null, "1", null));
+    try t.expectEqual(@as(usize, 16384), resolveThorChunkRows(11264, 16384, null, "1", null));
+
+    // Legacy TF_THOR_CHUNK_SOLO still caps tight-RAM / memcheck runs when TF_THOR_V23_CHUNK_ROWS is unset
+    try t.expectEqual(@as(usize, 8192), resolveThorChunkRows(16384, 32768, "8192", "1", null));
+    try t.expectEqual(@as(usize, 32768), resolveThorChunkRows(16384, 32768, "32768", "0", null));
+
+    // TF_THOR_V23_CHUNK_ROWS sweeps 16384 / 24576 / 32768 cleanly even when TF_THOR_CHUNK_SOLO is set
+    try t.expectEqual(@as(usize, 16384), resolveThorChunkRows(16384, 32768, "32768", "1", "16384"));
+    try t.expectEqual(@as(usize, 24576), resolveThorChunkRows(16384, 32768, "32768", "1", "24576"));
+    try t.expectEqual(@as(usize, 32768), resolveThorChunkRows(16384, 32768, "16384", "0", "32768"));
+
+    // Malformed or out-of-range overrides fall through safely without OOB
+    for ([_][]const u8{ "", "0", "32769", "65536", "-1", "32k" }) |bad| {
+        try t.expectEqual(@as(?usize, null), parseV23ChunkRowsFor(bad, 32768));
+        try t.expectEqual(@as(usize, 32768), resolveThorChunkRows(16384, 32768, null, "1", bad));
+        try t.expectEqual(@as(usize, 16384), resolveThorChunkRows(16384, 32768, null, "0", bad));
+    }
+
+    // 32K NVFP4 scratch & offset safety invariants on Thor (sm_110: lane_reduce=false)
+    const max_32k: usize = 32768;
+    try t.expect(max_32k <= 65535); // CUDA grid.y limit (fn_copy_cols)
+    const pairs_32k = max_32k * slots;
+    try t.expect(pairs_32k <= @as(usize, std.math.maxInt(c_int)));
+    try t.expect(cdiv(max_32k, att_rows) * 16 <= (max_32k + 1) * 16);
+    if (dims == 2048) {
+        const z_thor: Sizes = .{ .lane_reduce = false, .slots = slots, .shared = moe_w };
+        const b16 = Scratch.bytes(16384, z_thor);
+        const b24 = Scratch.bytes(24576, z_thor);
+        const b32 = Scratch.bytes(32768, z_thor);
+        try t.expect(b16 < b24 and b24 < b32);
+        // 12,874 MiB device scratch at 32K (< 13 GiB), leaving > 50 GiB headroom on 128 GiB Thor with --parallel 16 & 32 GiB cache.
+        try t.expect(b32 < @as(usize, 13) << 30);
+        try t.expect(Scratch.hostAt(32768)[6] < @as(usize, 160) << 20);
     }
 }
 

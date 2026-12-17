@@ -268,6 +268,25 @@ pub fn shouldUseMediaW4A4(has_media: bool, lanes_len: usize, world: usize, min_m
 /// Auto-disabled whenever `logits == .all` (`flashnext-score-35b` / `prompt_logprobs`), multi-lane, multi-rank,
 /// training (`keep`/`moe_add`), non-prompt, `n < 16`, or `need * 2 > n`.
 /// V17-B3b opt-in L2-strip-tiled + uint4-vectorized Layer-1 PLE (`TF_THOR_V17_PLE_FUSE=1`, default OFF, bit-exact).
+/// V23 opt-in Layer-1 PLE `value_proj` direct BF16 output (`TF_THOR_V23_PLE_VAL_DIRECT=1`, default OFF).
+/// Eliminates the FP32 `s.ple_part` store (+128 MiB), `cuMemsetD8Async` (+256 MiB / ~1.0 ms), and `fn_sum_slices`
+/// (+640 MiB / ~2.8 ms) on 32K prefill when `thor_lane` already owns `lw.val` BF16 output directly into `s.ple_vals`.
+pub const v23_ple_val_direct_env = "TF_THOR_V23_PLE_VAL_DIRECT";
+
+pub fn v23PleValDirectEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+fn v23PleValDirectEnabled() bool {
+    return v23PleValDirectEnabledFor(if (std.c.getenv(v23_ple_val_direct_env)) |v| std.mem.span(v) else null);
+}
+
+pub fn shouldUseV23PleValDirect(enabled: bool, is_native_non_exl3: bool, thor_takes_bf16: bool) bool {
+    return enabled and is_native_non_exl3 and thor_takes_bf16;
+}
+
 pub const v17_ple_fuse_env = "TF_THOR_V17_PLE_FUSE";
 const v17_ple_strip_rows: usize = 1024;
 
@@ -361,6 +380,31 @@ pub fn v20GdnInPassMarksEnabledFor(raw: ?[]const u8) bool {
 pub fn v20GdnInPassMarksEnabled() bool {
     const raw = if (std.c.getenv(v20_gdn_inpass_marks_env)) |v| std.mem.span(v) else null;
     return v20GdnInPassMarksEnabledFor(raw);
+}
+
+/// V23 live HTTP 1x32K parity fix (`TF_THOR_V23_GDN_INPASS_MIN_M`, default 0 = OFF):
+/// When set to `<M>` (e.g. `4096`), enables segmented in-pass marks inside `tryV19Gdn2dG4` ONLY when `n >= M`,
+/// so long `32K/64K` live HTTP chat prompts with internal marks (e.g. `at=25`) keep V19 2D G=2 GDN active
+/// (`-45..80 ms` TTFT recovery) while short `code_edit` (`n=738 < 4096`) stays 100% unsplit (`15/15 Plain === Spec`).
+pub const v23_gdn_inpass_min_m_env = "TF_THOR_V23_GDN_INPASS_MIN_M";
+
+pub fn v23GdnInPassMinMFrom(raw: ?[]const u8) usize {
+    const s = raw orelse return 0;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return 0;
+    return std.fmt.parseInt(usize, t, 10) catch 0;
+}
+
+pub fn gdnInPassMarksAllowedFor(v20_raw: ?[]const u8, v23_min_m_raw: ?[]const u8, n: usize) bool {
+    if (v20GdnInPassMarksEnabledFor(v20_raw)) return true;
+    const min_m = v23GdnInPassMinMFrom(v23_min_m_raw);
+    return min_m > 0 and n >= min_m;
+}
+
+pub fn gdnInPassMarksAllowed(n: usize) bool {
+    const v20_raw = if (std.c.getenv(v20_gdn_inpass_marks_env)) |v| std.mem.span(v) else null;
+    const v23_raw = if (std.c.getenv(v23_gdn_inpass_min_m_env)) |v| std.mem.span(v) else null;
+    return gdnInPassMarksAllowedFor(v20_raw, v23_raw, n);
 }
 
 pub const V19GdnMarkSegKind = enum { bulk, mark_tile };
@@ -797,8 +841,20 @@ pub fn Pass(comptime Tri: type) type {
             // the rows' n-gram embeddings (host gathers from the mapped table) are already uploaded by `stage`
             _ = ids;
             _ = try self.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, n, 1);
-            const vsk = try self.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, n, 4);
-            try self.sumSlices(s.ple_part, s.ple_vals, true, n * dims, vsk);
+            const ple_val_direct = shouldUseV23PleValDirect(
+                v23PleValDirectEnabled(),
+                lw.val.native != null and lw.val.exl3 == null,
+                if (self.k.native_lane.thor) |tl|
+                    if (lw.val.native) |nw| tl.takesOut(self.stream, n, nw, lw.val.k, .bf16) else false
+                else
+                    false,
+            );
+            if (ple_val_direct) {
+                _ = try self.lane(s.ple_emb, s.ple_xs, lw.val, s.ple_vals, s.dummy, n, 1);
+            } else {
+                const vsk = try self.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, n, 4);
+                try self.sumSlices(s.ple_part, s.ple_vals, true, n * dims, vsk);
+            }
             if (self.lanes.len == 0 and self.hooks.tail == null and self.hooks.prompt and dims % 128 == 0 and streams == 4) {
                 var cuts_arr: [2]usize = .{ 0, 0 };
                 var ci: usize = 0;
@@ -996,7 +1052,7 @@ pub fn Pass(comptime Tri: type) type {
                 mark_rows[mi] = m.at - self.pos0;
                 if (m.at < self.pos0 + n) has_internal_mark = true else has_end_mark = true;
             }
-            if (has_internal_mark and !v20GdnInPassMarksEnabled()) return false;
+            if (has_internal_mark and !gdnInPassMarksAllowed(n)) return false;
 
             const sl = cuda.thor_lane.tryAcquireWeightMxfp8(self.stream, n, out_w) orelse return false;
             const st_dst = if (keep.state_out != 0) keep.state_out else self.seq.state[li].ptr;
@@ -2959,4 +3015,39 @@ test "V21 Strike 4D: solo/window QSA Top-512 defaults OFF and picks register-cac
     try t.expectEqual(@as(usize, 3), v21QsaSelectTier(8192));  // 32K ctx -> 256x32
     try t.expectEqual(@as(usize, 4), v21QsaSelectTier(12000)); // 48K ctx -> 512x32
     try t.expectEqual(@as(usize, 5), v21QsaSelectTier(32768)); // 128K ctx -> 512x64
+}
+
+test "V23 Layer-1 PLE value_proj direct BF16 gate: strict default-OFF invariance and thor_lane guard" {
+    const t = std.testing;
+    try t.expect(!v23PleValDirectEnabledFor(null));
+    try t.expect(!v23PleValDirectEnabledFor(""));
+    try t.expect(!v23PleValDirectEnabledFor("0"));
+    try t.expect(!v23PleValDirectEnabledFor("false"));
+    try t.expect(v23PleValDirectEnabledFor("1"));
+    try t.expect(v23PleValDirectEnabledFor("true"));
+    try t.expect(v23PleValDirectEnabledFor("on"));
+
+    try t.expect(!shouldUseV23PleValDirect(false, true, true));
+    try t.expect(!shouldUseV23PleValDirect(true, false, true));
+    try t.expect(!shouldUseV23PleValDirect(true, true, false));
+    try t.expect(shouldUseV23PleValDirect(true, true, true));
+}
+
+test "V23 Target D-C TF_THOR_V23_GDN_INPASS_MIN_M defaults OFF and gates long-prompt in-pass marks safely" {
+    const t = std.testing;
+    try t.expectEqualStrings("TF_THOR_V23_GDN_INPASS_MIN_M", v23_gdn_inpass_min_m_env);
+    try t.expectEqual(@as(usize, 0), v23GdnInPassMinMFrom(null));
+    try t.expectEqual(@as(usize, 0), v23GdnInPassMinMFrom("0"));
+    try t.expectEqual(@as(usize, 0), v23GdnInPassMinMFrom("off"));
+    try t.expect(!gdnInPassMarksAllowedFor(null, null, 738));
+    try t.expect(!gdnInPassMarksAllowedFor("0", "0", 16384));
+    try t.expect(!gdnInPassMarksAllowedFor("0", null, 32768));
+
+    try t.expectEqual(@as(usize, 4096), v23GdnInPassMinMFrom("4096"));
+    try t.expect(!gdnInPassMarksAllowedFor("0", "4096", 738));
+    try t.expect(!gdnInPassMarksAllowedFor("0", "4096", 4095));
+    try t.expect(gdnInPassMarksAllowedFor("0", "4096", 4096));
+    try t.expect(gdnInPassMarksAllowedFor("0", "4096", 16384));
+    try t.expect(gdnInPassMarksAllowedFor("0", "4096", 32768));
+    try t.expect(gdnInPassMarksAllowedFor("1", null, 738));
 }

@@ -482,3 +482,30 @@ TF_THOR_NAT_TMA(tf_thor_down32_16_nat, false, 32, 8, 3, 4, 4, true)
 TF_THOR_NAT_TMA(tf_thor_up64_nat, true, 64, 5, 3, 2, 8, false)
 TF_THOR_NAT_TMA(tf_thor_down64_nat, false, 64, 5, 3, 2, 8, false)
 TF_THOR_NAT_TMA(tf_thor_down64_16_nat, false, 64, 5, 3, 2, 8, true)
+
+// ==============================================================================================================
+// V23 Track 1B (`V23 FAST` `TF_THOR_V23_MOE_FAST_SCATTER=1`, default OFF):
+//   Direct L2-hot BF16 pre-seed + 2-CTA untimed spin (`nobt`) 128-bit REDG.E.ADD.BF16x8 MoE DOWN (ZERO fold!).
+// ==============================================================================================================
+extern "C" __global__ void __launch_bounds__(256, 6)
+tf_thor_v23_seed_out_bf16(__nv_bfloat16* __restrict__ out_bf16, const __nv_bfloat16* __restrict__ shared_bf16,
+                          const float* __restrict__ wts, int slots, int row_lo, int band_rows, int col_lo,
+                          int tile_cols, int N, int do_discard_sh) {
+  tf_thor_w4a4::seed_out_bf16_v23_impl(out_bf16, shared_bf16, wts, slots, row_lo, band_rows, col_lo, tile_cols, N,
+                                       do_discard_sh);
+}
+
+extern "C" __global__ __cluster_dims__(2, 1, 1) void __launch_bounds__(tf_thor_w4a4::W4_DN13_THREADS, 1)
+tf_thor_down_w4a4_v23_fast_2cta(const uint8_t* __restrict__ XSF, int sf_stride, const uint8_t* __restrict__ W_sfa,
+                                const float* __restrict__ scale, int KG, int NB, const int* __restrict__ band_items,
+                                const int* __restrict__ band_offs, const uint2* __restrict__ pair_meta,
+                                __nv_bfloat16* __restrict__ out_bf16, int M_rows, int N, int num_bands,
+                                const __grid_constant__ CUtensorMap tmx_fp4,
+                                const __grid_constant__ CUtensorMap tmx_w_fp4, int* __restrict__ dyn_ctr,
+                                int tpu_override, int cg_only, int band_only, const uint8_t* __restrict__ act_q_ptr,
+                                int act_q_stride, int discard_act, int act_pin_flags) {
+  tf_thor_w4a4::body_down_w4a4_v23_fast_2cta_impl(XSF, sf_stride, W_sfa, scale, KG, NB, band_items, band_offs,
+                                                  pair_meta, out_bf16, M_rows, N, num_bands, &tmx_fp4, &tmx_w_fp4,
+                                                  dyn_ctr, tpu_override, cg_only, band_only, act_q_ptr, act_q_stride,
+                                                  discard_act, act_pin_flags);
+}

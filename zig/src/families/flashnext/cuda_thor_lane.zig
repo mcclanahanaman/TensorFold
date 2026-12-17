@@ -169,8 +169,11 @@ pub fn parseThorChunk(v: ?[]const u8) usize {
 
 pub fn defaultChunk(capability: u32) ?usize {
     if (capability != cuda.thor_lane.capability) return null;
-    const raw = if (std.c.getenv(thor_chunk_env)) |v| std.mem.span(v) else null;
-    return parseThorChunk(raw);
+    const parts = @import("cuda_batch_state.zig");
+    const legacy_raw = if (std.c.getenv(thor_chunk_env)) |v| std.mem.span(v) else null;
+    const v23_on_raw = if (std.c.getenv(parts.v23_chunk32k_env)) |v| std.mem.span(v) else null;
+    const v23_rows_raw = if (std.c.getenv(parts.v23_chunk_rows_env)) |v| std.mem.span(v) else null;
+    return parts.resolveThorChunkRows(thor_chunk, thor_max_chunk, legacy_raw, v23_on_raw, v23_rows_raw);
 }
 
 test "Thor's pass: 11264 (80B) or 16384 (35B) default, env-selectable up to 32768 on 35B" {
