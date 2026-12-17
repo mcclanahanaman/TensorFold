@@ -16,7 +16,28 @@ const Lane = struct {
     offered: u32 = 0, // the grown tree's nodes the last verify carried, told to the drafter with its kept rows
     stepped: ?u64 = null, // a prompt pass going a step at a time: the prompt rows the drafter has been given
     warmed_last: bool = false, // true when prefill take() already absorbed prompt_len - 1
+    /// V20: final prompt chunk's drafter absorb deferred until after Token 0 flushes (0 ms TTFT draft tax).
+    deferred_prompt: ?DeferredPrompt = null,
 };
+
+const DeferredPrompt = struct {
+    features: be.Features,
+    start: u64,
+};
+
+pub const v20_defer_draft_absorb_env = "TF_THOR_V20_DEFER_DRAFT_ABSORB";
+
+pub fn deferDraftAbsorbEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return true;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0) return true;
+    return !(std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off"));
+}
+
+fn deferDraftAbsorbEnabled() bool {
+    const raw = if (std.c.getenv(v20_defer_draft_absorb_env)) |v| std.mem.span(v) else null;
+    return deferDraftAbsorbEnabledFor(raw);
+}
 
 pub const Drafted = struct {
     gpa: Allocator,
@@ -82,6 +103,7 @@ pub const Drafted = struct {
             vt.prefill_many = prefillMany;
             vt.many_rows = x.target.vtable.many_rows;
         }
+        vt.post_first = postFirst;
         x.vtable = vt;
         return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = &x.vtable };
     }
@@ -108,6 +130,37 @@ pub const Drafted = struct {
     fn cancelPrefill(ptr: *anyopaque, s: *Stream) anyerror!void {
         const target = self(ptr).target;
         try target.vtable.cancel_prefill.?(target.ptr, s);
+    }
+
+    fn flushDeferredPrompt(x: *Drafted, s: *Stream, lane: *Lane, dp: DeferredPrompt) !void {
+        const ids_p = s.prompt();
+        const warm_last = x.drafter.facts().prefill_warm_last_row;
+        const follow_start: usize = @min(@as(usize, @intCast(dp.start + 1)), ids_p.len);
+        const follow_len: usize = @min(@as(usize, dp.features.rows), ids_p.len - follow_start);
+        try x.drafter.absorb(&.{.{ .stream = s, .features = dp.features, .start = dp.start, .follow = ids_p[follow_start..][0..follow_len] }});
+        if (warm_last and dp.start + dp.features.rows == ids_p.len) {
+            lane.warmed_last = true;
+            lane.rows = true;
+        }
+    }
+
+    fn postFirst(ptr: *anyopaque, s: *Stream) anyerror!void {
+        const x = self(ptr);
+        var first_err: ?anyerror = null;
+        if (x.lanes.getPtr(s)) |lane| {
+            if (lane.deferred_prompt) |dp| {
+                lane.deferred_prompt = null;
+                if (!s.finished and !s.isCancelled()) {
+                    flushDeferredPrompt(x, s, lane, dp) catch |err| {
+                        first_err = err;
+                    };
+                }
+            }
+        }
+        x.target.postFirst(s) catch |err| {
+            if (first_err == null) first_err = err;
+        };
+        if (first_err) |err| return err;
     }
 
     /// The target's facts with the drafter's depth, step cost, prior, guard, batching and copy match; chains late.
@@ -263,6 +316,8 @@ pub const Drafted = struct {
     }
 
     /// A prompt chunk's rows (including the final prompt row when the drafter sets prefill_warm_last_row).
+    /// V20: on the final prompt chunk with `first_before_draft`, defer drafter absorb until `draft()` so
+    /// Token 0 flushes over HTTP immediately (`0 ms` draft-prefill TTFT tax; skipped if `max_new <= 1`/EOS).
     fn take(ptr: *anyopaque, s: *Stream, f: be.Features, start: u64) anyerror!void {
         const x = self(ptr);
         const ids = s.prompt();
@@ -271,6 +326,14 @@ pub const Drafted = struct {
         if (start >= limit) return;
         var rows = f;
         rows.rows = @intCast(@min(@as(u64, f.rows), limit - start));
+        if (x.target.first_before_draft and deferDraftAbsorbEnabled() and start + rows.rows >= limit and !s.promptOnly()) {
+            if (x.lanes.getPtr(s)) |lane| {
+                if (lane.deferred_prompt == null) {
+                    lane.deferred_prompt = .{ .features = rows, .start = start };
+                    return;
+                }
+            }
+        }
         const follow_start: usize = @min(@as(usize, @intCast(start + 1)), ids.len);
         const follow_len: usize = @min(@as(usize, rows.rows), ids.len - follow_start);
         try x.drafter.absorb(&.{.{ .stream = s, .features = rows, .start = start, .follow = ids[follow_start..][0..follow_len] }});
@@ -378,6 +441,10 @@ pub const Drafted = struct {
             if (r.lanes != null and !x.drafter.facts().trees) return error.TreesNotBuilt;
             const lane = x.lanes.getPtr(r.stream) orelse return error.NotDrafting;
             lane.filler = 0; // a new request supersedes fillers a copy round left unused
+            if (lane.deferred_prompt) |dp| {
+                lane.deferred_prompt = null;
+                try flushDeferredPrompt(x, r.stream, lane, dp);
+            }
             var pending: u32 = undefined;
             if (r.rows) |rows| {
                 // a tree's kept path names the window's rows out of order: the features of all up to its last

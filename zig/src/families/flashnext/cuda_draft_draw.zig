@@ -4,7 +4,7 @@ const cuda = @import("cuda");
 const mtp = @import("cuda_mtp.zig");
 const draw = @import("cuda_mtp_draw.zig");
 const mtp_draft = @import("cuda_mtp_draft.zig");
-pub const lanes_max = 64;
+pub const lanes_max = 128;
 pub fn scoreBytes(v: usize) usize {
     return lanes_max * v * 2;
 }

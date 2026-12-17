@@ -92,7 +92,7 @@ pub fn windowsBest(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
         cap = @max(cap, w.seq.cap);
     }
     if (total > e.chunk) return error.UnexpectedTensor;
-    var lanes_stk: [64]batch.Lane = undefined;
+    var lanes_stk: [128]batch.Lane = undefined;
     var ids_stk: [512]u32 = undefined;
     var untaught_stk: [512]bool = undefined;
     var scales_stk: [512]f32 = undefined;

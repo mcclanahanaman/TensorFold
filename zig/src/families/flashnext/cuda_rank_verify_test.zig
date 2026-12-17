@@ -20,9 +20,9 @@ test "shared verify frame: one and 32 windows round trip in window order" {
         rows[w] = .{ @intCast(w), @intCast(wt.vocab - 1 - w) };
         idss[w] = &rows[w];
     }
-    const all = try v.encode(&ids, &idss, 64, &raw);
-    try t.expectEqual(@as(usize, 12 * 32 + 4 * 64), all.len);
-    const f = try v.decode(all, v.max_windows, 64);
+    const all = try v.encode(&ids, &idss, v.max_windows * 2, &raw);
+    try t.expectEqual(@as(usize, 12 * v.max_windows + 4 * (v.max_windows * 2)), all.len);
+    const f = try v.decode(all, v.max_windows, v.max_windows * 2);
     for (0..v.max_windows) |w| {
         try t.expectEqual(ids[w], f.ids[w]);
         try t.expectEqualSlices(u32, &rows[w], f.window(w, &row));

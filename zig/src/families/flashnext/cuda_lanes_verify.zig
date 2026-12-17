@@ -6,7 +6,7 @@ const be = lanes.backend;
 const draw = @import("cuda_mtp_draw.zig");
 
 /// Windows a shared pass takes at most (a round's streams).
-const round_streams = 64;
+const round_streams = 128;
 
 /// The drafted windows verified in shared passes of up to `cap` rows (both ranks' at TP=2), then drawn.
 pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, drafted: []const usize, row_ids: []const [mtp.max_rows]u32, cap: usize) !void {

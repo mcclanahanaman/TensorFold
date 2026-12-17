@@ -9,7 +9,7 @@ const batch_state = @import("cuda_batch_state.zig");
 const dims = wt.dims;
 
 /// The most lanes one pooled call takes: its parts and their histories sit on the gather's own stack.
-pub const max_lanes: usize = 64;
+pub const max_lanes: usize = 128;
 
 /// TF_FLASHNEXT_GATHER_EARLY=1: a shared pass gathers every lane's rows in one pool call.
 pub fn gatherEarly() bool {
@@ -342,10 +342,11 @@ test "a pooled gather refuses parts whose outputs are not one buffer's consecuti
 test "a pooled pass takes 1 to 64 lanes, and the switch decides the rest" {
     try std.testing.expect(earlyLanes(true, 1));
     try std.testing.expect(earlyLanes(true, 64));
-    try std.testing.expect(!earlyLanes(true, 65));
+    try std.testing.expect(earlyLanes(true, 128));
+    try std.testing.expect(!earlyLanes(true, 129));
     try std.testing.expect(!earlyLanes(true, 0));
     try std.testing.expect(!earlyLanes(false, 4));
-    try std.testing.expectEqual(@as(usize, 64), max_lanes);
+    try std.testing.expectEqual(@as(usize, 128), max_lanes);
 }
 
 test "the shared pass takes the pooled gather before its own rows call a stream" {

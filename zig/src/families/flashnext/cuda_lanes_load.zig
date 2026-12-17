@@ -15,7 +15,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     var load_cache = @import("core").checkpoint.cache.Load.begin(io, o.tp > 1);
     defer load_cache.deinit();
     const Cuda = F.Cuda;
-    const round_streams = 64;
+    const round_streams = 128;
 
     if (o.context > prompt.max_tokens) return error.ContextOverWindow;
     if (o.segments != 1) return error.UnsupportedOption;

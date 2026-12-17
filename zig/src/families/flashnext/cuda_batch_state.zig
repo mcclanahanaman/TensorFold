@@ -157,6 +157,8 @@ pub const Hooks = struct {
     tail: ?*const @import("cuda_graph_tail.zig").Tail = null,
     head_k: u8 = 0, // .all rows greedy (1) or top_k <= 64 (k) take two-stage head; 0: full head
     head2_best: u64 = 0, // .all + k==1: [rows, 4] fp32 pre-reduced directly by Head2 (0: none)
+    /// V20: suppress tap ring capture on dead prefill chunks (max_new <= 1 or pre-SWA non-final chunks).
+    skip_taps: bool = false,
 };
 
 /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
@@ -173,18 +175,18 @@ pub const RollJobs = extern struct { j: [roll_jobs_max]RollJob = @splat(.{}), n:
 /// Device-table descriptors for SharedKey-invariant multi-lane PLE, GDN, streams copy, and batched late rollback.
 pub const PleLaneJob = extern struct { tail: u64 = 0, row0: c_int = 0, rows: c_int = 0 };
 pub const RollBatchJob = extern struct { win: u64 = 0, hist: u64 = 0, rows: u64 = 0, stride: c_longlong = 0, taps: c_int = 0, c: c_int = 0, keep: c_int = 0, _pad: c_int = 0 };
-pub const dev_max_lanes: usize = 64;
-pub const dev_front_stride: usize = 2576; // >= @sizeOf(gdn_recover.FrontLanes) = 2568
-pub const dev_recover_stride: usize = 2064; // >= @sizeOf(gdn_recover.RecoverLanes) = 2056
-pub const dev_keep_stride: usize = 2576; // >= @sizeOf(gdn_recover.KeepShiftLanes) = 2568
+pub const dev_max_lanes: usize = 128;
+pub const dev_front_stride: usize = 5136; // >= @sizeOf(gdn_recover.FrontLanes) = 5128
+pub const dev_recover_stride: usize = 4112; // >= @sizeOf(gdn_recover.RecoverLanes) = 4104
+pub const dev_keep_stride: usize = 5136; // >= @sizeOf(gdn_recover.KeepShiftLanes) = 5128
+pub const dev_head_stride: usize = 3088; // >= @sizeOf(CopyU4Batch) = 3080
 pub const dev_ple_off: usize = 0;
-pub const dev_streams_off: usize = dev_max_lanes * @sizeOf(PleLaneJob); // 1024
-pub const dev_front_off: usize = dev_streams_off + 1552; // 2576 (>= CopyU4Batch 1544)
+pub const dev_streams_off: usize = dev_max_lanes * @sizeOf(PleLaneJob); // 2048
+pub const dev_front_off: usize = dev_streams_off + dev_head_stride; // 5136 (>= CopyU4Batch 3080)
 pub const dev_recover_off: usize = dev_front_off + linear_n * dev_front_stride;
 pub const dev_keep_off: usize = dev_recover_off + linear_n * dev_recover_stride;
 pub const dev_roll_off: usize = dev_keep_off + linear_n * dev_keep_stride;
-pub const dev_roll_max: usize = 2048;
-pub const dev_head_stride: usize = 1552; // >= @sizeOf(CopyU4Batch) 1544
+pub const dev_roll_max: usize = 4096; // >= 128 lanes * 30 linear layers (3840) + PleLanesMeta + RLANE
 pub const dev_head_in_off: usize = 0;
 pub const dev_head_dout_off: usize = dev_head_stride;
 pub const dev_head_h_off: usize = 2 * dev_head_stride;

@@ -168,6 +168,8 @@ pub const Backend = struct {
         pieces: ?*const fn (ptr: *anyopaque, list: []const Piece) anyerror!void = null,
         /// Before a round's `finish` / `join` calls (Config.replay_runs): their shared work in one go.
         finals: ?*const fn (ptr: *anyopaque, streams: []const *Stream) anyerror!void = null,
+        /// V20: optional post-first-token hook called right after Token 0 commits & flushes (before draft/release).
+        post_first: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
     };
 
     /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).
@@ -220,6 +222,9 @@ pub const Backend = struct {
     pub fn firstRow(b: Backend, s: *Stream) !Row {
         const f = b.vtable.first_row orelse return error.LogprobsUnsupported;
         return f(b.ptr, s);
+    }
+    pub fn postFirst(b: Backend, s: *Stream) !void {
+        if (b.vtable.post_first) |f| return f(b.ptr, s);
     }
     pub fn release(b: Backend, s: *Stream) void {
         b.vtable.release(b.ptr, s);

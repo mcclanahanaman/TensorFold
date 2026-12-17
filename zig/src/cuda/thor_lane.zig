@@ -72,6 +72,76 @@ pub const v19_gdn_2d_hook_env = "TF_THOR_V19_GDN_2D_HOOK";
 /// V19 Strike #4 helper: opt-in load-time `W_qkv` (9856x2048) split into `W_gate` (4096x2048) + `W_qkv_idx` (5760x2048), default OFF.
 pub const v19_qkv_split_env = "TF_THOR_V19_QKV_SPLIT";
 pub const v19_strip_bucket: u64 = 1280;
+/// V21 Strike 1C: Mandatory >=2% autotune hysteresis (cherry-picked from V20 Wave-2 hygiene).
+/// A candidate must beat `best_ms` by >2% (`ms < best_ms * 0.98`) to replace it, preventing timer jitter algo flips.
+pub const autotune_hysteresis: f32 = 0.98;
+/// V21 Strike 1A: Opt-in un-fragmented macro-chunk GDN mode (`0`=OFF default, `1`=G=1 macro chunk, `2`=G=1 full-T, `3`=G=2 zero-contention macro-strip).
+pub const v21_gdn_macro_env = "TF_THOR_V21_GDN_MACRO";
+pub const v21_gdn_macro_chunk_env = "TF_THOR_V21_GDN_MACRO_CHUNK";
+/// V21 Strike 1B (adapted from Apache-2.0 ALDRISE V8.2 by @robertjala & @Blackwellboy):
+/// Opt-in selective interior NVFP4 prefill mask on top of pure OCP MXFP8 (`TF_THOR_DENSE_MXFP8=1 TF_THOR_HC_MXFP8=1`),
+/// keeping pure OCP MXFP8 on ALL dense projections for `rows < MIN` (short prompts/decode) AND outer layers
+/// `0..skip_first-1` & `num_layers-skip_last..num_layers-1`, upgrading ONLY interior layers on `rows >= MIN` to NVFP4:
+///   0 = OFF (default, 100% V19.1 bit-exact)
+///   1 = interior GDN `in_proj` (12352x2048) ONLY (ALDRISE V8.2 `Q4_PF_NVFP4_MASK=1` equivalent)
+///   2 = interior GDN `in_proj` + interior `shared_expert` (gate/up/stitched/down) + interior `hc_down`
+pub const v21_pf_nvfp4_mask_env = "TF_THOR_V21_PF_NVFP4_MASK";
+pub const v21_pf_nvfp4_min_env = "TF_THOR_V21_PF_NVFP4_MIN";
+pub const v21_pf_nvfp4_skip_first_env = "TF_THOR_V21_PF_NVFP4_SKIP_FIRST";
+pub const v21_pf_nvfp4_skip_last_env = "TF_THOR_V21_PF_NVFP4_SKIP_LAST";
+pub const v21_pf_nvfp4_default_min: usize = 8192;
+pub const v21_pf_nvfp4_default_skip_first: usize = 8;
+pub const v21_pf_nvfp4_default_skip_last: usize = 8;
+
+/// Require >= 2% measured speedup before replacing the current best autotune candidate (`ms < best_ms * 0.98`).
+pub fn autotuneBeats(ms: f32, best_ms: f32) bool {
+    if (!(ms > 0.0) or !std.math.isFinite(ms)) return false;
+    if (!std.math.isFinite(best_ms)) return true;
+    return ms < best_ms * autotune_hysteresis;
+}
+
+pub fn v21GdnMacroModeFrom(v: ?[]const u8) u8 {
+    const s = v orelse return 0;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+    if (std.mem.eql(u8, s, "2")) return 2;
+    if (std.mem.eql(u8, s, "3")) return 3;
+    return 0;
+}
+
+pub fn v21GdnMacroChunkFrom(v: ?[]const u8, mode: u8) usize {
+    if (mode == 0 or mode == 2) return 0;
+    const def: usize = if (mode == 3) 1024 else 8192;
+    const hi: usize = if (mode == 3) 4096 else 32768;
+    const s = v orelse return def;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return def;
+    const clamped = std.math.clamp(parsed, 256, hi);
+    return (clamped / 128) * 128;
+}
+
+pub fn v21PfNvfp4MaskFrom(v: ?[]const u8) u8 {
+    const s = v orelse return 0;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+    if (std.mem.eql(u8, s, "2")) return 2;
+    return 0;
+}
+
+pub fn v21PfNvfp4MinFrom(v: ?[]const u8) usize {
+    const s = v orelse return v21_pf_nvfp4_default_min;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return v21_pf_nvfp4_default_min;
+    return @max(@as(usize, 512), parsed);
+}
+
+pub fn v21PfNvfp4SkipFrom(v: ?[]const u8, def: usize) usize {
+    const s = v orelse return def;
+    return std.fmt.parseInt(usize, s, 10) catch def;
+}
+
+/// Interior layer predicate (adapted from ALDRISE V8.2 `Q4_PF_NVFP4_SKIP_EARLY` / `SKIP_LATE`):
+/// returns true iff `layer_idx` is strictly inside `[skip_first, num_layers - skip_last)`.
+pub fn v21PfNvfp4AllowsLayer(layer_idx: usize, num_layers: usize, skip_first: usize, skip_last: usize) bool {
+    if (skip_first + skip_last >= num_layers) return false;
+    return layer_idx >= skip_first and layer_idx < num_layers - skip_last;
+}
 
 pub fn v19Gdn2dGroupsFrom(v: ?[]const u8) u8 {
     const s = v orelse return 2;
@@ -777,6 +847,12 @@ pub const Thor = struct {
     v19_gdn_strip_bucket: u64 = 640,
     v19_gdn_2d_hook_on: bool = false,
     v19_qkv_split_on: bool = false,
+    v21_gdn_macro: u8 = 0,
+    v21_gdn_macro_chunk: usize = 0,
+    v21_pf_nvfp4_mask: u8 = 0,
+    v21_pf_nvfp4_min: usize = v21_pf_nvfp4_default_min,
+    v21_pf_nvfp4_skip_first: usize = v21_pf_nvfp4_default_skip_first,
+    v21_pf_nvfp4_skip_last: usize = v21_pf_nvfp4_default_skip_last,
     l2_pin_on: bool = true,
     stream_set_attr: ?StreamSetAttr = null,
     stream_is_capturing: ?StreamIsCapturing = null,
@@ -811,6 +887,10 @@ pub const Thor = struct {
     cached_bf16: std.AutoHashMapUnmanaged(u64, DeviceBuffer) = .empty,
     /// V19 Strike #2: per-layer permuted GDN `W_qkvz[4]` + `W_ab` cache (keyed by w.codes, opt-in default OFF).
     cached_gdn_2d: std.AutoHashMapUnmanaged(u64, CachedGdn2dSplit) = .empty,
+    /// V21 Strike 1B: dual-cached NVFP4 GDN 2D split for interior layers when MXFP8 split is also retained for `m < MIN`.
+    cached_gdn_2d_nvfp4: std.AutoHashMapUnmanaged(u64, CachedGdn2dSplit) = .empty,
+    /// V21 Strike 1B: set of MXFP8 weight `w.codes` opted into selective interior NVFP4 dispatch at `m >= v21_pf_nvfp4_min`.
+    v21_pf_nvfp4_weights: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// V19 Strike #4 helper: per-layer split DSA `W_gate` + `W_qkv_idx` cache (keyed by w.codes, opt-in default OFF).
     cached_qkv_split: std.AutoHashMapUnmanaged(u64, CachedQkvSplit) = .empty,
     /// Opt-in deferred GDN `in_proj` state when `TF_THOR_V19_GDN_2D_HOOK=1` bridges `thor_lane.run` -> `cuda_thor_gdn.launchMx8`.
@@ -851,6 +931,12 @@ pub const Thor = struct {
         const v19_gdn_strip_bucket = v19Gdn2dStripBucketFrom(if (std.c.getenv(v19_gdn_2d_strip_env)) |v| std.mem.span(v) else null, v19_gdn_2d_groups);
         const v19_gdn_2d_hook_on = v19_gdn_2d_g4_on and optIn(if (std.c.getenv(v19_gdn_2d_hook_env)) |v| std.mem.span(v) else null);
         const v19_qkv_split_on = optIn(if (std.c.getenv(v19_qkv_split_env)) |v| std.mem.span(v) else null);
+        const v21_gdn_macro = v21GdnMacroModeFrom(if (std.c.getenv(v21_gdn_macro_env)) |v| std.mem.span(v) else null);
+        const v21_gdn_macro_chunk = v21GdnMacroChunkFrom(if (std.c.getenv(v21_gdn_macro_chunk_env)) |v| std.mem.span(v) else null, v21_gdn_macro);
+        const v21_pf_nvfp4_mask_req = v21PfNvfp4MaskFrom(if (std.c.getenv(v21_pf_nvfp4_mask_env)) |v| std.mem.span(v) else null);
+        const v21_pf_nvfp4_min = v21PfNvfp4MinFrom(if (std.c.getenv(v21_pf_nvfp4_min_env)) |v| std.mem.span(v) else null);
+        const v21_pf_nvfp4_skip_first = v21PfNvfp4SkipFrom(if (std.c.getenv(v21_pf_nvfp4_skip_first_env)) |v| std.mem.span(v) else null, v21_pf_nvfp4_default_skip_first);
+        const v21_pf_nvfp4_skip_last = v21PfNvfp4SkipFrom(if (std.c.getenv(v21_pf_nvfp4_skip_last_env)) |v| std.mem.span(v) else null, v21_pf_nvfp4_default_skip_last);
         const mx8_wanted = enabled(if (std.c.getenv(mx8_gemm_env)) |v| std.mem.span(v) else null);
         const mx8_min_n = mx8MinNFrom(if (std.c.getenv(mx8_min_n_env)) |v| std.mem.span(v) else null);
         const mx8_min_k = mx8MinKFromV161(if (std.c.getenv(mx8_min_k_env)) |v| std.mem.span(v) else null, v161_c64_tcgen05_on);
@@ -900,7 +986,7 @@ pub const Thor = struct {
         const repack_fp4_nvfp4 = if (fp4_nvfp4_wanted) mod.function("tf_thor_lane_repack_fp4_nvfp4") catch null else null;
         const quant_fp4_nvfp4 = if (fp4_nvfp4_wanted) mod.function("tf_thor_lane_quant_fp4_nvfp4") catch null else null;
         const repack_rht4_nvfp4 = if (rht4_nvfp4_wanted) mod.function("tf_thor_lane_repack_rht4_nvfp4") catch null else null;
-        const quant_rht4_nvfp4 = if (rht4_nvfp4_wanted or mx8_nvfp4_wanted) mod.function("tf_thor_lane_quant_rht4_nvfp4") catch null else null;
+        const quant_rht4_nvfp4 = if (rht4_nvfp4_wanted or mx8_nvfp4_wanted or v21_pf_nvfp4_mask_req != 0) mod.function("tf_thor_lane_quant_rht4_nvfp4") catch null else null;
         const swiglu_rht4_nvfp4 = if (f1_epiq_on) mod.function("tf_thor_shared_swiglu_rht4_nvfp4") catch null else null;
         const swiglu_fp4_nvfp4 = if (f1_epiq_on) mod.function("tf_thor_shared_swiglu_fp4_nvfp4") catch null else null;
         const swiglu_mxfp8 = if (f1_epiq_on) mod.function("tf_thor_shared_swiglu_mxfp8") catch null else null;
@@ -910,6 +996,7 @@ pub const Thor = struct {
         const fp4_nvfp4_on = fp4_nvfp4_wanted and max_cache_bytes > 0 and layout_create_raw != null and repack_fp4_nvfp4 != null and quant_fp4_nvfp4 != null;
         const rht4_nvfp4_on = rht4_nvfp4_wanted and max_cache_bytes > 0 and layout_create_raw != null and repack_rht4_nvfp4 != null and quant_rht4_nvfp4 != null;
         const mx8_nvfp4_on = mx8_nvfp4_wanted and max_cache_bytes > 0 and layout_create_raw != null and quant_rht4_nvfp4 != null;
+        const v21_pf_nvfp4_mask: u8 = if (v21_pf_nvfp4_mask_req != 0 and max_cache_bytes > 0 and layout_create_raw != null and quant_rht4_nvfp4 != null) v21_pf_nvfp4_mask_req else 0;
         var l2_max_win: usize = 0;
         var lib = d.lib;
         const set_attr = if (l2_pin_on) lib.lookup(StreamSetAttr, "cuStreamSetAttribute") else null;
@@ -979,6 +1066,12 @@ pub const Thor = struct {
             .v19_gdn_strip_bucket = v19_gdn_strip_bucket,
             .v19_gdn_2d_hook_on = v19_gdn_2d_hook_on,
             .v19_qkv_split_on = v19_qkv_split_on,
+            .v21_gdn_macro = v21_gdn_macro,
+            .v21_gdn_macro_chunk = v21_gdn_macro_chunk,
+            .v21_pf_nvfp4_mask = v21_pf_nvfp4_mask,
+            .v21_pf_nvfp4_min = v21_pf_nvfp4_min,
+            .v21_pf_nvfp4_skip_first = v21_pf_nvfp4_skip_first,
+            .v21_pf_nvfp4_skip_last = v21_pf_nvfp4_skip_last,
             .l2_pin_on = l2_pin_on,
             .stream_set_attr = if (l2_max_win > 0) set_attr else null,
             .stream_is_capturing = stream_is_capturing,
@@ -1012,6 +1105,14 @@ pub const Thor = struct {
         } else {
             std.log.info("thor lane: prompt rows (>= {d}) of MXFP8/BF16 lane weights on cuBLASLt ({s}=0 keeps qmmf.cu)", .{ min_rows, env });
         }
+        if (v21_pf_nvfp4_mask != 0) {
+            std.log.info("thor lane v21 selective interior NVFP4 mask={d} active (min_rows={d}, skip_first={d}, skip_last={d}; ALDRISE V8.2 policy: MXFP8 on <min_rows & outer layers)", .{
+                v21_pf_nvfp4_mask,
+                v21_pf_nvfp4_min,
+                v21_pf_nvfp4_skip_first,
+                v21_pf_nvfp4_skip_last,
+            });
+        }
         return t;
     }
 
@@ -1029,6 +1130,10 @@ pub const Thor = struct {
         var git = t.cached_gdn_2d.valueIterator();
         while (git.next()) |g| g.free();
         t.cached_gdn_2d.deinit(t.gpa);
+        var gnit = t.cached_gdn_2d_nvfp4.valueIterator();
+        while (gnit.next()) |g| g.free();
+        t.cached_gdn_2d_nvfp4.deinit(t.gpa);
+        t.v21_pf_nvfp4_weights.deinit(t.gpa);
         var qit = t.cached_qkv_split.valueIterator();
         while (qit.next()) |q| q.free();
         t.cached_qkv_split.deinit(t.gpa);
@@ -1156,8 +1261,49 @@ pub const Thor = struct {
             t.act_cache.valid = false;
             t.prequant.clearAll();
         }
-        if (t.v19_gdn_2d_g4_on and w.n == 12352 and w.k == 2048) {
-            _ = t.prepareGdn2dSplit(s, w) catch null;
+        if (w.mode == .mxfp8 and t.v21_pf_nvfp4_mask != 0 and t.isV21PfNvfp4Weight(w.codes)) {
+            // V21 Strike 1B: pre-cache RHT-64 NVFP4 alongside MXFP8 for interior layer at `m >= v21_pf_nvfp4_min`.
+            if (t.useNvfp4(t.v21_pf_nvfp4_min, w)) {
+                if ((t.getOrCacheNvfp4(s, w) catch null) != null) {
+                    if (w.n % 8 == 0) _ = t.planNvfp4Bucket(s, t.v21_pf_nvfp4_min, w.n, k, .bf16, 0) catch {};
+                    _ = t.planNvfp4Bucket(s, t.v21_pf_nvfp4_min, w.n, k, .f32, 0) catch {};
+                    if (t.strip_autotune_on and w.n == 12352 and w.k == 2048 and t.v21_gdn_macro == 1 and t.v21_gdn_macro_chunk > 0 and t.v21_gdn_macro_chunk < 4096) {
+                        const mb = autotuneBucket(t.v21_gdn_macro_chunk);
+                        _ = t.planNvfp4Bucket(s, t.v21_gdn_macro_chunk, w.n, k, .bf16, mb) catch {};
+                    }
+                    if (t.strip_autotune_on and ((w.n == 512 or w.n == 1024) and w.k == 2048)) {
+                        _ = t.planNvfp4Bucket(s, 2048, w.n, k, .bf16, 2048) catch {};
+                        _ = t.planNvfp4Bucket(s, 4096, w.n, k, .bf16, 4096) catch {};
+                    }
+                    if (t.strip_autotune_on and w.n == 2048 and w.k == 512) {
+                        _ = t.planNvfp4Bucket(s, 2048, w.n, k, .bf16, 2048) catch {};
+                        _ = t.planNvfp4Bucket(s, 4096, w.n, k, .bf16, 4096) catch {};
+                        _ = t.planNvfp4Bucket(s, 2048, w.n, k, .f32, 2048) catch {};
+                        _ = t.planNvfp4Bucket(s, 4096, w.n, k, .f32, 4096) catch {};
+                    }
+                }
+            } else if (t.v161_c64_tcgen05_on and t.useNvfp4Padded(t.v21_pf_nvfp4_min, w)) {
+                const n_eff = paddedN(w);
+                if ((t.getOrCacheNvfp4WithN(s, w, n_eff) catch null) != null) {
+                    _ = t.planNvfp4Bucket(s, t.v21_pf_nvfp4_min, n_eff, k, .f32, 0) catch {};
+                }
+            }
+            t.act_cache.valid = false;
+            t.prequant.clearAll();
+        }
+        if (t.v21_gdn_macro == 1 and t.strip_autotune_on and w.n == 12352 and w.k == 2048 and t.v21_gdn_macro_chunk > 0 and t.v21_gdn_macro_chunk < 4096) {
+            _ = t.prepareStrip(s, w, t.v21_gdn_macro_chunk, .bf16) catch false;
+            t.act_cache.valid = false;
+            t.prequant.clearAll();
+        }
+        if ((t.v19_gdn_2d_g4_on or t.v21_gdn_macro == 3) and w.n == 12352 and w.k == 2048) {
+            if (t.cached_mx8.contains(w.codes)) {
+                _ = t.prepareGdn2dSplitForKind(s, w, .mx8) catch null;
+            }
+            if (t.cached_nvfp4.contains(w.codes)) {
+                const nk: ActKind = if (w.mode == .fp4) .nvfp4_plain else .nvfp4_rht4;
+                _ = t.prepareGdn2dSplitForKind(s, w, nk) catch null;
+            }
             t.act_cache.valid = false;
             t.prequant.clearAll();
         }
@@ -1209,11 +1355,29 @@ pub const Thor = struct {
         return t.useNvfp4Padded(t.min_rows, w) or t.useMx8Padded(t.min_rows, w);
     }
 
+    pub fn v21PfNvfp4Enabled(t: *const Thor) bool {
+        return t.v21_pf_nvfp4_mask != 0;
+    }
+
+    pub fn registerV21PfNvfp4Weight(t: *Thor, codes: u64) !void {
+        if (t.v21_pf_nvfp4_mask == 0 or codes == 0) return;
+        try t.v21_pf_nvfp4_weights.put(t.gpa, codes, {});
+    }
+
+    pub fn isV21PfNvfp4Weight(t: *const Thor, codes: u64) bool {
+        return t.v21_pf_nvfp4_mask != 0 and t.v21_pf_nvfp4_weights.contains(codes);
+    }
+
+    pub fn v21PfNvfp4Matches(t: *const Thor, m: usize, codes: u64) bool {
+        return t.v21_pf_nvfp4_mask != 0 and t.quant_rht4_nvfp4 != null and
+            m >= t.v21_pf_nvfp4_min and t.v21_pf_nvfp4_weights.contains(codes);
+    }
+
     pub fn useNvfp4Padded(t: *const Thor, m: usize, w: qmmf.Weight) bool {
         if (!t.v161_c64_tcgen05_on) return false;
         const ok_fp4 = w.mode == .fp4 and t.fp4_nvfp4;
         const ok_rht4 = w.mode == .rht4 and t.rht4_nvfp4 and w.row_scales != 0;
-        const ok_mx8 = w.mode == .mxfp8 and t.mx8_nvfp4;
+        const ok_mx8 = w.mode == .mxfp8 and (t.mx8_nvfp4 or t.v21PfNvfp4Matches(m, w.codes));
         if (!ok_fp4 and !ok_rht4 and !ok_mx8) return false;
         const n_eff = paddedN(w);
         if (w.n < v161_padded_min_n or w.n % 4 != 0 or n_eff > w.npad) return false;
@@ -1400,7 +1564,7 @@ pub const Thor = struct {
     fn useNvfp4(t: *const Thor, m: usize, w: qmmf.Weight) bool {
         const ok_fp4 = w.mode == .fp4 and t.fp4_nvfp4;
         const ok_rht4 = w.mode == .rht4 and t.rht4_nvfp4 and w.row_scales != 0;
-        const ok_mx8 = w.mode == .mxfp8 and t.mx8_nvfp4;
+        const ok_mx8 = w.mode == .mxfp8 and (t.mx8_nvfp4 or t.v21PfNvfp4Matches(m, w.codes));
         if (!ok_fp4 and !ok_rht4 and !ok_mx8) return false;
         if (w.n < t.nvfp4_min_n or w.k < t.nvfp4_min_k or w.n % 16 != 0 or w.k % 128 != 0) return false;
         return Nvfp4Layout.actOnly(m, w.k).total <= scratch_bytes;
@@ -1938,7 +2102,7 @@ pub const Thor = struct {
         if (!t.f1_epiq_on or width % 64 != 0 or w_down.k != width or m < t.min_rows) return false;
         if (t.useNvfp4(m, w_down) and t.cached_nvfp4.contains(w_down.codes)) {
             if (w_down.mode == .fp4) return t.swiglu_fp4_nvfp4 != null;
-            if (w_down.mode == .rht4) return t.swiglu_rht4_nvfp4 != null;
+            if (w_down.mode == .rht4 or w_down.mode == .mxfp8) return t.swiglu_rht4_nvfp4 != null;
         }
         if (w_down.mode != .fp4 and t.useMx8(m, w_down) and t.cached_mx8.contains(w_down.codes)) {
             return t.swiglu_mxfp8 != null;
@@ -1956,7 +2120,7 @@ pub const Thor = struct {
             const off = t.prequant.findDisjointOffset(lay.total, scratch_bytes) orelse return false;
             const x_q = t.scratch.ptr + off + lay.x_q;
             const x_sf = t.scratch.ptr + off + lay.x_sf;
-            if (w_down.mode == .rht4) {
+            if (w_down.mode == .rht4 or w_down.mode == .mxfp8) {
                 const f = t.swiglu_rht4_nvfp4 orelse return false;
                 const total_warps: usize = (rp_m * (width / 64)) / 4;
                 var a: launch_.Args = .{};
@@ -2264,7 +2428,7 @@ pub const Thor = struct {
             const ms = (ev_start.elapsedMs(ev_end) catch continue) * 0.5;
             tested += 1;
             if (i == fallback_idx) h0_ms = ms;
-            if (ms > 0.0 and ms < best_ms) {
+            if (autotuneBeats(ms, best_ms)) {
                 best_ms = ms;
                 best_idx = i;
             }
@@ -2594,42 +2758,72 @@ pub const Thor = struct {
         return true;
     }
 
-    /// True iff `w` (`W_in_proj` 12352x2048) has cached V19 2D G=4 head-group weights (`W_qkvz[4]` + `W_ab`).
+    /// True iff `w` (`W_in_proj` 12352x2048) has cached V19 2D G=2/G=4 head-group weights (`W_qkvz` + `W_ab`).
     pub fn hasGdn2dSplit(t: *const Thor, w: qmmf.Weight) bool {
-        return t.cached_gdn_2d.contains(w.codes);
+        return t.cached_gdn_2d.contains(w.codes) or t.cached_gdn_2d_nvfp4.contains(w.codes);
     }
 
     pub fn getGdn2dSplit(t: *const Thor, w: qmmf.Weight) ?*const CachedGdn2dSplit {
-        return t.cached_gdn_2d.getPtr(w.codes);
+        return t.cached_gdn_2d.getPtr(w.codes) orelse t.cached_gdn_2d_nvfp4.getPtr(w.codes);
     }
 
-    /// Permute cached `W_in_proj` (12352x2048 NVFP4 or MXFP8) ONCE into 4x3072 `W_qkvz[g]` + `W_ab` (`N=128` or `256`),
-    /// pre-warming cuBLASLt plans for both `bucket=1280` and `bucket=0`. 100% bit-exact with original `W_in_proj`.
+    /// Kind-aware lookup for dual-cached selective interior NVFP4 (`m < MIN` -> `.mx8`, `m >= MIN` -> `.nvfp4_rht4`).
+    pub fn getGdn2dSplitForKind(t: *const Thor, w: qmmf.Weight, want_kind: ActKind) ?*const CachedGdn2dSplit {
+        if (want_kind == .mx8) {
+            if (t.cached_gdn_2d.getPtr(w.codes)) |s| if (s.kind == .mx8) return s;
+            return null;
+        }
+        if (t.cached_gdn_2d_nvfp4.getPtr(w.codes)) |s| if (s.kind == want_kind) return s;
+        if (t.cached_gdn_2d.getPtr(w.codes)) |s| if (s.kind == want_kind) return s;
+        return null;
+    }
+
+    /// Permute cached `W_in_proj` (12352x2048 NVFP4 or MXFP8) ONCE into `W_qkvz[g]` + `W_ab`,
+    /// pre-warming cuBLASLt plans. 100% bit-exact with original `W_in_proj`.
     pub fn prepareGdn2dSplit(t: *Thor, s: Stream, w: qmmf.Weight) !?*const CachedGdn2dSplit {
-        if (w.n != 12352 or w.k != 2048) return null;
-        if (t.cached_gdn_2d.getPtr(w.codes)) |existing| return existing;
+        if (t.cached_nvfp4.contains(w.codes) and !t.cached_mx8.contains(w.codes)) {
+            return t.prepareGdn2dSplitForKind(s, w, if (w.mode == .fp4) .nvfp4_plain else .nvfp4_rht4);
+        }
+        if (t.cached_mx8.contains(w.codes)) {
+            return t.prepareGdn2dSplitForKind(s, w, .mx8);
+        }
+        if (t.cached_nvfp4.contains(w.codes)) {
+            return t.prepareGdn2dSplitForKind(s, w, if (w.mode == .fp4) .nvfp4_plain else .nvfp4_rht4);
+        }
+        return null;
+    }
+
+    /// Kind-aware V19/V21 GDN 2D split builder supporting simultaneous MXFP8 + NVFP4 splits for selective interior masking.
+    pub fn prepareGdn2dSplitForKind(t: *Thor, s: Stream, w: qmmf.Weight, want_kind: ActKind) !?*const CachedGdn2dSplit {
+        if (w.n != 12352 or w.k != 2048 or want_kind == .bf16) return null;
+        if (t.getGdn2dSplitForKind(w, want_kind)) |existing| return existing;
         var src_q: u64 = 0;
         var src_sf: u64 = 0;
         var w_inv_gs: f32 = 1.0;
-        var kind: ActKind = .bf16;
-        if (t.cached_nvfp4.get(w.codes)) |c| {
-            if (c.n_eff != w.n) return null;
-            src_q = c.buf.ptr;
-            src_sf = c.buf.ptr + c.sf_off;
-            w_inv_gs = c.w_inv_gs;
-            kind = if (w.mode == .fp4) .nvfp4_plain else .nvfp4_rht4;
-        } else if (t.cached_mx8.get(w.codes)) |c| {
+        const kind: ActKind = want_kind;
+        const use_nvfp4_map = (want_kind != .mx8 and t.cached_mx8.contains(w.codes));
+        if (want_kind == .mx8) {
+            const c = t.cached_mx8.get(w.codes) orelse return null;
             if (c.n_eff != w.n) return null;
             src_q = c.buf.ptr;
             src_sf = c.buf.ptr + c.sf_off;
             w_inv_gs = 1.0;
-            kind = .mx8;
-        } else return null;
+        } else {
+            const c = t.cached_nvfp4.get(w.codes) orelse return null;
+            if (c.n_eff != w.n) return null;
+            src_q = c.buf.ptr;
+            src_sf = c.buf.ptr + c.sf_off;
+            w_inv_gs = c.w_inv_gs;
+        }
 
-        const groups: u8 = t.v19_gdn_2d_groups;
+        const groups: u8 = if (t.v21_gdn_macro == 3) 2 else t.v19_gdn_2d_groups;
         const group_n: usize = if (groups == 2) 6144 else 3072;
         const map_kind: i32 = if (groups == 2) 4 else 0;
-        if (!t.prewarmSubWeightPlans(s, kind, group_n, w.k, t.v19_gdn_strip_bucket)) return null;
+        const strip_b: u64 = if (t.v21_gdn_macro == 3 and t.v21_gdn_macro_chunk > 0)
+            @intCast(t.v21_gdn_macro_chunk)
+        else
+            t.v19_gdn_strip_bucket;
+        if (!t.prewarmSubWeightPlans(s, kind, group_n, w.k, strip_b)) return null;
         // Probe minimum cuBLASLt-supported padded N for W_ab (64 real rows): prefer N=128 (8 MiB @ 32K), fallback N=256.
         const ab_n: usize = if (t.prewarmSubWeightPlans(s, kind, 128, w.k, 0))
             128
@@ -2648,14 +2842,19 @@ pub const Thor = struct {
         var ab = try t.gatherSubWeight(s, src_q, src_sf, kind, w_inv_gs, 1, 0, ab_n, w.k);
         errdefer ab.buf.free();
 
-        try t.cached_gdn_2d.put(t.gpa, w.codes, .{
+        const entry: CachedGdn2dSplit = .{
             .qkvz = qkvz,
             .groups = groups,
             .group_n = group_n,
             .ab = ab,
             .w_scale = w.scale,
             .kind = kind,
-        });
+        };
+        if (use_nvfp4_map) {
+            try t.cached_gdn_2d_nvfp4.put(t.gpa, w.codes, entry);
+            return t.cached_gdn_2d_nvfp4.getPtr(w.codes);
+        }
+        try t.cached_gdn_2d.put(t.gpa, w.codes, entry);
         return t.cached_gdn_2d.getPtr(w.codes);
     }
 
@@ -2820,6 +3019,52 @@ pub const Thor = struct {
         const sl = inp.sliceRows(r0);
         const bucket: u64 = if (t.strip_autotune_on) t.v19_gdn_strip_bucket else 0;
         return t.runCachedSubWeight(s, split.qkvz[g], split.w_scale, sl.x_q, sl.x_sf, cur, y_tile, .bf16, bucket);
+    }
+
+    /// V21 Strike 1A (`MACRO=3`): Run one zero-contention macro-strip of `W_qkvz[g]` using an explicit autotune bucket.
+    pub fn runGdn2dGroupMacroStrip(t: *Thor, s: Stream, split: *const CachedGdn2dSplit, g: usize, inp: QuantInput, r0: usize, cur: usize, y_tile: u64, bucket: u64) !void {
+        const sl = inp.sliceRows(r0);
+        const eff_bucket: u64 = if (t.strip_autotune_on) bucket else 0;
+        return t.runCachedSubWeight(s, split.qkvz[g], split.w_scale, sl.x_q, sl.x_sf, cur, y_tile, .bf16, eff_bucket);
+    }
+
+    /// V21 Strike 1A (`MACRO=1/2`): Direct cuBLASLt NVFP4/MXFP8 matmul on cached full weight `w` (`12352x2048`) and
+    /// 128-row-aligned slice `[r0 .. r0 + cur)` of pre-quantized `inp` (`acquireSplitInput`), strictly preserving
+    /// disjoint `out_q/out_sf` in `t.scratch` without touching `PrequantPool` or re-quantizing `X`.
+    pub fn runCachedFullSlice(
+        t: *Thor,
+        s: Stream,
+        w: qmmf.Weight,
+        inp: QuantInput,
+        r0: usize,
+        cur: usize,
+        y: u64,
+        out: qmmf.Out,
+        bucket: u64,
+    ) !void {
+        const sl = inp.sliceRows(r0);
+        const eff_bucket: u64 = if (t.strip_autotune_on) bucket else 0;
+        const zero: f32 = 0.0;
+        if (inp.kind == .mx8) {
+            const cw = t.cached_mx8.get(w.codes) orelse return error.NoAlgorithm;
+            if (cw.n_eff != w.n) return error.NoAlgorithm;
+            const w_q = cw.buf.ptr;
+            const w_sf = cw.buf.ptr + cw.sf_off;
+            const p = try t.planMx8Bucket(s, cur, w.n, w.k, out, eff_bucket);
+            try t.lt.check(t.lt.api.cublasLtMatmulDescSetAttribute(p.desc, lt_.desc_a_scale_pointer, &w_sf, @sizeOf(u64)), "set a scale ptr(full mx8)");
+            try t.lt.check(t.lt.api.cublasLtMatmulDescSetAttribute(p.desc, lt_.desc_b_scale_pointer, &sl.x_sf, @sizeOf(u64)), "set b scale ptr(full mx8)");
+            try t.lt.check(t.lt.api.cublasLtMatmul(t.handle, p.desc, &w.scale, w_q, p.a, sl.x_q, p.b, &zero, y, p.c, y, p.c, &p.algo, t.workspace.ptr, workspace_bytes, s.handle), "cublasLtMatmul(full mx8)");
+            return;
+        }
+        const cw = t.cached_nvfp4.get(w.codes) orelse return error.NoAlgorithm;
+        if (cw.n_eff != w.n) return error.NoAlgorithm;
+        const w_q = cw.buf.ptr;
+        const w_sf = cw.buf.ptr + cw.sf_off;
+        const p = try t.planNvfp4Bucket(s, cur, w.n, w.k, out, eff_bucket);
+        try t.lt.check(t.lt.api.cublasLtMatmulDescSetAttribute(p.desc, lt_.desc_a_scale_pointer, &w_sf, @sizeOf(u64)), "set a scale ptr(full nvfp4)");
+        try t.lt.check(t.lt.api.cublasLtMatmulDescSetAttribute(p.desc, lt_.desc_b_scale_pointer, &sl.x_sf, @sizeOf(u64)), "set b scale ptr(full nvfp4)");
+        const alpha: f32 = w.scale * cw.w_inv_gs * nvfp4_act_inv_gs;
+        try t.lt.check(t.lt.api.cublasLtMatmul(t.handle, p.desc, &alpha, w_q, p.a, sl.x_q, p.b, &zero, y, p.c, y, p.c, &p.algo, t.workspace.ptr, workspace_bytes, s.handle), "cublasLtMatmul(full nvfp4)");
     }
 
     /// V19 Strike #4 helper: run full-sequence `W_gate` (`[m, 4096]` contiguous BF16) once per DSA layer.
@@ -3684,4 +3929,42 @@ test "V19 QuantInput 128-row slice offsets and default-OFF flags" {
     const slm = qi_mx8.sliceRows(1280);
     try std.testing.expectEqual(@as(u64, 0x3000_0000 + 1280 * 2048), slm.x_q);
     try std.testing.expectEqual(@as(u64, 0x4000_0000 + 1280 * 64), slm.x_sf);
+}
+
+
+test "V21 >=2% autotune hysteresis and selective interior NVFP4 mask (ALDRISE V8.2 policy)" {
+    // Strike 1C: >=2% hysteresis rejects timer jitter while accepting real speedups.
+    try std.testing.expect(autotuneBeats(0.050, std.math.inf(f32)));
+    try std.testing.expect(!autotuneBeats(0.0, std.math.inf(f32)));
+    try std.testing.expect(!autotuneBeats(-0.01, std.math.inf(f32)));
+    try std.testing.expect(!autotuneBeats(std.math.nan(f32), 0.050));
+    try std.testing.expect(!autotuneBeats(0.099, 0.100));
+    try std.testing.expect(!autotuneBeats(0.0981, 0.100));
+    try std.testing.expect(!autotuneBeats(0.98, 1.0));
+    try std.testing.expect(autotuneBeats(0.0979, 0.100));
+
+    // Strike 1A: macro env defaults OFF.
+    try std.testing.expectEqual(@as(u8, 0), v21GdnMacroModeFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), v21GdnMacroModeFrom("0"));
+    try std.testing.expectEqual(@as(u8, 1), v21GdnMacroModeFrom("1"));
+    try std.testing.expectEqual(@as(u8, 2), v21GdnMacroModeFrom("2"));
+    try std.testing.expectEqual(@as(u8, 3), v21GdnMacroModeFrom("3"));
+    try std.testing.expectEqual(@as(usize, 8192), v21GdnMacroChunkFrom(null, 1));
+    try std.testing.expectEqual(@as(usize, 0), v21GdnMacroChunkFrom(null, 2));
+    try std.testing.expectEqual(@as(usize, 1024), v21GdnMacroChunkFrom(null, 3));
+    try std.testing.expectEqual(@as(usize, 768), v21GdnMacroChunkFrom("800", 1));
+
+    // Strike 1B: ALDRISE V8.2 selective interior NVFP4 mask defaults OFF, protects outer 8+8 layers & <8192 rows.
+    try std.testing.expectEqual(@as(u8, 0), v21PfNvfp4MaskFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), v21PfNvfp4MaskFrom("0"));
+    try std.testing.expectEqual(@as(u8, 1), v21PfNvfp4MaskFrom("1"));
+    try std.testing.expectEqual(@as(u8, 2), v21PfNvfp4MaskFrom("2"));
+    try std.testing.expectEqual(@as(usize, 8192), v21PfNvfp4MinFrom(null));
+    try std.testing.expectEqual(@as(usize, 512), v21PfNvfp4MinFrom("64"));
+    try std.testing.expectEqual(@as(usize, 8), v21PfNvfp4SkipFrom(null, v21_pf_nvfp4_default_skip_first));
+    for (0..40) |li| {
+        const expected = (li >= 8 and li < 32);
+        try std.testing.expectEqual(expected, v21PfNvfp4AllowsLayer(li, 40, 8, 8));
+    }
+    try std.testing.expect(!v21PfNvfp4AllowsLayer(0, 40, 20, 20));
 }

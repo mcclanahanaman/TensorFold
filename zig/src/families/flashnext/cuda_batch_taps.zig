@@ -39,7 +39,7 @@ pub const Plan = struct {
 pub var plan: Plan = .{};
 
 const Ring = struct { gen: u64, ptr: u64 };
-var rings: [128]Ring = undefined;
+var rings: [256]Ring = undefined;
 var held: usize = 0;
 
 pub const v16_cold_tap_clamp_env = "TF_THOR_V16_COLD_TAP_CLAMP";
@@ -171,6 +171,15 @@ fn ringOf(gen: u64) ?u64 {
 /// After layer `layer`'s attention read-out: the output of layer `layer - 1`, when tapped, into each row's ring.
 pub fn capture(pass: anytype, layer: usize, n: usize) !void {
     if (plan.n == 0 or layer == 0) return;
+    {
+        const P = switch (@typeInfo(@TypeOf(pass))) {
+            .pointer => |ptr| ptr.child,
+            else => @TypeOf(pass),
+        };
+        if (comptime @hasField(P, "hooks")) {
+            if (pass.hooks.skip_taps) return;
+        }
+    }
     if (pass.lanes.len > 0 and !activeForLanes(pass.lanes.len)) return;
     const slot = std.mem.indexOfScalar(u32, plan.layers[0..plan.n], @intCast(layer - 1)) orelse return;
     if (comptime !@hasDecl(@TypeOf(pass.tri), "tapRows")) return;

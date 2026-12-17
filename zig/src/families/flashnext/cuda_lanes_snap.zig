@@ -27,6 +27,23 @@ pub fn mediaInPassEnabled() bool {
     return mediaInPassEnabledFor(raw);
 }
 
+/// V20: Defer synchronous `snap.finish` (KV D2D copies) + `stream.synchronize()` + cache `hook.at` until
+/// `postFirst` right AFTER Token 0 SSE flushes over TCP (0 ms snapshot TTFT tax; 100% cache hit parity).
+/// Default ON; disable with `TF_THOR_V20_DEFER_SNAP_FINISH=0`.
+pub const v20_defer_snap_finish_env = "TF_THOR_V20_DEFER_SNAP_FINISH";
+
+pub fn deferFinishEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return true;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0) return true;
+    return !(std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off"));
+}
+
+pub fn deferFinishEnabled() bool {
+    const raw = if (std.c.getenv(v20_defer_snap_finish_env)) |v| std.mem.span(v) else null;
+    return deferFinishEnabledFor(raw);
+}
+
 /// Pure host-testable gate for `Snaps.cut` in-pass snapshotting:
 /// - Text-only (`has_media == false`): 100% identical to V16.5 (`media_inpass` has zero effect).
 /// - Multimodal (`has_media == true`): permitted only when `media_inpass == true` (`TF_THOR_V166_MEDIA_INPASS=1`).
@@ -69,13 +86,16 @@ pub fn Snaps(comptime Cuda: type) type {
                 l.seq.gdn_state_fmt == .f32,
                 self.engine.batch_k.gdn_recover != null,
             );
-            const tail_mark: ?usize = if (inpass and s.reuse.hook != null) blk: {
+            // V20: Only inject `tail_mark` when the prompt cache actually scheduled marks (`s.reuse.marks.len > 0`).
+            // Prevents `/v1/completions` (where `marks` is empty and `keepAt` rejects) from allocating/copying/freeing 334 MiB!
+            const tail_mark: ?usize = if (inpass and s.reuse.hook != null and s.reuse.marks.len > 0) blk: {
                 const tm = snap.preTailMark(ids.len, snap.pfSnapTail()) orelse break :blk null;
                 break :blk if (tm > at and tm < stop0) tm else null;
             } else null;
             var tail_inserted = false;
 
-            for (s.reuse.marks) |m| if (m > at and m < stop0) {
+            const keep_end_mark = inpass and stop0 < ids.len;
+            for (s.reuse.marks) |m| if (m > at and (m < stop0 or (keep_end_mark and m == stop0))) {
                 // Insert pre-tail mark in ascending order if it precedes `m`.
                 if (tail_mark) |tm| {
                     if (!tail_inserted and tm < m and n < parts.max_marks) {
@@ -101,7 +121,7 @@ pub fn Snaps(comptime Cuda: type) type {
                         continue;
                     } else |_| {} // no room for it now: the pass stops at the mark as before
                 }
-                return .{ .stop = m, .kept = n };
+                if (m < stop0) return .{ .stop = m, .kept = n };
             };
             if (tail_mark) |tm| if (!tail_inserted and n < parts.max_marks) {
                 if (snap.prepareModeFmt(self.gpa, self.engine.driver, tm, historyAt(l.seq.history, ids, at, tm), l.draft != null, l.seq.heads, l.seq.kv_nvfp4, l.seq.gdn_state_fmt)) |p| {
@@ -118,6 +138,43 @@ pub fn Snaps(comptime Cuda: type) type {
             for (l.prepared[0..marks.len]) |p| try snap.finish(self.stream, &l.seq, if (l.draft) |*d| d else null, p.?);
             try self.stream.synchronize();
             if (s.reuse.hook) |k| for (marks) |m| k.at(k.ptr, s, @intCast(m.at));
+        }
+
+        /// V20: Move in-pass prepared states from `l.prepared[0..kept]` to `l.deferred_snaps` so their KV finish copies
+        /// and `stream.synchronize()` run in `postFirst` right AFTER Token 0 flushes over TCP.
+        pub fn deferPrepared(l: anytype, kept: usize) void {
+            for (l.prepared[0..kept]) |*p| {
+                if (p.*) |x| {
+                    l.deferred_snaps[l.deferred_snaps_n] = x;
+                    l.deferred_snaps_n += 1;
+                    p.* = null;
+                }
+            }
+        }
+
+        /// V20: Finish all deferred in-pass snapshots in one batched sync and offer them to the prompt cache.
+        pub fn flushDeferred(self: *Cuda, s: *lanes.Stream, l: anytype) !void {
+            const n = l.deferred_snaps_n;
+            if (n == 0) return;
+            defer dropDeferred(self, l);
+            for (l.deferred_snaps[0..n]) |p| {
+                if (p) |x| try snap.finish(self.stream, &l.seq, if (l.draft) |*d| d else null, x);
+            }
+            try self.stream.synchronize();
+            if (s.reuse.hook) |k| {
+                for (l.deferred_snaps[0..n]) |p| {
+                    if (p) |x| k.at(k.ptr, s, @intCast(x.at));
+                }
+            }
+        }
+
+        /// Drop any deferred snapshots not claimed by the prompt cache.
+        pub fn dropDeferred(self: *Cuda, l: anytype) void {
+            for (l.deferred_snaps[0..l.deferred_snaps_n]) |*p| if (p.*) |x| {
+                snap.drop(self.gpa, self.stream, x);
+                p.* = null;
+            };
+            l.deferred_snaps_n = 0;
         }
 
         /// The kept states a chunk prepared that the cache did not take.
@@ -144,6 +201,10 @@ pub fn Snaps(comptime Cuda: type) type {
             const l = try self.lane(s);
             // a state its chunk kept on the way (TF_FLASHNEXT_KEEP_INPASS): the cache takes it as it is
             for (&l.prepared) |*p| if (p.*) |x| if (x.at == at) {
+                p.* = null;
+                return x;
+            };
+            for (l.deferred_snaps[0..l.deferred_snaps_n]) |*p| if (p.*) |x| if (x.at == at) {
                 p.* = null;
                 return x;
             };
@@ -216,4 +277,15 @@ test "V16.6-B1 media in-pass snapshot env gating preserves text invariance and u
     try t.expect(!allowInPass(true, true, true, true, true, false, true));
     try t.expect(!allowInPass(true, false, true, true, false, true, true));
     try t.expect(!allowInPass(true, false, true, true, true, false, false));
+}
+
+test "V20 TF_THOR_V20_DEFER_SNAP_FINISH defaults ON and disables cleanly with 0/false/off" {
+    const t = std.testing;
+    try t.expect(deferFinishEnabledFor(null));
+    try t.expect(deferFinishEnabledFor(""));
+    try t.expect(deferFinishEnabledFor("1"));
+    try t.expect(deferFinishEnabledFor("true"));
+    try t.expect(!deferFinishEnabledFor("0"));
+    try t.expect(!deferFinishEnabledFor("false"));
+    try t.expect(!deferFinishEnabledFor("OFF"));
 }

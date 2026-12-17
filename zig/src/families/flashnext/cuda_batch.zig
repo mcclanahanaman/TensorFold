@@ -344,12 +344,163 @@ pub fn v17L39LiveTailRows(
     return need;
 }
 
+/// V20: Keep V19.1 2D G=2 GDN (`tryV19Gdn2dG4`) active across internal prompt-cache marks (`at < pos0 + n`)
+/// by partitioning `[0, n)` on 128-row MXFP8 scale-tile boundaries into bulk 2D segments + <=128-row mark tiles.
+/// Eliminates the ~45 ms (32K) / ~90 ms (64K) silent fallback to V18 unstripped `gdnBlock` on marked chat prompts!
+/// Default ON (active whenever `TF_THOR_V19_GDN_2D_G4=1`); disable with `TF_THOR_V20_GDN_INPASS_MARKS=0`.
+pub const v20_gdn_inpass_marks_env = "TF_THOR_V20_GDN_INPASS_MARKS";
+
+pub fn v20GdnInPassMarksEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return true;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0) return true;
+    return !(std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off"));
+}
+
+pub fn v20GdnInPassMarksEnabled() bool {
+    const raw = if (std.c.getenv(v20_gdn_inpass_marks_env)) |v| std.mem.span(v) else null;
+    return v20GdnInPassMarksEnabledFor(raw);
+}
+
+pub const V19GdnMarkSegKind = enum { bulk, mark_tile };
+
+pub const V19GdnMarkSeg = struct {
+    start: usize = 0,
+    end: usize = 0,
+    kind: V19GdnMarkSegKind = .bulk,
+    /// Indices into the caller's mark table that land strictly inside `(start, end]` for a `.mark_tile`,
+    /// or at `end` for a `.bulk` segment.
+    mark_count: u8 = 0,
+    mark_idx: [parts.max_marks]u8 = .{ 0, 0 },
+};
+
+pub const V19GdnMarkPlan = struct {
+    segs: [parts.max_marks * 2 + 1]V19GdnMarkSeg = @splat(.{}),
+    n: usize = 0,
+};
+
+/// Pure host-testable 128-row-aligned segment planner for `tryV19Gdn2dG4` with up to `parts.max_marks` (2) marks.
+/// `mark_rows` contains each active mark's local row offset `1 <= r <= n` (0 = unused), not required to be sorted.
+pub fn planV19GdnMarkSegments(n: usize, mark_rows: [parts.max_marks]usize) V19GdnMarkPlan {
+    var order: [parts.max_marks]struct { row: usize, idx: u8 } = undefined;
+    var nm: usize = 0;
+    for (mark_rows, 0..) |r, i| {
+        if (r == 0 or r > n) continue;
+        order[nm] = .{ .row = r, .idx = @intCast(i) };
+        nm += 1;
+    }
+    if (nm == 2 and order[1].row < order[0].row) {
+        std.mem.swap(@TypeOf(order[0]), &order[0], &order[1]);
+    }
+
+    var plan: V19GdnMarkPlan = .{};
+    var cur: usize = 0;
+    var mi: usize = 0;
+    while (mi < nm) {
+        const r = order[mi].row;
+        if (r == n or (r & 127) == 0) {
+            // Exact 128-row boundary or chunk end: emit bulk `[cur, r)` and attach all marks at `r`.
+            var seg: V19GdnMarkSeg = .{ .start = cur, .end = r, .kind = .bulk };
+            while (mi < nm and order[mi].row == r) : (mi += 1) {
+                seg.mark_idx[seg.mark_count] = order[mi].idx;
+                seg.mark_count += 1;
+            }
+            if (r > cur) {
+                plan.segs[plan.n] = seg;
+                plan.n += 1;
+                cur = r;
+            } else if (plan.n > 0) {
+                // Coincident with previous segment's end: attach marks to previous segment.
+                const prev = &plan.segs[plan.n - 1];
+                for (0..seg.mark_count) |k| {
+                    prev.mark_idx[prev.mark_count] = seg.mark_idx[k];
+                    prev.mark_count += 1;
+                }
+            }
+        } else {
+            // Unaligned mark inside 128-row tile `[tile_start, tile_end)`: isolate into a <=128-row `.mark_tile`.
+            const tile_start = r & ~@as(usize, 127);
+            const tile_end = @min(n, tile_start + 128);
+            if (tile_start > cur) {
+                plan.segs[plan.n] = .{ .start = cur, .end = tile_start, .kind = .bulk };
+                plan.n += 1;
+                cur = tile_start;
+            }
+            var tile_seg: V19GdnMarkSeg = .{ .start = tile_start, .end = tile_end, .kind = .mark_tile };
+            while (mi < nm and order[mi].row <= tile_end) : (mi += 1) {
+                tile_seg.mark_idx[tile_seg.mark_count] = order[mi].idx;
+                tile_seg.mark_count += 1;
+            }
+            plan.segs[plan.n] = tile_seg;
+            plan.n += 1;
+            cur = tile_end;
+        }
+    }
+    if (cur < n) {
+        plan.segs[plan.n] = .{ .start = cur, .end = n, .kind = .bulk };
+        plan.n += 1;
+    }
+    return plan;
+}
+
 /// V17 Combiner Hook #1 strip-height selector for L2-hot `in_proj -> GDN` (`TF_THOR_V17_GDN_STRIP_P=1`):
 /// emits 128-row-aligned `strip_rows` strips while merging any short final tail (`rem - strip_rows < min_tail`)
 /// so every strip stays `>= min_tail` (`>= tl.min_rows` & `>= strip_min_rows`) and hits the exact same quantized basis.
 pub fn v17GdnStripStep(rem: usize, strip_rows: usize, min_tail: usize) usize {
     if (rem <= strip_rows or rem - strip_rows < min_tail) return rem;
     return strip_rows;
+}
+
+
+/// V21 Strike 4D opt-in (`TF_THOR_V21_QSA_TOP512=1`, default OFF):
+/// Single-kernel register-cached warp-aggregated QSA Top-512 for solo & window decode across 2K..128K context
+/// (bypasses slow 1024-thread `fn_qsa_select` on 2K-8K and removes 32-way SMEM atomic stalls on 12K-47K+).
+pub const v21_qsa_top512_env = "TF_THOR_V21_QSA_TOP512";
+
+pub fn v21QsaTop512EnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v21QsaTop512Enabled() bool {
+    const raw = if (std.c.getenv(v21_qsa_top512_env)) |v| std.mem.span(v) else null;
+    return v21QsaTop512EnabledFor(raw);
+}
+
+pub const V21QsaSpec = struct { name: [:0]const u8, threads: u32, max_blocks: usize };
+pub const v21_qsa_specs = [_]V21QsaSpec{
+    .{ .name = "tf_thor_select_v21_top512_128_8", .threads = 128, .max_blocks = 1024 },
+    .{ .name = "tf_thor_select_v21_top512_128_16", .threads = 128, .max_blocks = 2048 },
+    .{ .name = "tf_thor_select_v21_top512_256_16", .threads = 256, .max_blocks = 4096 },
+    .{ .name = "tf_thor_select_v21_top512_256_32", .threads = 256, .max_blocks = 8192 },
+    .{ .name = "tf_thor_select_v21_top512_512_32", .threads = 512, .max_blocks = 16384 },
+    .{ .name = "tf_thor_select_v21_top512_512_64", .threads = 512, .max_blocks = 32768 },
+};
+
+pub fn v21QsaSelectTier(blocks: usize) usize {
+    for (v21_qsa_specs, 0..) |sp, i| {
+        if (blocks <= sp.max_blocks) return i;
+    }
+    return v21_qsa_specs.len - 1;
+}
+
+const V21QsaSelectCache = struct {
+    mod_handle: u64 = 0,
+    fns: [v21_qsa_specs.len]?cuda.Function = @splat(null),
+};
+var v21_qsa_select_cache: V21QsaSelectCache = .{};
+
+fn resolveV21QsaSelect(mod: cuda.Module, tier: usize) ?cuda.Function {
+    const h: u64 = if (mod.handle) |p| @intFromPtr(p) else 0;
+    if (h == 0) return null;
+    if (v21_qsa_select_cache.mod_handle != h) {
+        v21_qsa_select_cache.mod_handle = h;
+        for (v21_qsa_specs, 0..) |sp, i| {
+            v21_qsa_select_cache.fns[i] = mod.function(sp.name) catch null;
+        }
+    }
+    return v21_qsa_select_cache.fns[tier];
 }
 
 const MediaRopeLutCache = struct {
@@ -799,11 +950,14 @@ pub fn Pass(comptime Tri: type) type {
             const tl = self.k.native_lane.thor orelse return false;
 
             var has_end_mark = false;
-            for (self.hooks.marks) |m| {
+            var has_internal_mark = false;
+            var mark_rows: [parts.max_marks]usize = @splat(0);
+            for (self.hooks.marks, 0..) |m, mi| {
                 if (m.base == 0 or m.at <= self.pos0 or m.at > self.pos0 + n) continue;
-                if (m.at < self.pos0 + n) return false;
-                has_end_mark = true;
+                mark_rows[mi] = m.at - self.pos0;
+                if (m.at < self.pos0 + n) has_internal_mark = true else has_end_mark = true;
             }
+            if (has_internal_mark and !v20GdnInPassMarksEnabled()) return false;
 
             const sl = cuda.thor_lane.tryAcquireWeightMxfp8(self.stream, n, out_w) orelse return false;
             const st_dst = if (keep.state_out != 0) keep.state_out else self.seq.state[li].ptr;
@@ -813,43 +967,159 @@ pub fn Pass(comptime Tri: type) type {
                 (self.k.gdn_recover orelse return error.UnexpectedTensor)
             else
                 null;
-            if (rec_s) |rs| {
-                try rs.convertCompactToF32(self.stream, sfmt, self.seq.state[li].ptr, s.gdn_state_f32, state_elems);
+            const empty_cuts: [parts.max_marks]gdn_fused.Cut = .{ .{}, .{} };
+
+            if (!has_internal_mark) {
+                if (rec_s) |rs| {
+                    try rs.convertCompactToF32(self.stream, sfmt, self.seq.state[li].ptr, s.gdn_state_f32, state_elems);
+                }
+                const gdn_in: gdn_fused.In = .{
+                    .proj = s.proj,
+                    .conv = self.seq.conv[li].ptr,
+                    .cw = lw.cw.ptr,
+                    .a_log = lw.a_log.ptr,
+                    .dt = lw.dt.ptr,
+                    .state = if (sfmt != .f32) s.gdn_state_f32 else self.seq.state[li].ptr,
+                    .state_out = if (sfmt != .f32) s.gdn_state_f32 else st_dst,
+                    .norm = lw.norm.ptr,
+                    .heads = h,
+                    .cuts = empty_cuts,
+                };
+                // Note: runGdn2dG4 consumes upstream PrequantPool (`s.mixed`) while avoiding `[sl.x_q, sl.x_q + out_lay.total)`.
+                // Publish `s.gout` AFTER runGdn2dG4 succeeds so upstream `s.mixed` prequant is never clobbered!
+                const ran = try tg.runGdn2dG4(tl, self.stream, s.mixed, dims, proj_w, gdn_in, n, sl.x_q, sl.x_sf, false);
+                if (!ran) return false;
+
+                cuda.thor_lane.publishPrequantGlobal(self.stream, s.gout, gdn.value_dim, n, gdn.value_dim, sl.x_q, sl.x_sf, .mx8, 1);
+                errdefer cuda.thor_lane.clearPrequantGlobal();
+
+                if (rec_s) |rs| {
+                    try rs.convertF32ToCompact(self.stream, sfmt, s.gdn_state_f32, st_dst, state_elems);
+                }
+                if (has_end_mark) {
+                    const snap_at = @import("cuda_snap.zig").layout;
+                    const seq_sizes = @import("cuda_seq_bytes.zig");
+                    const st_bytes = seq_sizes.stateBytesFmt(.full, sfmt);
+                    for (self.hooks.marks) |m| {
+                        if (m.base == 0 or m.at != self.pos0 + n) continue;
+                        try self.copy(m.base + snap_at.conv(li), self.seq.conv[li].ptr, snap_at.conv_size);
+                        try self.copy(m.base + snap_at.stateFmt(li, sfmt), st_dst, st_bytes);
+                    }
+                }
+                self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
+                return true;
             }
 
-            const empty_cuts: [parts.max_marks]gdn_fused.Cut = .{ .{}, .{} };
-            const gdn_in: gdn_fused.In = .{
-                .proj = s.proj,
-                .conv = self.seq.conv[li].ptr,
-                .cw = lw.cw.ptr,
-                .a_log = lw.a_log.ptr,
-                .dt = lw.dt.ptr,
-                .state = if (sfmt != .f32) s.gdn_state_f32 else self.seq.state[li].ptr,
-                .state_out = if (sfmt != .f32) s.gdn_state_f32 else st_dst,
-                .norm = lw.norm.ptr,
-                .heads = h,
-                .cuts = empty_cuts,
-            };
-            // Note: runGdn2dG4 consumes upstream PrequantPool (`s.mixed`) while avoiding `[sl.x_q, sl.x_q + out_lay.total)`.
-            // Publish `s.gout` AFTER runGdn2dG4 succeeds so upstream `s.mixed` prequant is never clobbered!
-            const ran = try tg.runGdn2dG4(tl, self.stream, s.mixed, dims, proj_w, gdn_in, n, sl.x_q, sl.x_sf, false);
-            if (!ran) return false;
+            // V20 Segmented In-Pass Marks inside V19.1 2D G=2 GDN:
+            // Pre-verify split availability before mutating conv/state; publish `sl` immediately on its bank so
+            // all sub-segment `nativeMatmul` and `runGdn2dG4` calls allocate scratch strictly on the opposite bank.
+            const has_split = tl.getGdn2dSplit(proj_w) != null or (try tl.prepareGdn2dSplit(self.stream, proj_w)) != null;
+            if (!has_split) return false;
+            const g_set = try self.k.gdnSet(h);
 
+            cuda.thor_lane.clearPrequantGlobal();
             cuda.thor_lane.publishPrequantGlobal(self.stream, s.gout, gdn.value_dim, n, gdn.value_dim, sl.x_q, sl.x_sf, .mx8, 1);
             errdefer cuda.thor_lane.clearPrequantGlobal();
 
             if (rec_s) |rs| {
-                try rs.convertF32ToCompact(self.stream, sfmt, s.gdn_state_f32, st_dst, state_elems);
+                try rs.convertCompactToF32(self.stream, sfmt, self.seq.state[li].ptr, s.gdn_state_f32, state_elems);
             }
-            if (has_end_mark) {
-                const snap_at = @import("cuda_snap.zig").layout;
-                const seq_sizes = @import("cuda_seq_bytes.zig");
-                const st_bytes = seq_sizes.stateBytesFmt(.full, sfmt);
-                for (self.hooks.marks) |m| {
-                    if (m.base == 0 or m.at != self.pos0 + n) continue;
-                    try self.copy(m.base + snap_at.conv(li), self.seq.conv[li].ptr, snap_at.conv_size);
-                    try self.copy(m.base + snap_at.stateFmt(li, sfmt), st_dst, st_bytes);
+
+            const snap_at = @import("cuda_snap.zig").layout;
+            const seq_sizes = @import("cuda_seq_bytes.zig");
+            const st_bytes = seq_sizes.stateBytesFmt(.full, sfmt);
+            const pw = h.projWidth();
+            const cd = h.convDim();
+            const seg_plan = planV19GdnMarkSegments(n, mark_rows);
+            for (seg_plan.segs[0..seg_plan.n], 0..) |seg, si| {
+                const seg_off = seg.start;
+                const seg_len = seg.end - seg.start;
+                const st_in: u64 = if (sfmt != .f32)
+                    s.gdn_state_f32
+                else if (si == 0)
+                    self.seq.state[li].ptr
+                else
+                    st_dst;
+                const st_out: u64 = if (sfmt != .f32) s.gdn_state_f32 else st_dst;
+                const seg_q: u64 = sl.x_q + seg_off * gdn.value_dim;
+                const seg_sf: u64 = sl.x_sf + seg_off * (gdn.value_dim / 32);
+
+                if (seg.kind == .mark_tile) {
+                    try self.k.nativeMatmul(self.stream, s.mixed + seg_off * dims * 2, dims, seg_len, proj_w, s.proj, self.s.native_part, .bf16);
+                    var tile_cuts: [parts.max_marks]gdn_fused.Cut = .{ .{}, .{} };
+                    for (0..seg.mark_count) |k| {
+                        const mi = seg.mark_idx[k];
+                        const m = self.hooks.marks[mi];
+                        const rel = mark_rows[mi] - seg_off;
+                        const conv_dst = m.base + snap_at.conv(li);
+                        tile_cuts[k] = .{
+                            .row = @intCast(rel),
+                            .state = m.base + snap_at.stateFmt(li, sfmt),
+                            .conv = conv_dst,
+                        };
+                        try self.copy(conv_dst, self.seq.conv[li].ptr, snap_at.conv_size);
+                        try self.shiftWindow(conv_dst, s.proj, pw, rel, gdn.taps - 1, cd);
+                    }
+                    const tile_in: gdn_fused.In = .{
+                        .proj = s.proj,
+                        .conv = self.seq.conv[li].ptr,
+                        .cw = lw.cw.ptr,
+                        .a_log = lw.a_log.ptr,
+                        .dt = lw.dt.ptr,
+                        .state = st_in,
+                        .state_out = st_out,
+                        .norm = lw.norm.ptr,
+                        .heads = h,
+                        .cuts = tile_cuts,
+                    };
+                    if (rec_s) |rs| {
+                        try gdn_fused.launchCompactCuts(g_set.fused, self.stream, tile_in, seg_len, s.gout, s.gxs, rs, sfmt);
+                    } else {
+                        try gdn_fused.launch(g_set.fused, self.stream, tile_in, seg_len, s.gout, s.gxs);
+                    }
+                    try cuda.thor_lane.quantMx8AtGlobal(self.stream, s.gout, gdn.value_dim, seg_len, gdn.value_dim, seg_q, seg_sf);
+                    try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, seg_len, gdn.taps - 1, cd);
+                } else {
+                    const seg_in: gdn_fused.In = .{
+                        .proj = s.proj,
+                        .conv = self.seq.conv[li].ptr,
+                        .cw = lw.cw.ptr,
+                        .a_log = lw.a_log.ptr,
+                        .dt = lw.dt.ptr,
+                        .state = st_in,
+                        .state_out = st_out,
+                        .norm = lw.norm.ptr,
+                        .heads = h,
+                        .cuts = empty_cuts,
+                    };
+                    var ran_2d = false;
+                    if (seg_len >= 256) {
+                        ran_2d = try tg.runGdn2dG4(tl, self.stream, s.mixed + seg_off * dims * 2, dims, proj_w, seg_in, seg_len, seg_q, seg_sf, false);
+                    }
+                    if (!ran_2d) {
+                        try self.k.nativeMatmul(self.stream, s.mixed + seg_off * dims * 2, dims, seg_len, proj_w, s.proj, self.s.native_part, .bf16);
+                        try tg.launchMx8Strip(self.stream, seg_in, seg_len, seg_off, n, sl.x_q, sl.x_sf);
+                        try self.shiftWindow(self.seq.conv[li].ptr, s.proj, pw, seg_len, gdn.taps - 1, cd);
+                    }
+                    for (0..seg.mark_count) |k| {
+                        const mi = seg.mark_idx[k];
+                        const m = self.hooks.marks[mi];
+                        try self.copy(m.base + snap_at.conv(li), self.seq.conv[li].ptr, snap_at.conv_size);
+                        const mark_state = m.base + snap_at.stateFmt(li, sfmt);
+                        if (rec_s) |rs| {
+                            try rs.convertF32ToCompact(self.stream, sfmt, s.gdn_state_f32, mark_state, state_elems);
+                            if (seg.end < n and k + 1 == seg.mark_count) {
+                                try rs.convertCompactToF32(self.stream, sfmt, mark_state, s.gdn_state_f32, state_elems);
+                            }
+                        } else {
+                            try self.copy(mark_state, st_out, st_bytes);
+                        }
+                    }
                 }
+            }
+
+            if (rec_s) |rs| {
+                try rs.convertF32ToCompact(self.stream, sfmt, s.gdn_state_f32, st_dst, state_elems);
             }
             self.out_slices = try split_lane.out(self, s.gout, s.gxs, lw);
             return true;
@@ -1459,7 +1729,20 @@ pub fn Pass(comptime Tri: type) type {
                     a.add(sel_idw_arg);
                     a.add(cint(top));
                     a.add(cint(ratio));
-                    try thor_pass.select(self, &a, n, m, @min(nb, ends / ratio), scores_bf16);
+                    const sel_blocks = @min(nb, ends / ratio);
+                    var v21_sel_done = false;
+                    if (v21QsaTop512Enabled() and !scores_bf16 and sel_blocks > top) {
+                        if (self.k.thor_select) |ts| {
+                            const tier = v21QsaSelectTier(sel_blocks);
+                            if (resolveV21QsaSelect(ts.mod, tier)) |fn_v21| {
+                                try cuda.launch.launch(fn_v21, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = v21_qsa_specs[tier].threads } }, self.stream, &a);
+                                v21_sel_done = true;
+                            }
+                        }
+                    }
+                    if (!v21_sel_done) {
+                        try thor_pass.select(self, &a, n, m, sel_blocks, scores_bf16);
+                    }
                     if (!fused) {
                         const chunks = cdiv(@min(ends, wt.dense_keys), 512);
                         try thor_pass.attnChunks(self, at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
@@ -2307,8 +2590,67 @@ test "V16.1 grouped attn64 planner and disjoint lanes_dev RLANE layout across C6
         try t.expect(rlane_off >= ple_lay.end_off);
         try t.expect(rlane_off + n_rows * @sizeOf(i32) <= parts.lanes_dev_bytes);
     }
-    // Past lanes_dev headroom (~8,064 rows at B=64) returns null cleanly -> safe serial fallback, 0 overflow.
-    try t.expect(attn64GroupedRlaneOff(10000, 64) == null);
+    // V20 C128: verify 128 lanes x 4 verify rows = 512 rows fits in a SINGLE attn64 group and disjoint lanes_dev!
+    const c128_v4: [128]usize = @splat(4);
+    const p128 = planAttn64Groups(&c128_v4, att_rows).?;
+    try t.expectEqual(@as(usize, 1), p128.count);
+    try t.expectEqual(@as(usize, 512), p128.total_rows);
+    try t.expectEqual(@as(u16, 128), p128.groups[0].lane_n);
+    const ple128 = wg.PleLanesMetaLayout.compute(512, 128).?;
+    const rlane128 = attn64GroupedRlaneOff(512, 128).?;
+    try t.expectEqual(@as(usize, 0), rlane128 % 16);
+    try t.expect(rlane128 >= ple128.end_off);
+    try t.expect(rlane128 + 512 * @sizeOf(i32) <= parts.lanes_dev_bytes);
+
+    // Past lanes_dev headroom returns null cleanly -> safe serial fallback, 0 overflow.
+    try t.expect(attn64GroupedRlaneOff(20000, 128) == null);
+}
+
+test "V20 planV19GdnMarkSegments partitions marked 32K/64K chunks on 128-row MXFP8 tile boundaries" {
+    const t = std.testing;
+    try t.expect(v20GdnInPassMarksEnabledFor(null));
+    try t.expect(v20GdnInPassMarksEnabledFor("1"));
+    try t.expect(!v20GdnInPassMarksEnabledFor("0"));
+    try t.expect(!v20GdnInPassMarksEnabledFor("false"));
+
+    // Exp 0.3 chat_32k_stream Chunk 1: n=32768, marks at at=29 (system prompt) and at=32640 (tail_mark).
+    // Must isolate [0..128) into 1 mark_tile, keep [128..32640) = 32,512 rows (99.2%) on V19.1 2D G=2, then [32640..32768)!
+    const p32 = planV19GdnMarkSegments(32768, .{ 29, 32640 });
+    try t.expectEqual(@as(usize, 3), p32.n);
+    try t.expectEqual(V19GdnMarkSegKind.mark_tile, p32.segs[0].kind);
+    try t.expectEqual(@as(usize, 0), p32.segs[0].start);
+    try t.expectEqual(@as(usize, 128), p32.segs[0].end);
+    try t.expectEqual(@as(u8, 1), p32.segs[0].mark_count);
+    try t.expectEqual(@as(u8, 0), p32.segs[0].mark_idx[0]);
+
+    try t.expectEqual(V19GdnMarkSegKind.bulk, p32.segs[1].kind);
+    try t.expectEqual(@as(usize, 128), p32.segs[1].start);
+    try t.expectEqual(@as(usize, 32640), p32.segs[1].end);
+    try t.expectEqual(@as(u8, 1), p32.segs[1].mark_count);
+    try t.expectEqual(@as(u8, 1), p32.segs[1].mark_idx[0]);
+
+    try t.expectEqual(V19GdnMarkSegKind.bulk, p32.segs[2].kind);
+    try t.expectEqual(@as(usize, 32640), p32.segs[2].start);
+    try t.expectEqual(@as(usize, 32768), p32.segs[2].end);
+    try t.expectEqual(@as(u8, 0), p32.segs[2].mark_count);
+
+    // Exp 0.3 chat_64k_stream Chunk 1: n=32768, marks at 29 and 32768 (chunk boundary).
+    const p64_1 = planV19GdnMarkSegments(32768, .{ 29, 32768 });
+    try t.expectEqual(@as(usize, 2), p64_1.n);
+    try t.expectEqual(V19GdnMarkSegKind.mark_tile, p64_1.segs[0].kind);
+    try t.expectEqual(@as(usize, 128), p64_1.segs[0].end);
+    try t.expectEqual(V19GdnMarkSegKind.bulk, p64_1.segs[1].kind);
+    try t.expectEqual(@as(usize, 128), p64_1.segs[1].start);
+    try t.expectEqual(@as(usize, 32768), p64_1.segs[1].end);
+    try t.expectEqual(@as(u8, 1), p64_1.segs[1].mark_count);
+
+    // Two unaligned marks in the SAME 128-row tile (e.g. 29 and 95) merge cleanly into one mark_tile.
+    const psame = planV19GdnMarkSegments(1024, .{ 95, 29 });
+    try t.expectEqual(@as(usize, 2), psame.n);
+    try t.expectEqual(V19GdnMarkSegKind.mark_tile, psame.segs[0].kind);
+    try t.expectEqual(@as(u8, 2), psame.segs[0].mark_count);
+    try t.expectEqual(@as(usize, 128), psame.segs[1].start);
+    try t.expectEqual(@as(usize, 1024), psame.segs[1].end);
 }
 
 test "V16.2 grouped attn64 planning and lanes_dev layout for C32 (32x45=1440) and C64 (64x45=2880)" {
@@ -2498,4 +2840,18 @@ test "V17 Combiner Hook #1: GDN S=512 strip step alignment, tail merge, and exac
         try t.expectEqual(total, off);
         try t.expect(strips >= 2);
     }
+}
+
+
+test "V21 Strike 4D: solo/window QSA Top-512 defaults OFF and picks register-cached tiers for 2K..128K" {
+    const t = std.testing;
+    try t.expect(!v21QsaTop512EnabledFor(null));
+    try t.expect(!v21QsaTop512EnabledFor("0"));
+    try t.expect(v21QsaTop512EnabledFor("1"));
+    try t.expectEqual(@as(usize, 0), v21QsaSelectTier(513));   // 2K..4K ctx -> 128x8
+    try t.expectEqual(@as(usize, 1), v21QsaSelectTier(2048));  // 8K ctx -> 128x16
+    try t.expectEqual(@as(usize, 2), v21QsaSelectTier(4096));  // 16K ctx -> 256x16
+    try t.expectEqual(@as(usize, 3), v21QsaSelectTier(8192));  // 32K ctx -> 256x32
+    try t.expectEqual(@as(usize, 4), v21QsaSelectTier(12000)); // 48K ctx -> 512x32
+    try t.expectEqual(@as(usize, 5), v21QsaSelectTier(32768)); // 128K ctx -> 512x64
 }

@@ -370,6 +370,9 @@ pub fn prepareStitchedLayers(stream: cuda.Stream, tl: *cuda.thor_lane.Thor, laye
         // Drain async row_scales DtoD copy before tl.prepare -> getOrCacheNvfp4 reads row_scales via cuMemcpyDtoH_v2.
         if (w0.mode == .rht4) try stream.synchronize();
 
+        if (tl.isV21PfNvfp4Weight(w0.codes) and tl.isV21PfNvfp4Weight(w1.codes)) {
+            try tl.registerV21PfNvfp4Weight(w01.codes);
+        }
         if (try tl.prepare(stream, w01, scales_for_prepare, tmp_x.ptr, tmp_y.ptr)) {
             if (tl.strip_autotune_on and (w01.n % 8) == 0) {
                 _ = tl.prepareStrip(stream, w01, 2048, .bf16) catch false;

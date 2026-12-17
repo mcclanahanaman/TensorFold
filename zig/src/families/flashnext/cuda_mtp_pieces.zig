@@ -26,6 +26,8 @@ pub fn Piece(comptime O: type, comptime P: type) type {
         score: bool,
         /// A prompt piece keeps only its KV/indexer caches; its proposal outputs are never read.
         kv_only: bool = false,
+        /// V20 opt-in: project row 0 through already-loaded 46 MB Head1b straight into `d.best` inside the HeadKey graph.
+        direct_head1b: bool = false,
 
         pub fn run(r: @This()) !void {
             const pp = r.p;
@@ -74,6 +76,13 @@ pub fn Piece(comptime O: type, comptime P: type) type {
             if (!r.score) return;
             // the last row's streams and sums are at row 0, where the captured kernels' pointers stay aligned
             try pp.readout(hh.mixer, 0, 1);
+            if (r.direct_head1b) {
+                const E = @TypeOf(ee.*);
+                if (comptime @hasField(E, "head2") and @hasField(E, "head_q")) {
+                    try ee.head2.?.head1b.?.projectBest(ee.stream.*, ps.mixed, ee.head_q.native.?, 0, 1, r.d.best.ptr);
+                    return;
+                }
+            }
             try hh.project(pp, ps.mixed, ps.xsm, r.d.dlogits.ptr, 1);
         }
     };
@@ -93,7 +102,8 @@ pub fn runPiece(one: anytype, score_rows: u64) !void {
         }
     }
     if (one.kv_only or !window_graph.enabled() or d.media != null) return one.run();
-    const key: window_graph.HeadKey = .init(d, one.m, one.last, one.score, one.input, s, score_rows);
+    const direct_h1b = if (comptime @hasField(@TypeOf(one), "direct_head1b")) one.direct_head1b else false;
+    const key: window_graph.HeadKey = .initDirect(d, one.m, one.last, one.score, one.input, s, score_rows, direct_h1b);
     try e.graphs.head.run(e.gpa, e.stream.*, key, one);
 }
 

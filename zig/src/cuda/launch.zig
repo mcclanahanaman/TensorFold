@@ -20,7 +20,7 @@ pub fn rowThreads(rows: usize, many: u32, few: u32) u32 {
 /// Argument values in kernel order; each must have exactly the C type of its kernel parameter.
 pub const Args = struct {
     pub const max_args = 48;
-    pub const max_bytes = 4096;
+    pub const max_bytes = 8192; // sm_70+ CUDA 12.1+ allows up to 32764 B (C128 FrontLanes/KeepShiftLanes = 5128 B)
 
     storage: [max_bytes]u8 align(16) = undefined,
     offsets: [max_args]u16 = undefined,

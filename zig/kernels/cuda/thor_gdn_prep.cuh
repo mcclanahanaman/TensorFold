@@ -1952,7 +1952,7 @@ __device__ __forceinline__ void copy_m2(float* dst, const float* src, int lane) 
 //   2. Replaces stride-20 `A0/A1/T0/T1` + old `m_off` with `m_off2` (16x16 swizzled, 1024 B/block) across Phases 5, 6a,
 //      6b, and 7 (slashes ~96K SMEM bank conflicts/launch toward ~0 with bit-exact FP32/TF32 3-term arithmetic).
 //   3. Strict <= 64 regs (4 CTAs/SM, 0 B stack / 0 B spills, `TF32_1TERM=false` -> +0.000000 dNLL).
-template <bool TF32_1TERM = false, int V19_GROUPS = 2>
+template <bool TF32_1TERM = false, int V19_GROUPS = 2, bool DISCARD_P_G1 = false>
 __device__ __forceinline__ void wy_prep_strip_v191_body(const __nv_bfloat16* __restrict__ P,
                                                         const __nv_bfloat16* __restrict__ cs,
                                                         const __nv_bfloat16* __restrict__ cw,
@@ -1986,8 +1986,14 @@ __device__ __forceinline__ void wy_prep_strip_v191_body(const __nv_bfloat16* __r
 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   auto slot_dst = [&](int hd) -> unsigned char* {
-    const int hv_s = G4_MODE ? (hv_loc0 + hd) : (hv0 + hd);
-    return strip_buf + ((size_t)hv_s * strip_chunks + c_local) * S_SLOT_BYTES;
+    if constexpr (DISCARD_P_G1 && !G4_MODE) {
+      const uint32_t hv_s = 2u * (uint32_t)blockIdx.y + (uint32_t)hd;
+      const uint32_t slot = hv_s * (uint32_t)strip_chunks + (uint32_t)blockIdx.x;
+      return strip_buf + (size_t)slot * S_SLOT_BYTES;
+    } else {
+      const int hv_s = G4_MODE ? (hv_loc0 + hd) : (hv0 + hd);
+      return strip_buf + ((size_t)hv_s * strip_chunks + c_local) * S_SLOT_BYTES;
+    }
   };
   const uint64_t pol_last = l2_policy_evict_last();
 
@@ -2121,7 +2127,6 @@ __device__ __forceinline__ void wy_prep_strip_v191_body(const __nv_bfloat16* __r
       emit_ch(ry, 2, false);
       emit_ch(ry, 3, true);
       __syncwarp();
-#pragma unroll
       unsigned char* dst_vt = slot_dst(hd) + S_VT;
       uint4* sm_vt_w = reinterpret_cast<uint4*>(sm + S1_A1) + warp * (4 * 34);
 #pragma unroll
@@ -2213,26 +2218,28 @@ __device__ __forceinline__ void wy_prep_strip_v191_body(const __nv_bfloat16* __r
   }
 
   __syncthreads();
-  if constexpr (G4_MODE) {
+  if constexpr (G4_MODE || DISCARD_P_G1) {
+    constexpr int EFF_NK = G4_MODE ? GNK : NK;
+    constexpr int EFF_CG = G4_MODE ? CG_ : C_;
     if (conv_g_out != nullptr && (r0 + CH >= rows) && rows >= (TAPS - 1) && tid < 64) {
       const int kind = tid >> 4;
       const int d_off = (tid & 15) * 8;
       const int ch_l = (kind == 0) ? (hk_loc * DK + d_off)
-                     : (kind == 1) ? (GNK * DK + hk_loc * DK + d_off)
-                     : (kind == 2) ? (2 * GNK * DK + hv_loc0 * DV + d_off)
-                                   : (2 * GNK * DK + hv_loc1 * DV + d_off);
+                     : (kind == 1) ? (EFF_NK * DK + hk_loc * DK + d_off)
+                     : (kind == 2) ? (2 * EFF_NK * DK + hv_loc0 * DV + d_off)
+                                   : (2 * EFF_NK * DK + hv_loc1 * DV + d_off);
 #pragma unroll
       for (int t = 0; t < TAPS - 1; ++t) {
         const uint4 v4 = ld_cs_u4(P + (size_t)(rows - (TAPS - 1) + t) * PW_ + ch_l);
-        st_l2_last_u4(conv_g_out + (size_t)t * CG_ + ch_l, v4, pol_last);
+        st_l2_last_u4(conv_g_out + (size_t)t * EFF_CG + ch_l, v4, pol_last);
       }
     }
     if ((reinterpret_cast<uintptr_t>(P) & 127u) == 0u) {
       const int row_sub = tid >> 3, line_k = tid & 7;
       const int col_off = (line_k < 2) ? (hk_loc * DK + line_k * 64)
-                        : (line_k < 4) ? (GNK * DK + hk_loc * DK + (line_k - 2) * 64)
-                        : (line_k < 6) ? (2 * GNK * DK + hv_loc0 * DV + (line_k - 4) * 64)
-                                       : (2 * GNK * DK + hv_loc1 * DV + (line_k - 6) * 64);
+                        : (line_k < 4) ? (EFF_NK * DK + hk_loc * DK + (line_k - 2) * 64)
+                        : (line_k < 6) ? (2 * EFF_NK * DK + hv_loc0 * DV + (line_k - 4) * 64)
+                                       : (2 * EFF_NK * DK + hv_loc1 * DV + (line_k - 6) * 64);
       const int r_end = min(r0 + 61, rows - (TAPS - 1));
       const int n_disc = r_end - r0;
       if (n_disc > 0) {
@@ -2633,15 +2640,19 @@ __device__ __forceinline__ void wy_prep_strip_v191_body(const __nv_bfloat16* __r
       for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
         for (int e = 0; e < 4; ++e) w[nt][e] = 0.0f;
+      const int j0_7 = DISCARD_P_G1 ? (16 * (warp & 3)) : j0;
+      const int mi_7 = DISCARD_P_G1 ? (lane >> 3) : mi;
+      const int mr_7 = DISCARD_P_G1 ? (lane & 7) : mr;
+      const uint32_t kbase_7 = DISCARD_P_G1 ? su32(sm + S1_K) : kbase;
       const int ks_max = (warp & 3) + 1;
 #pragma unroll 1
       for (int ks = 0; ks < ks_max; ++ks) {
         uint32_t a[4];
-        ldsm4(a, tbase + off(64, j0 + (mi & 1) * 8 + mr, 16 * ks + (mi >> 1) * 8));
+        ldsm4(a, tbase + off(64, j0_7 + (mi_7 & 1) * 8 + mr_7, 16 * ks + (mi_7 >> 1) * 8));
 #pragma unroll
         for (int np = 0; np < 4; ++np) {
           uint32_t b[4];
-          ldsm4t(b, kbase + rsw(16 * ks + (mi & 1) * 8 + mr, dk0 + 16 * np + (mi >> 1) * 8));
+          ldsm4t(b, kbase_7 + rsw(16 * ks + (mi_7 & 1) * 8 + mr_7, dk0 + 16 * np + (mi_7 >> 1) * 8));
           hmma(w[2 * np], a, b[0], b[1]);
           hmma(w[2 * np + 1], a, b[2], b[3]);
         }
@@ -2651,7 +2662,7 @@ __device__ __forceinline__ void wy_prep_strip_v191_body(const __nv_bfloat16* __r
       for (int nt = 0; nt < 8; ++nt)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          const int j = j0 + g + 8 * h, dk = dk0 + 8 * nt + 2 * t4;
+          const int j = j0_7 + g + 8 * h, dk = dk0 + 8 * nt + 2 * t4;
           st_l2_last_u32(dst + S_B1 + off(128, j, dk), h2(-w[nt][2 * h], -w[nt][2 * h + 1]), pol_last);
         }
     }

@@ -26,7 +26,7 @@ pub const default_commit: u32 = 4;
 /// V16-C2 default commit cadence (2): preserves proven C64 STORE_ABOVE=2 optimum when TF_THOR_V15_GDN_STORE_ABOVE is omitted
 /// (never silently regressing -40.3 tok/s; safe with zero flushes for all verify depths 1..15: 2 + 2*16 = 34 <= 48).
 pub const v16_default_commit: u32 = 2;
-pub const max_lanes: usize = 64;
+pub const max_lanes: usize = 128;
 
 pub const FrontLane = extern struct {
     proj: u64 = 0,
@@ -93,11 +93,14 @@ pub const CopyU4Batch = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(FrontLane) == 40 and @sizeOf(FrontLanes) == 2568);
-    std.debug.assert(@sizeOf(RecoverLane) == 32 and @sizeOf(RecoverLanes) == 2056);
-    std.debug.assert(@sizeOf(KeepShiftLane) == 40 and @sizeOf(KeepShiftLanes) == 2568);
-    std.debug.assert(@sizeOf(U32SetItem) == 16 and @sizeOf(U32SetBatch) == 1032);
-    std.debug.assert(@sizeOf(CopyU4Item) == 24 and @sizeOf(CopyU4Batch) == 1544);
+    std.debug.assert(@sizeOf(FrontLane) == 40 and @sizeOf(FrontLanes) == 5128);
+    std.debug.assert(@sizeOf(RecoverLane) == 32 and @sizeOf(RecoverLanes) == 4104);
+    std.debug.assert(@sizeOf(KeepShiftLane) == 40 and @sizeOf(KeepShiftLanes) == 5128);
+    std.debug.assert(@sizeOf(U32SetItem) == 16 and @sizeOf(U32SetBatch) == 2056);
+    std.debug.assert(@sizeOf(CopyU4Item) == 24 and @sizeOf(CopyU4Batch) == 3080);
+    std.debug.assert(@sizeOf(FrontLanes) + 128 <= cuda.Args.max_bytes);
+    std.debug.assert(@sizeOf(RecoverLanes) + 128 <= cuda.Args.max_bytes);
+    std.debug.assert(@sizeOf(KeepShiftLanes) + 128 <= cuda.Args.max_bytes);
 }
 
 fn isFalse(v: ?[]const u8) bool {
@@ -493,12 +496,12 @@ pub const RecoverSsm = struct {
         try cuda.launch.launch(r.lanes_keep_shift, .{ .grid = .{ .x = @intCast(cdiv(gdn.conv_dim / 8, 256)), .y = @intCast(t.n) }, .block = .{ .x = 256 } }, stream, &a);
     }
 
-    /// Batched u32 ctl updates for up to 64 lanes in 1 launch (replaces C x cuMemsetD32Async).
+    /// Batched u32 ctl updates for up to 128 lanes in 1 launch (replaces C x cuMemsetD32Async).
     pub fn batchSetU32(r: RecoverSsm, stream: cuda.Stream, b: U32SetBatch) !void {
         if (b.n <= 0) return;
         var a: cuda.Args = .{};
         a.add(b);
-        try cuda.launch.launch(r.batch_u32_set, .{ .grid = .{ .x = 1 }, .block = .{ .x = 64 } }, stream, &a);
+        try cuda.launch.launch(r.batch_u32_set, .{ .grid = .{ .x = 1 }, .block = .{ .x = 128 } }, stream, &a);
     }
 
     /// Batched 16-byte device-to-device copies for up to 16 lanes in 1 launch (replaces C x cuMemcpyDtoDAsync).

@@ -47,7 +47,7 @@ const fc_sk = mtp.fc_sk;
 const piece_rows = mtp.piece_rows;
 const pss_n = mtp.pss_n;
 /// Streams one batched head pass drafts for at most.
-pub const max_lanes: usize = 64;
+pub const max_lanes: usize = 128;
 const Head = mtp.Head;
 const Draft = mtp.Draft;
 const Chain = mtp.Chain;
@@ -83,6 +83,33 @@ pub const Main = struct {
     verify: *const fn (*anyopaque, *prompt.Seq, *Draft, []const u32) anyerror!void,
     rollback: *const fn (*anyopaque, *prompt.Seq, *Draft, usize) anyerror!void,
 };
+
+/// V20 opt-in: project solo greedy MTP drafts via the already-loaded 46 MB Head1b directly into `d.best` inside HeadKey
+/// (eliminates 101.9 MB legacy affine4 draft head + 2 eager fn_row_best launches/step, full 248,320 vocab; default OFF).
+pub const v20_mtp_head1b_env = "TF_THOR_V20_MTP_HEAD1B";
+
+pub fn v20MtpHead1bEnabledFor(raw: ?[]const u8) bool {
+    const s0 = raw orelse return false;
+    const s = std.mem.trim(u8, s0, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+fn v20MtpHead1bEnabled() bool {
+    return v20MtpHead1bEnabledFor(if (std.c.getenv(v20_mtp_head1b_env)) |v| std.mem.span(v) else null);
+}
+
+fn canDirectMtpHead1b(o: anytype, d: *const Draft, sm: ?Sampling) bool {
+    if (!v20MtpHead1bEnabled()) return false;
+    if (mtp.isSampled(sm) or d.media != null or d.best.ptr == 0) return false;
+    if (@hasField(@TypeOf(o), "main") and o.main != null) return false;
+    const E = @TypeOf(o.e.*);
+    if (comptime !@hasField(E, "head2") or !@hasField(E, "head_q")) return false;
+    const h2 = o.e.head2 orelse return false;
+    if (h2.head1b == null or h2.check != null) return false;
+    if (o.e.head_q.n != vocab) return false;
+    const w = o.e.head_q.native orelse return false;
+    return w.mode == .bf16 and w.scale == 1.0 and cuda.qmmf.slices(w) == 1;
+}
 
 /// True when solo greedy verify can write [n, 4] fp32 directly into `d.best` from Head1b/Head2 inside the verify graph.
 /// Mirrors `cuda_batch_head.fast` + `logits_host == null` + `check == null` so `head_k == 0` stays on exact full-vocab BF16.
@@ -154,25 +181,47 @@ pub fn Ops(comptime Tri: type) type {
 
         /// Prompt rows [at, stop): the pass (keeping `marks` on its way) and its streams, then the head over the rows.
         pub fn prefillChunk(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark) !void {
+            return o.prefillChunkWith(seq, d, ids, at, stop, marks, true);
+        }
+
+        /// V20: `prefillChunk` with explicit `need_draft_feats`. When false (external DSpark16 drafter on `max_new <= 1`
+        /// or out-of-SWA non-final chunks), passes `.streams = 0, .skip_taps = true` so Layer-39 runs 0/1 live rows
+        /// instead of 2,048 dead rows and skips 5 tapped-layer writes while keeping `d.len` in lockstep for snapshots.
+        pub fn prefillChunkWith(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, at: usize, stop: usize, marks: [parts.max_marks]parts.Mark, need_draft_feats: bool) !void {
             if (stop > d.cap or stop <= at or stop - at > @max(o.e.chunk, d.rows_cap)) return error.PromptTooLong;
             if (seq.fed != at or d.len != at or d.drafted != 0 or d.pending != 0) return error.PositionMismatch;
             d.media = if (seq.media) |*m| m.view() else null;
             const last = stop == ids.len;
-            const use_shared = stop - at > d.rows_cap;
-            const ps = if (use_shared) try @import("cuda_mtp_load.zig").ensurePrefillStreams(o.h, o.e.driver, @max(o.e.chunk, stop - at)) else d.streams.ptr;
-            try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = ps, .prompt = true, .marks = marks });
+            const taps_on = @import("cuda_batch_taps.zig").on();
+            const emit_streams = need_draft_feats or !taps_on;
+            const use_shared = emit_streams and (stop - at > d.rows_cap);
+            const ps: u64 = if (!emit_streams)
+                0
+            else if (use_shared)
+                try @import("cuda_mtp_load.zig").ensurePrefillStreams(o.h, o.e.driver, @max(o.e.chunk, stop - at))
+            else
+                d.streams.ptr;
+            try o.forwardMain(seq, ids[at..stop], .{
+                .logits = if (last) .last else .none,
+                .streams = ps,
+                .prompt = true,
+                .marks = marks,
+                .skip_taps = !emit_streams,
+            });
             const head_to = @min(stop, ids.len - 1);
             if (head_to > at) {
                 // External drafters (Q4-DSpark-16 / DFlash2) replace the built-in 1-layer MTP head;
                 // skip the redundant 41st-layer MTP prefill pass while keeping d.len in lockstep.
-                if (@import("cuda_batch_taps.zig").on()) {
+                if (taps_on) {
                     d.len = head_to;
                 } else {
                     try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], ps);
                 }
             }
             if (last) {
-                if (use_shared) {
+                if (!emit_streams) {
+                    d.prompt_last = 0;
+                } else if (use_shared) {
                     try copyAsync(o.stream(), d.streams.ptr, ps + (stop - 1 - at) * wide * 2, wide * 2);
                     d.prompt_last = d.streams.ptr;
                 } else {
@@ -194,14 +243,14 @@ pub fn Ops(comptime Tri: type) type {
 
         /// A prompt head: scores and the last proposal row are unread; on cc 11.0 defaults on (TF_FLASHNEXT_PREFILL_MTP_LEAN=0 off).
         fn forwardPrefill(o: Self, d: *Draft, next: []const u32, rows: u64) !void {
-            return o.forwardHeadImpl(d, next, rows, false, mtp.prefillLeanDefault(o.e.batch_k.thor != null));
+            return o.forwardHeadImpl(d, next, rows, false, mtp.prefillLeanDefault(o.e.batch_k.thor != null), false);
         }
         /// The head over `next.len` rows of streams `rows`: cache at d.len, last row in d.out, scores in d.dlogits.
         pub fn forwardHead(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool) !void {
-            return o.forwardHeadImpl(d, next, rows, scores, false);
+            return o.forwardHeadImpl(d, next, rows, scores, false, false);
         }
 
-        fn forwardHeadImpl(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool, lean: bool) !void {
+        fn forwardHeadImpl(o: Self, d: *Draft, next: []const u32, rows: u64, scores: bool, lean: bool, direct_head1b: bool) !void {
             std.debug.assert(!lean or !scores);
             const e = o.e;
             const tri = o.tri;
@@ -233,7 +282,7 @@ pub fn Ops(comptime Tri: type) type {
                 p.rows = m;
                 p.pos0 = d.len;
                 try p.stage(next[at..][0..m]);
-                const one: pieces.Piece(Self, batch.Pass(Tri)) = .{ .o = o, .p = &p, .d = d, .input = rows + at * wide * 2, .m = m, .last = at + m == next.len, .score = at + m == next.len and scores, .kv_only = lean };
+                const one: pieces.Piece(Self, batch.Pass(Tri)) = .{ .o = o, .p = &p, .d = d, .input = rows + at * wide * 2, .m = m, .last = at + m == next.len, .score = at + m == next.len and scores, .kv_only = lean, .direct_head1b = at + m == next.len and scores and direct_head1b };
                 try pieces.runPiece(one, score_rows);
                 d.len += m;
                 at += m;
@@ -263,14 +312,31 @@ pub fn Ops(comptime Tri: type) type {
             return @import("cuda_draw_batch.zig").drawsManyEx(o.h, o.stream(), o.e.gpa, scores, ds, sms, masks, outs, pre_best);
         }
 
+        fn pickDirectHead1b(o: Self, d: *const Draft) !Pick {
+            var best: [4]f32 = undefined;
+            try download(o.stream(), std.mem.asBytes(&best), d.best.ptr);
+            const full: @import("core").proposal_rows.Scores = .{ .vocab = vocab, .logical = vocab, .stride = vocab };
+            const tok = try full.pickBest(best);
+            return .{ .token = tok, .prob = @exp(@as(f64, best[0]) - @as(f64, best[1])) };
+        }
+
         /// Python decode.draft: absorb the kept rows, then chain up to `count` drafts under mtp.Stop, the first kept.
         pub fn draft(o: Self, d: *Draft, next: []const u32, rows: u64, position: u64, count: usize, sm: ?Sampling, confidence: f64, out: *Chain) !void {
             out.n = 0;
-            try o.absorb(d, next, rows, count > 0);
+            const use_h1b = count > 0 and canDirectMtpHead1b(o, d, sm);
+            if (use_h1b) {
+                if (d.drafted > 0) {
+                    d.len -= d.drafted;
+                    d.drafted = 0;
+                }
+                try o.forwardHeadImpl(d, next, rows, true, false, true);
+            } else {
+                try o.absorb(d, next, rows, count > 0);
+            }
             var stop: mtp.Stop = .{ .c = confidence, .draft_min = mtp.draftMin() };
             var j: usize = 0;
             while (j < @min(count, max_chain)) : (j += 1) {
-                const got = try o.pick(d, position + j, sm);
+                const got = if (use_h1b) try o.pickDirectHead1b(d) else try o.pick(d, position + j, sm);
                 const t = stop.take(j, got.prob);
                 if (!t.propose) break;
                 out.tokens[out.n] = got.token;
@@ -278,7 +344,7 @@ pub fn Ops(comptime Tri: type) type {
                 out.n += 1;
                 if (!t.more) break;
                 if (j + 1 < count) {
-                    try o.forwardHead(d, &.{got.token}, d.out.ptr, true);
+                    try o.forwardHeadImpl(d, &.{got.token}, d.out.ptr, true, false, use_h1b);
                     d.drafted += 1;
                 }
             }
@@ -436,7 +502,7 @@ pub fn Ops(comptime Tri: type) type {
                 if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
             }
             o.e.round_graph.clear();
-            var wins_stk: [64]prompt.Engine.Window = undefined;
+            var wins_stk: [max_lanes]prompt.Engine.Window = undefined;
             const wins = if (seqs.len <= wins_stk.len) wins_stk[0..seqs.len] else try o.e.gpa.alloc(prompt.Engine.Window, seqs.len);
             defer if (seqs.len > wins_stk.len) o.e.gpa.free(wins);
             try gdn_recover.prepareVerifyMany(o, seqs, ds, idss, wins);
@@ -554,6 +620,14 @@ pub fn Ops(comptime Tri: type) type {
             try roll.lateRollMany(o, seqs, ds, keeps);
         }
     };
+}
+
+test "V20 MTP Head1b direct-best env flag defaults OFF and parses cleanly" {
+    try std.testing.expect(!v20MtpHead1bEnabledFor(null));
+    try std.testing.expect(!v20MtpHead1bEnabledFor("0"));
+    try std.testing.expect(!v20MtpHead1bEnabledFor("false"));
+    try std.testing.expect(v20MtpHead1bEnabledFor("1"));
+    try std.testing.expect(v20MtpHead1bEnabledFor(" true "));
 }
 
 test "a grouped head's lane carries its draft's page table" {

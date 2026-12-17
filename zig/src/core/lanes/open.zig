@@ -39,10 +39,13 @@ pub const Reach = enum { rule, head };
 
 /// Streams a backend prefills in one pass at most (default OFF preserves 16; V15/V16.1/V16.3 unlocks 64).
 pub const max_together = 16;
-pub const max_together_v15 = 64;
+pub const max_together_v15 = 128;
 pub const v15_prefill_many_env = "TF_THOR_V15_PREFILL_MANY";
 pub const v161_prefill_many_env = "TF_THOR_V161_PREFILL_MANY";
 pub const v163_prefill_many_env = "TF_THOR_V163_PREFILL_MANY";
+pub const v21_c128_safe_env = "TF_THOR_V21_C128_SAFE";
+pub const v21_prefill_many_chunk_env = "TF_THOR_V21_PREFILL_MANY_CHUNK";
+pub const v21_default_prefill_many_chunk: usize = 32;
 
 pub fn v15PrefillManyEnabledFor(v: ?[]const u8) bool {
     const s = v orelse return false;
@@ -71,6 +74,37 @@ pub fn v161PrefillManyEnabled() bool {
 pub fn v163PrefillManyEnabled() bool {
     const v = if (std.c.getenv(v163_prefill_many_env)) |p| std.mem.span(p) else null;
     return v163PrefillManyEnabledFor(v);
+}
+
+pub fn v21C128SafeEnabledFor(v: ?[]const u8) bool {
+    return v161PrefillManyEnabledFor(v);
+}
+
+pub fn v21C128SafeEnabled() bool {
+    const v = if (std.c.getenv(v21_c128_safe_env)) |p| std.mem.span(p) else null;
+    return v21C128SafeEnabledFor(v);
+}
+
+/// Sub-batch cap for `prefill_many` under TF_THOR_V21_C128_SAFE=1 (0 = disabled/legacy single pass).
+pub fn v21PrefillManyChunkFor(c128_safe_v: ?[]const u8, chunk_v: ?[]const u8) usize {
+    if (chunk_v) |raw| {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.fmt.parseInt(usize, t, 10)) |n| {
+            if (n == 0) return 0;
+            return std.math.clamp(n, 2, max_together_v15);
+        } else |_| {}
+    }
+    return if (v21C128SafeEnabledFor(c128_safe_v)) v21_default_prefill_many_chunk else 0;
+}
+
+pub fn v21PrefillManyChunk() usize {
+    const safe_v = if (std.c.getenv(v21_c128_safe_env)) |p| std.mem.span(p) else null;
+    const chunk_v = if (std.c.getenv(v21_prefill_many_chunk_env)) |p| std.mem.span(p) else null;
+    return v21PrefillManyChunkFor(safe_v, chunk_v);
+}
+
+fn isMemoryPressureError(err: anyerror) bool {
+    return err == error.OutOfDeviceMemory or err == error.LaneMemory;
 }
 
 pub fn prefillManyPolicyEnabledFor(v15_v: ?[]const u8, v161_v: ?[]const u8) bool {
@@ -110,11 +144,63 @@ pub fn addStreamsWith(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: 
 }
 
 pub fn addStreamsWithPolicy(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool, hook: ?be.Committed, v161_many: bool, v163_many: bool) void {
+    addStreamsWithPolicyChunk(e, ss, errs, done, hook, v161_many, v163_many, v21PrefillManyChunk());
+}
+
+pub fn addStreamsWithPolicyChunk(
+    e: *Engine,
+    ss: []const *Stream,
+    errs: []?anyerror,
+    done: []bool,
+    hook: ?be.Committed,
+    v161_many: bool,
+    v163_many: bool,
+    chunk_cap: usize,
+) void {
     for (errs) |*x| x.* = null;
     for (done) |*d| d.* = false;
     const fallback_hook: ?be.Committed = if (v163_many) hook else null;
     const many = e.backend.vtable.prefill_many orelse return addEach(e, ss, errs, done, fallback_hook);
-    if (ss.len < 2 or ss.len > maxTogetherFor(v163_many or v161_many or v15PrefillManyEnabled())) return addEach(e, ss, errs, done, fallback_hook);
+    const max_tog = maxTogetherFor(v163_many or v161_many or v15PrefillManyEnabled());
+    if (ss.len < 2 or ss.len > max_tog) return addEach(e, ss, errs, done, fallback_hook);
+    if (chunk_cap >= 2 and ss.len > chunk_cap) {
+        var off: usize = 0;
+        while (off < ss.len) {
+            const end = @min(ss.len, off + chunk_cap);
+            addStreamsSlice(e, many, ss[off..end], errs[off..end], done[off..end], hook, fallback_hook, v161_many, v163_many);
+            // V21 Strike 4A: if this sub-batch hit OOM/LaneMemory, stop immediately and requeue remaining streams
+            // instead of hammering cuMemAlloc on subsequent sub-batches.
+            var mem_err: ?anyerror = null;
+            for (errs[off..end]) |maybe_err| {
+                if (maybe_err) |err| if (isMemoryPressureError(err)) {
+                    mem_err = err;
+                    break;
+                };
+            }
+            if (mem_err) |me| {
+                const tail_err: anyerror = if (e.live.items.len > 0) error.LaneMemory else me;
+                for (errs[end..ss.len]) |*x| x.* = tail_err;
+                return;
+            }
+            off = end;
+        }
+        return;
+    }
+    addStreamsSlice(e, many, ss, errs, done, hook, fallback_hook, v161_many, v163_many);
+}
+
+fn addStreamsSlice(
+    e: *Engine,
+    many: *const fn (*anyopaque, []const *Stream) anyerror!bool,
+    ss: []const *Stream,
+    errs: []?anyerror,
+    done: []bool,
+    hook: ?be.Committed,
+    fallback_hook: ?be.Committed,
+    v161_many: bool,
+    v163_many: bool,
+) void {
+    if (ss.len < 2) return addEach(e, ss, errs, done, fallback_hook);
     _ = e.arena.reset(.retain_capacity);
     for (ss) |s| trail.event(e, &.{ f("ev", str("add")), f("stream", str(s.id)) }) catch {};
     const together = many(e.backend.ptr, ss) catch |err| blk: { // one stream's refusal is its own: each goes alone
@@ -156,9 +242,19 @@ pub fn batchable(e: *const Engine, s: *const Stream) bool {
 }
 
 fn addEach(e: *Engine, ss: []const *Stream, errs: []?anyerror, done: []bool, hook: ?be.Committed) void {
-    for (ss, errs, done) |s, *x, *d| {
+    for (ss, errs, done, 0..) |s, *x, *d, i| {
         const early_hook = !s.promptOnly() and e.backend.first_before_draft and e.cfg.family_mtp and s.drafts;
         addNoted(e, s, hook, d) catch |err| {
+            // V21 Strike 4A: STOP immediately on OutOfDeviceMemory / LaneMemory!
+            // Previously, looping all 84 streams after prefillMany OOM hammered cuMemAlloc 79+ times under 0-free-RAM,
+            // triggering Linux oom-killer + NVRM rmapiLockAcquire hung_task D-state stalls (>2,200 s).
+            // When any stream is already live, map to error.LaneMemory so LaneHost cleanly requeues the tail and
+            // runs decode rounds immediately to drain active streams.
+            if (isMemoryPressureError(err)) {
+                const propagated: anyerror = if (e.live.items.len > 0) error.LaneMemory else err;
+                for (errs[i..ss.len]) |*rem| rem.* = propagated;
+                return;
+            }
             x.* = err;
             continue;
         };
@@ -185,6 +281,9 @@ fn openedMany(e: *Engine, ss: []const *Stream, errs: []?anyerror, hook: ?be.Comm
 
     // Phase 2: Deliver all committed first tokens to clients BEFORE any initial drafting runs.
     if (hook) |h| h.call(h.ptr);
+    for (ss, 0..) |s, i| if (active[i]) {
+        e.backend.postFirst(s) catch {};
+    };
 
     // Phase 3: Re-check cancels, size uniform initial drafts for full concurrency, and draft in ONE batched call.
     const total_live = e.live.items.len + live_adding;
@@ -347,6 +446,7 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
         }
         s.cache_len = s.prompt_len;
         s.pending = null;
+        e.backend.postFirst(s) catch {};
         return;
     }
     if (e.backend.first_before_draft and e.cfg.family_mtp and s.drafts) return @import("open_first.zig").opened(e, s, reach, hook);
@@ -394,8 +494,10 @@ fn openedCommitted(e: *Engine, s: *Stream, reach: Reach, hook: ?be.Committed) !v
         defer e.release(s);
         try trail.resolve(e);
         try trail.finish(e, s);
+        e.backend.postFirst(s) catch {};
         return;
     }
+    e.backend.postFirst(s) catch {};
     try trail.resolve(e);
     try e.live.append(e.gpa, s);
 }
@@ -443,7 +545,7 @@ test "V15-C1 prefill_many intake policy: default OFF keeps 16/no-reuse, ON unloc
     try std.testing.expect(v15PrefillManyEnabledFor("1"));
     try std.testing.expect(v15PrefillManyEnabledFor("true"));
     try std.testing.expectEqual(@as(usize, 16), maxTogetherFor(false));
-    try std.testing.expectEqual(@as(usize, 64), maxTogetherFor(true));
+    try std.testing.expectEqual(@as(usize, 128), maxTogetherFor(true));
 
     var saved_token: u8 = 0;
     const marks = [_]u32{64};
@@ -888,5 +990,152 @@ test "V16.3 addEach fallback delivers hook immediately per stream before next pr
         try std.testing.expectEqual(@as(usize, 3), probe.prefills);
         try std.testing.expectEqual(@as(usize, 0), probe.hooks);
         for (&streams) |*s| e.discard(s);
+    }
+}
+
+
+test "V21 Strike 4A: prefillMany OOM stops addEach on first OOM with LaneMemory requeue and sub-batching bounds peak memory" {
+    const a = std.testing.allocator;
+    const Config = @import("config.zig").Config;
+    const fake = @import("fake.zig");
+
+    try std.testing.expectEqual(@as(usize, 0), v21PrefillManyChunkFor(null, null));
+    try std.testing.expectEqual(@as(usize, 32), v21PrefillManyChunkFor("1", null));
+    try std.testing.expectEqual(@as(usize, 16), v21PrefillManyChunkFor("1", "16"));
+    try std.testing.expectEqual(@as(usize, 0), v21PrefillManyChunkFor("1", "0"));
+
+    // 1. Reproduce exact C128 failure: prefill_many returns OutOfDeviceMemory -> addEach succeeds on first 2 streams,
+    //    hits OutOfDeviceMemory on stream 2, and MUST STOP immediately (3 prefill calls total, NOT 8!) with LaneMemory on [2..8).
+    {
+        const OomProbe = struct {
+            target: fake.Fake = .{ .gpa = a },
+            table: be.Backend.VTable = undefined,
+            many_calls: usize = 0,
+            prefill_calls: usize = 0,
+            fail_at: usize = 2,
+
+            fn self(ptr: *anyopaque) *@This() {
+                const t: *fake.Fake = @ptrCast(@alignCast(ptr));
+                return @fieldParentPtr("target", t);
+            }
+            fn backend(p: *@This()) be.Backend {
+                p.table = p.target.batched().vtable.*;
+                p.table.prefill = prefillOne;
+                p.table.prefill_many = prefillManyOom;
+                p.table.many_rows = 32;
+                return .{ .ptr = &p.target, .vtable = &p.table, .first_before_draft = true };
+            }
+            fn prefillManyOom(ptr: *anyopaque, _: []const *Stream) anyerror!bool {
+                const p = self(ptr);
+                p.many_calls += 1;
+                return error.OutOfDeviceMemory;
+            }
+            fn prefillOne(ptr: *anyopaque, s: *Stream) anyerror!void {
+                const p = self(ptr);
+                p.prefill_calls += 1;
+                if (p.prefill_calls > p.fail_at) return error.OutOfDeviceMemory;
+                try p.target.backend().prefill(s);
+            }
+        };
+
+        var probe: OomProbe = .{};
+        defer probe.target.deinit();
+        var cfg = try Config.init(a, .{ .exact_width = 16, .hidden_rows = true, .mtp = false, .speculate = false, .drafts = 0 }, 16, 0);
+        defer cfg.deinit(a);
+        var clock: fake.FixedClock = .{};
+        var e = Engine.init(a, &cfg, probe.backend(), clock.clock());
+        defer e.deinit();
+
+        const pr = [_]u32{ 3, 1, 4 };
+        var streams: [8]Stream = undefined;
+        var ptrs: [8]*Stream = undefined;
+        for (&streams, &ptrs) |*s, *sp| {
+            s.* = try Stream.init(a, .{ .id = "c128", .prompt = &pr, .max_new = 4, .drafts = false });
+            sp.* = s;
+        }
+        defer for (&streams) |*s| s.deinit(a);
+
+        var errs: [8]?anyerror = undefined;
+        var done: [8]bool = undefined;
+        addStreamsWithPolicyChunk(&e, &ptrs, &errs, &done, null, true, true, 0);
+
+        try std.testing.expectEqual(@as(usize, 1), probe.many_calls);
+        // Stopped immediately on stream 2's OOM: ONLY 3 prefill calls (2 ok + 1 OOM), ZERO thrash on streams 3..7!
+        try std.testing.expectEqual(@as(usize, 3), probe.prefill_calls);
+        try std.testing.expectEqual(@as(usize, 2), e.live.items.len);
+        for (0..2) |i| {
+            try std.testing.expect(errs[i] == null);
+            try std.testing.expect(done[i]);
+        }
+        for (2..8) |i| {
+            try std.testing.expectEqual(@as(?anyerror, error.LaneMemory), errs[i]);
+            try std.testing.expect(!done[i]);
+        }
+        for (0..2) |i| e.discard(&streams[i]);
+    }
+
+    // 2. Sub-batching (`chunk_cap = 3` across 8 streams): splits into [3, 3, 2] and stops cleanly if sub-batch 1 hits OOM.
+    {
+        const SubProbe = struct {
+            target: fake.Fake = .{ .gpa = a },
+            table: be.Backend.VTable = undefined,
+            many_sizes: [8]usize = @splat(0),
+            many_calls: usize = 0,
+            fail_on_call: usize = 99,
+
+            fn self(ptr: *anyopaque) *@This() {
+                const t: *fake.Fake = @ptrCast(@alignCast(ptr));
+                return @fieldParentPtr("target", t);
+            }
+            fn backend(p: *@This()) be.Backend {
+                p.table = p.target.batched().vtable.*;
+                p.table.prefill_many = prefillManyRec;
+                p.table.prefill = prefillFail;
+                p.table.many_rows = 32;
+                return .{ .ptr = &p.target, .vtable = &p.table, .first_before_draft = true };
+            }
+            fn prefillManyRec(ptr: *anyopaque, ss_in: []const *Stream) anyerror!bool {
+                const p = self(ptr);
+                if (p.many_calls < p.many_sizes.len) p.many_sizes[p.many_calls] = ss_in.len;
+                p.many_calls += 1;
+                if (p.many_calls == p.fail_on_call) return error.OutOfDeviceMemory;
+                return p.target.batched().vtable.prefill_many.?(p.target.batched().ptr, ss_in);
+            }
+            fn prefillFail(ptr: *anyopaque, s: *Stream) anyerror!void {
+                const p = self(ptr);
+                if (p.many_calls >= p.fail_on_call) return error.OutOfDeviceMemory;
+                return p.target.backend().prefill(s);
+            }
+        };
+
+        var probe: SubProbe = .{ .fail_on_call = 2 };
+        defer probe.target.deinit();
+        var cfg = try Config.init(a, .{ .exact_width = 16, .hidden_rows = true, .mtp = false, .speculate = false, .drafts = 0 }, 16, 0);
+        defer cfg.deinit(a);
+        var clock: fake.FixedClock = .{};
+        var e = Engine.init(a, &cfg, probe.backend(), clock.clock());
+        defer e.deinit();
+
+        const pr = [_]u32{ 5, 6, 7 };
+        var streams: [8]Stream = undefined;
+        var ptrs: [8]*Stream = undefined;
+        for (&streams, &ptrs) |*s, *sp| {
+            s.* = try Stream.init(a, .{ .id = "sub", .prompt = &pr, .max_new = 4, .drafts = false });
+            sp.* = s;
+        }
+        defer for (&streams) |*s| s.deinit(a);
+
+        var errs: [8]?anyerror = undefined;
+        var done: [8]bool = undefined;
+        addStreamsWithPolicyChunk(&e, &ptrs, &errs, &done, null, true, true, 3);
+
+        // Sub-batch 0 (3 streams) succeeded; sub-batch 1 (3 streams) OOMed -> sub-batch 2 (2 streams) NEVER launched!
+        try std.testing.expectEqual(@as(usize, 2), probe.many_calls);
+        try std.testing.expectEqual(@as(usize, 3), probe.many_sizes[0]);
+        try std.testing.expectEqual(@as(usize, 3), probe.many_sizes[1]);
+        try std.testing.expectEqual(@as(usize, 3), e.live.items.len);
+        for (0..3) |i| try std.testing.expect(errs[i] == null and done[i]);
+        for (3..8) |i| try std.testing.expectEqual(@as(?anyerror, error.LaneMemory), errs[i]);
+        for (0..3) |i| e.discard(&streams[i]);
     }
 }

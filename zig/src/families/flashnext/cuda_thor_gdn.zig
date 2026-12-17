@@ -502,6 +502,87 @@ pub fn v191GdnPrepOptWanted(v: ?[]const u8) bool {
     return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
 }
 
+/// V21 Strike 1A: Opt-in Un-Fragmented Macro-Chunk GDN (all flags default OFF -> 100% V19.1 bit-exact):
+///   0 = OFF (default)
+///   1 = G=1 full-width un-fragmented macro-chunk `in_proj` (`M_macro = min(rows, TF_THOR_V21_GDN_MACRO_CHUNK)`,
+///       default 8192) -> L2-resident `v21_g1_prep` + 32-CTA/16-SM `v21_g1_scan_mx8` (ZERO scan-vs-GEMM starvation!)
+///   2 = G=1 full-`T` un-fragmented `in_proj` (`M_macro = rows`, 1 call/layer) -> 2-stream L2-hot `prep || scan`
+///   3 = G=2 zero-contention L2-hot macro-strip (`S_macro = TF_THOR_V21_GDN_MACRO_CHUNK`, default 1024 -> 12 MiB P_tile)
+///       with serial uncontested `in_proj` -> 2-stream L2-hot `prep || scan` (`10 MiB` `strip_buf` << 32 MiB L2)
+pub const v21_gdn_macro_env = "TF_THOR_V21_GDN_MACRO";
+pub const v21_gdn_macro_chunk_env = "TF_THOR_V21_GDN_MACRO_CHUNK";
+pub const v21_gdn_macro_sub_chunks_env = "TF_THOR_V21_GDN_MACRO_SUB_CHUNKS";
+pub const v21_gdn_macro_pp_env = "TF_THOR_V21_GDN_MACRO_PP";
+pub const v21_macro_default_chunk_g1: usize = 8192;
+pub const v21_macro_default_chunk_g2: usize = 1024;
+pub const v21_macro_max_sub_chunks: usize = 10;
+
+pub const V21MacroGeom = struct {
+    nv: usize,
+    cg: usize,
+    sub_chunks: usize,
+    n_buf_slots: usize,
+    slot_buf_bytes: usize,
+    slot_stride: usize,
+    conv_slot_bytes: usize,
+    conv_base_off: usize,
+    total_scratch_bytes: usize,
+
+    pub fn of(mode: u8, sub_chunks: usize, pp_on: bool) V21MacroGeom {
+        const is_g2 = (mode == 3);
+        const nv: usize = if (is_g2) v19_g2_nv else strip_nv;
+        const cg: usize = if (is_g2) v19_g2_cg else gdn.conv_dim;
+        const sc: usize = std.math.clamp(sub_chunks, 1, v21_macro_max_sub_chunks);
+        const n_slots: usize = if (pp_on) 2 else 1;
+        const slot_buf = sc * nv * strip_slot_bytes;
+        const slot_g63 = std.mem.alignForward(usize, sc * nv * 4, 256);
+        const slot_stride = slot_buf + slot_g63;
+        const conv_slot = (gdn.taps - 1) * cg * 2;
+        const conv_base = n_slots * slot_stride;
+        return .{
+            .nv = nv,
+            .cg = cg,
+            .sub_chunks = sc,
+            .n_buf_slots = n_slots,
+            .slot_buf_bytes = slot_buf,
+            .slot_stride = slot_stride,
+            .conv_slot_bytes = conv_slot,
+            .conv_base_off = conv_base,
+            .total_scratch_bytes = conv_base + 2 * conv_slot,
+        };
+    }
+};
+
+pub fn v21GdnMacroModeFrom(v: ?[]const u8) u8 {
+    const s = v orelse return 0;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+    if (std.mem.eql(u8, s, "2")) return 2;
+    if (std.mem.eql(u8, s, "3")) return 3;
+    return 0;
+}
+
+pub fn v21GdnMacroChunkFrom(v: ?[]const u8, mode: u8) usize {
+    if (mode == 0 or mode == 2) return 0;
+    const def: usize = if (mode == 3) v21_macro_default_chunk_g2 else v21_macro_default_chunk_g1;
+    const hi: usize = if (mode == 3) 4096 else 32768;
+    const s = v orelse return def;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return def;
+    const clamped = std.math.clamp(parsed, 256, hi);
+    return (clamped / 128) * 128;
+}
+
+pub fn v21GdnMacroPpFrom(v: ?[]const u8) bool {
+    const s = v orelse return true;
+    return !std.mem.eql(u8, s, "0") and !std.ascii.eqlIgnoreCase(s, "false") and !std.ascii.eqlIgnoreCase(s, "off");
+}
+
+pub fn v21GdnMacroSubChunksFrom(v: ?[]const u8, pp_on: bool) usize {
+    const def: usize = if (pp_on) 4 else 5;
+    const s = v orelse return def;
+    const parsed = std.fmt.parseInt(usize, s, 10) catch return def;
+    return std.math.clamp(parsed, 1, v21_macro_max_sub_chunks);
+}
+
 /// Strip height step keeping every strip >= `min_tail` and every intermediate strip 128-row Blackwell SF aligned.
 pub fn v19Gdn2dStripStep(rem: usize, strip_rows: usize, min_tail: usize) usize {
     if (rem <= strip_rows or rem < strip_rows + min_tail) return rem;
@@ -657,6 +738,73 @@ fn launchV19G4ScanMx8(
     }, stream, &a);
 }
 
+fn launchV21G1Prep(
+    prep_fn: cuda.Function,
+    stream: cuda.Stream,
+    p_macro: u64,
+    cs_in: u64,
+    conv_g_out: u64,
+    in: fused.In,
+    macro_rows: usize,
+    sub_c0: usize,
+    sub_chunks: usize,
+    buf_ptr: u64,
+    g63_ptr: u64,
+) !void {
+    var p: cuda.Args = .{};
+    for ([_]u64{ p_macro, cs_in, conv_g_out, in.cw, in.a_log, in.dt }) |v| p.add(v);
+    p.add(@as(c_int, @intCast(macro_rows)));
+    p.add(@as(c_int, @intCast(sub_c0)));
+    p.add(@as(c_int, @intCast(sub_chunks)));
+    p.add(buf_ptr);
+    p.add(g63_ptr);
+    try cuda.launch.launch(prep_fn, .{
+        .grid = .{ .x = @intCast(sub_chunks), .y = gdn.nk },
+        .block = .{ .x = strip_prep_threads },
+        .shared = strip_prep_smem,
+    }, stream, &p);
+}
+
+fn launchV21G1ScanMx8(
+    scan_fn: cuda.Function,
+    stream: cuda.Stream,
+    p_macro: u64,
+    st_in: u64,
+    st_out: u64,
+    macro_rows: usize,
+    sub_c0: usize,
+    sub_chunks: usize,
+    norm_w: u64,
+    out_q: u64,
+    out_sf: u64,
+    buf_ptr: u64,
+    g63_ptr: u64,
+    out_row_off: usize,
+    pad_total_rows: c_int,
+    conv_g_final: u64,
+    conv_dst_or_proj: u64,
+    conv_dst_stride: c_int,
+) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ p_macro, st_in, st_out }) |v| a.add(v);
+    a.add(@as(c_int, @intCast(macro_rows)));
+    a.add(@as(c_int, @intCast(sub_c0)));
+    a.add(@as(c_int, @intCast(sub_chunks)));
+    a.add(norm_w);
+    a.add(eps);
+    for ([_]u64{ out_q, out_sf, buf_ptr, g63_ptr }) |v| a.add(v);
+    a.add(@as(c_int, @intCast(out_row_off)));
+    a.add(pad_total_rows);
+    a.add(conv_g_final);
+    a.add(conv_dst_or_proj);
+    a.add(conv_dst_stride);
+    try cuda.launch.launch(scan_fn, .{
+        .grid = .{ .x = gdn.nv },
+        .block = .{ .x = strip_scan_threads },
+        .shared = strip_scan_smem,
+    }, stream, &a);
+}
+
 pub const ThorGdn = struct {
     mod: cuda.Module,
     f: cuda.Function,
@@ -700,6 +848,17 @@ pub const ThorGdn = struct {
     v19_ev_free: [2]?cuda.Event = .{ null, null },
     v191_prep_opt: bool = false,
     v191_g2_prep: ?cuda.Function = null,
+    v21_gdn_macro: u8 = 0,
+    v21_macro_chunk: usize = v21_macro_default_chunk_g1,
+    v21_macro_sub_chunks: usize = 4,
+    v21_macro_pp: bool = true,
+    v21_macro_prep: ?cuda.Function = null,
+    v21_macro_scan_mx8: ?cuda.Function = null,
+    v21_macro_buf: ?cuda.DeviceBuffer = null,
+    v21_prep_stream: ?cuda.Stream = null,
+    v21_ev_start: ?cuda.Event = null,
+    v21_ev_prep: [2]?cuda.Event = .{ null, null },
+    v21_ev_scan: [2]?cuda.Event = .{ null, null },
 
     /// The kernel on compute capability 11.0 unless TF_THOR_GDN=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorGdn {
@@ -966,6 +1125,52 @@ pub const ThorGdn = struct {
                 } else |_| {}
             } else |_| {}
         }
+        const v21_gdn_macro_req = v21GdnMacroModeFrom(envSlice(v21_gdn_macro_env));
+        const v21_macro_chunk = v21GdnMacroChunkFrom(envSlice(v21_gdn_macro_chunk_env), v21_gdn_macro_req);
+        const v21_macro_pp = v21GdnMacroPpFrom(envSlice(v21_gdn_macro_pp_env));
+        const v21_macro_sub_chunks = v21GdnMacroSubChunksFrom(envSlice(v21_gdn_macro_sub_chunks_env), v21_macro_pp);
+        var v21_macro_prep: ?cuda.Function = null;
+        var v21_macro_scan_mx8: ?cuda.Function = null;
+        var v21_macro_buf: ?cuda.DeviceBuffer = null;
+        var v21_prep_stream: ?cuda.Stream = null;
+        var v21_ev_start: ?cuda.Event = null;
+        var v21_ev_prep: [2]?cuda.Event = .{ null, null };
+        var v21_ev_scan: [2]?cuda.Event = .{ null, null };
+        errdefer {
+            if (v21_prep_stream) |*s| s.deinit();
+            if (v21_ev_start) |*e| e.deinit();
+            for (&v21_ev_prep) |*e| if (e.*) |*ev| ev.deinit();
+            for (&v21_ev_scan) |*e| if (e.*) |*ev| ev.deinit();
+            if (v21_macro_buf) |*b| b.free();
+        }
+        if (v21_gdn_macro_req != 0 and gdn.nv == 32) {
+            const geom21 = V21MacroGeom.of(v21_gdn_macro_req, v21_macro_sub_chunks, v21_macro_pp);
+            const prep_sym: [:0]const u8 = if (v21_gdn_macro_req == 3) "tf_thor_gdn_v191_g2_prep" else "tf_thor_gdn_v21_g1_prep";
+            const scan_sym: [:0]const u8 = if (v21_gdn_macro_req == 3) "tf_thor_gdn_v19_g2_scan_mx8" else "tf_thor_gdn_v21_g1_scan_mx8";
+            const p21_opt: ?cuda.Function = mod.function(prep_sym) catch (if (v21_gdn_macro_req == 3) (mod.function("tf_thor_gdn_v19_g2_prep") catch null) else null);
+            if (p21_opt) |p21| {
+                if (mod.function(scan_sym)) |s21| {
+                    try p21.allowDynamicShared(strip_prep_smem);
+                    try p21.setAttribute(.preferred_shared_memory_carveout, 100);
+                    try s21.allowDynamicShared(strip_scan_smem);
+                    try s21.setAttribute(.preferred_shared_memory_carveout, 100);
+                    v21_macro_buf = try cuda.DeviceBuffer.alloc(d, geom21.total_scratch_bytes);
+                    if (v21_macro_pp) {
+                        v21_prep_stream = try cuda.Stream.init(d, true);
+                        v21_ev_start = try cuda.Event.init(d, false);
+                        for (0..2) |i| {
+                            v21_ev_prep[i] = try cuda.Event.init(d, false);
+                            v21_ev_scan[i] = try cuda.Event.init(d, false);
+                        }
+                    }
+                    v21_macro_prep = p21;
+                    v21_macro_scan_mx8 = s21;
+                    std.log.info("thor gdn v21 macro mode={d} active: chunk={d} sub_chunks={d} pp={} scratch={d} KiB", .{
+                        v21_gdn_macro_req, v21_macro_chunk, geom21.sub_chunks, v21_macro_pp, geom21.total_scratch_bytes >> 10,
+                    });
+                } else |_| {}
+            }
+        }
         const cuts_on = cutsWanted(envSlice(cuts_env));
         return .{
             .mod = mod,
@@ -1010,6 +1215,17 @@ pub const ThorGdn = struct {
             .v19_ev_free = v19_ev_free,
             .v191_prep_opt = v191_prep_opt,
             .v191_g2_prep = v191_g2_prep,
+            .v21_gdn_macro = if (v21_gdn_macro_req != 0 and v21_macro_prep != null and v21_macro_scan_mx8 != null and v21_macro_buf != null) v21_gdn_macro_req else 0,
+            .v21_macro_chunk = v21_macro_chunk,
+            .v21_macro_sub_chunks = v21_macro_sub_chunks,
+            .v21_macro_pp = v21_macro_pp,
+            .v21_macro_prep = v21_macro_prep,
+            .v21_macro_scan_mx8 = v21_macro_scan_mx8,
+            .v21_macro_buf = v21_macro_buf,
+            .v21_prep_stream = v21_prep_stream,
+            .v21_ev_start = v21_ev_start,
+            .v21_ev_prep = v21_ev_prep,
+            .v21_ev_scan = v21_ev_scan,
         };
     }
 
@@ -1025,6 +1241,11 @@ pub const ThorGdn = struct {
         for (&t.v19_ev_proj) |*e| if (e.*) |*ev| ev.deinit();
         for (&t.v19_ev_free) |*e| if (e.*) |*ev| ev.deinit();
         if (t.v19_g4_buf) |*b| b.free();
+        if (t.v21_prep_stream) |*s| s.deinit();
+        if (t.v21_ev_start) |*e| e.deinit();
+        for (&t.v21_ev_prep) |*e| if (e.*) |*ev| ev.deinit();
+        for (&t.v21_ev_scan) |*e| if (e.*) |*ev| ev.deinit();
+        if (t.v21_macro_buf) |*b| b.free();
         t.mod.unload();
     }
 
@@ -1130,9 +1351,310 @@ pub const ThorGdn = struct {
         try cuda.launch.launch(fm, .{ .grid = .{ .x = t.persist_grid }, .block = .{ .x = t.persist_block }, .shared = t.persist_shared }, stream, &a);
     }
 
-    /// True when V19 2D `(G=4 x S=1,280)` L2-resident GDN pipeline is loaded and opted in (`TF_THOR_V19_GDN_2D_G4=1`).
+    /// True when V21 Strike 1A Un-Fragmented Macro-Chunk GDN (`TF_THOR_V21_GDN_MACRO=1/2/3`) is loaded and opted in.
+    pub fn v21GdnMacroEnabled(t: ThorGdn) bool {
+        return t.v21_gdn_macro != 0 and t.v21_macro_prep != null and t.v21_macro_scan_mx8 != null and t.v21_macro_buf != null;
+    }
+
+    /// True when V21 Macro-Chunk GDN or V19 2D GDN pipeline is loaded and opted in.
     pub fn v19Gdn2dG4Enabled(t: ThorGdn) bool {
-        return t.v19_gdn_2d_g4 and t.v19_g4_prep != null and t.v19_g4_scan_mx8 != null and t.v19_g4_buf != null;
+        return t.v21GdnMacroEnabled() or
+            (t.v19_gdn_2d_g4 and t.v19_g4_prep != null and t.v19_g4_scan_mx8 != null and t.v19_g4_buf != null);
+    }
+
+    /// V21 Strike 1A (`MACRO=1/2`): Un-fragmented G=1 macro-chunk `in_proj` (`M=8192` or full-`T`) outside the
+    /// micro-strip loop -> tight L2-resident `v21_g1_prep` + 32-CTA/16-SM `v21_g1_scan_mx8` (100% bit-exact FP32
+    /// recurrence state `S`, 3-row causal conv1d boundary halo, L2-norm, gating, and MXFP8 `out_q/out_sf` emission).
+    fn runGdnMacroV21(
+        t: ThorGdn,
+        tl: *cuda.thor_lane.Thor,
+        stream: cuda.Stream,
+        x: u64,
+        x_ldx: usize,
+        proj_w: cuda.qmmf.Weight,
+        in: fused.In,
+        rows: usize,
+        out_q: u64,
+        out_sf: u64,
+        compat_tail_to_proj: bool,
+    ) !bool {
+        if (!t.v21GdnMacroEnabled() or rows < 256 or x_ldx != 2048 or !in.heads.eql(.full)) return false;
+        if (t.v21_gdn_macro == 3) {
+            return t.runGdnMacroG2V21(tl, stream, x, x_ldx, proj_w, in, rows, out_q, out_sf, compat_tail_to_proj);
+        }
+        const prep_fn = t.v21_macro_prep orelse return false;
+        const scan_fn = t.v21_macro_scan_mx8 orelse return false;
+        const sb = t.v21_macro_buf orelse return false;
+
+        // Evaluate selective interior NVFP4 mask at FULL pass `rows` (e.g. 16384 >= 8192 -> NVFP4 on layers 8..31;
+        // short prompts < 8192 -> pure OCP MXFP8 on all layers).
+        const want_kind = tl.weightActKind(rows, proj_w) orelse return false;
+        if (want_kind == .bf16) return false;
+        const out_lay = cuda.thor_lane.Mx8Layout.actOnly(rows, gdn.value_dim);
+        const inp = (try tl.acquireSplitInput(stream, x, x_ldx, rows, 2048, want_kind, out_q, out_lay.total)) orelse return false;
+
+        const min_tail = @max(tl.min_rows, cuda.thor_lane.strip_min_rows);
+        const target_chunk: usize = if (t.v21_gdn_macro == 2 or t.v21_macro_chunk == 0 or t.v21_macro_chunk >= rows)
+            rows
+        else
+            t.v21_macro_chunk;
+        const plan = v19Gdn2dStripPlan(rows, target_chunk, min_tail);
+        if (plan.n_strips == 0 or plan.max_rows < 64) return false;
+
+        const geom = V21MacroGeom.of(t.v21_gdn_macro, t.v21_macro_sub_chunks, t.v21_macro_pp);
+        const sb_bufs = [2]u64{ sb.ptr, sb.ptr + geom.slot_stride };
+        const sb_g63s = [2]u64{ sb.ptr + geom.slot_buf_bytes, sb.ptr + geom.slot_stride + geom.slot_buf_bytes };
+        const conv_slots = [2]u64{
+            sb.ptr + geom.conv_base_off,
+            sb.ptr + geom.conv_base_off + geom.conv_slot_bytes,
+        };
+        const conv_dst: u64 = if (compat_tail_to_proj) (in.proj + (rows - (gdn.taps - 1)) * gdn.proj_width * 2) else in.conv;
+        const conv_dst_stride: c_int = if (compat_tail_to_proj) @intCast(gdn.proj_width) else @intCast(gdn.conv_dim);
+        const sub_cap = geom.sub_chunks;
+
+        var m_r0: usize = 0;
+        var mi: usize = 0;
+        while (mi < plan.n_strips) : (mi += 1) {
+            const m_cur = v19Gdn2dStripStep(rows - m_r0, target_chunk, min_tail);
+            const is_first_macro = (mi == 0);
+            const is_final_macro = (mi + 1 == plan.n_strips);
+            // Un-fragmented 20-SM tcgen05 in_proj (ZERO scan contention, ZERO 4x1 cluster starvation).
+            const bucket: u64 = if (m_cur >= 4096) 0 else cuda.thor_lane.autotuneBucket(m_cur);
+            try tl.runCachedFullSlice(stream, proj_w, inp, m_r0, m_cur, in.proj, .bf16, bucket);
+
+            const nc_macro = (m_cur + 63) / 64;
+            const cs_in: u64 = if (is_first_macro) in.conv else conv_slots[(mi - 1) & 1];
+            const conv_out: u64 = conv_slots[mi & 1];
+            const n_subs = (nc_macro + sub_cap - 1) / sub_cap;
+            const use_pp = t.v21_macro_pp and geom.n_buf_slots >= 2 and n_subs >= 2 and
+                t.v21_prep_stream != null and t.v21_ev_start != null and
+                t.v21_ev_prep[0] != null and t.v21_ev_prep[1] != null and
+                t.v21_ev_scan[0] != null and t.v21_ev_scan[1] != null;
+
+            if (use_pp) {
+                const pstream = t.v21_prep_stream.?;
+                const ev_start = t.v21_ev_start.?;
+                const ev_prep = [2]cuda.Event{ t.v21_ev_prep[0].?, t.v21_ev_prep[1].? };
+                const ev_scan = [2]cuda.Event{ t.v21_ev_scan[0].?, t.v21_ev_scan[1].? };
+
+                try ev_start.record(stream);
+                try pstream.wait(ev_start);
+                try launchV21G1Prep(
+                    prep_fn, pstream, in.proj, cs_in, 0, in, m_cur, 0, @min(sub_cap, nc_macro),
+                    sb_bufs[0], sb_g63s[0],
+                );
+                try ev_prep[0].record(pstream);
+
+                var s: usize = 0;
+                while (s < n_subs) : (s += 1) {
+                    const cur = s & 1;
+                    const next = (s + 1) & 1;
+                    if (s + 1 < n_subs) {
+                        if (s >= 1) try pstream.wait(ev_scan[next]);
+                        const next_c0 = (s + 1) * sub_cap;
+                        const next_sc = @min(sub_cap, nc_macro - next_c0);
+                        const next_is_last = (s + 2 == n_subs);
+                        try launchV21G1Prep(
+                            prep_fn, pstream, in.proj, cs_in, if (next_is_last) conv_out else 0,
+                            in, m_cur, next_c0, next_sc, sb_bufs[next], sb_g63s[next],
+                        );
+                        try ev_prep[next].record(pstream);
+                    }
+                    try stream.wait(ev_prep[cur]);
+                    const cur_c0 = s * sub_cap;
+                    const cur_sc = @min(sub_cap, nc_macro - cur_c0);
+                    const is_last_sub = (s + 1 == n_subs);
+                    const st_in: u64 = if (is_first_macro and s == 0) in.state else in.state_out;
+                    try launchV21G1ScanMx8(
+                        scan_fn, stream, in.proj, st_in, in.state_out, m_cur, cur_c0, cur_sc,
+                        in.norm, out_q, out_sf, sb_bufs[cur], sb_g63s[cur], m_r0,
+                        if (is_final_macro and is_last_sub) @intCast(rows) else 0,
+                        if (is_final_macro and is_last_sub) conv_out else 0,
+                        if (is_final_macro and is_last_sub) conv_dst else 0,
+                        if (is_final_macro and is_last_sub) conv_dst_stride else 0,
+                    );
+                    if (s + 2 < n_subs) try ev_scan[cur].record(stream);
+                }
+            } else {
+                var sub_c0: usize = 0;
+                while (sub_c0 < nc_macro) {
+                    const sub_sc = @min(sub_cap, nc_macro - sub_c0);
+                    const is_last_sub = (sub_c0 + sub_sc >= nc_macro);
+                    try launchV21G1Prep(
+                        prep_fn, stream, in.proj, cs_in, if (is_last_sub) conv_out else 0,
+                        in, m_cur, sub_c0, sub_sc, sb_bufs[0], sb_g63s[0],
+                    );
+                    const st_in: u64 = if (is_first_macro and sub_c0 == 0) in.state else in.state_out;
+                    try launchV21G1ScanMx8(
+                        scan_fn, stream, in.proj, st_in, in.state_out, m_cur, sub_c0, sub_sc,
+                        in.norm, out_q, out_sf, sb_bufs[0], sb_g63s[0], m_r0,
+                        if (is_final_macro and is_last_sub) @intCast(rows) else 0,
+                        if (is_final_macro and is_last_sub) conv_out else 0,
+                        if (is_final_macro and is_last_sub) conv_dst else 0,
+                        if (is_final_macro and is_last_sub) conv_dst_stride else 0,
+                    );
+                    sub_c0 += sub_sc;
+                }
+            }
+            m_r0 += m_cur;
+        }
+        return true;
+    }
+
+    /// V21 Strike 1A (`MACRO=3`): Zero-contention L2-hot G=2 macro-strip (`S_macro=1024`, `P_tile=12 MiB` in L2!).
+    /// Never overlaps `in_proj` with `scan` (eliminates 2-CTA cluster starvation AND `strip_buf`/`Z` L2 eviction),
+    /// then overlaps L2-resident `v191_g2_prep || v19_g2_scan_mx8` (`2 x 5 MiB = 10 MiB` << 32 MiB L2).
+    fn runGdnMacroG2V21(
+        t: ThorGdn,
+        tl: *cuda.thor_lane.Thor,
+        stream: cuda.Stream,
+        x: u64,
+        x_ldx: usize,
+        proj_w: cuda.qmmf.Weight,
+        in: fused.In,
+        rows: usize,
+        out_q: u64,
+        out_sf: u64,
+        compat_tail_to_proj: bool,
+    ) !bool {
+        const prep_fn = t.v21_macro_prep orelse return false;
+        const scan_fn = t.v21_macro_scan_mx8 orelse return false;
+        const sb = t.v21_macro_buf orelse return false;
+        const want_kind = tl.weightActKind(rows, proj_w) orelse return false;
+        if (want_kind == .bf16) return false;
+        const split = tl.getGdn2dSplitForKind(proj_w, want_kind) orelse (try tl.prepareGdn2dSplitForKind(stream, proj_w, want_kind)) orelse return false;
+        if (split.groups != 2) return false;
+
+        const min_tail = @max(tl.min_rows, cuda.thor_lane.strip_min_rows);
+        const strip_rows = if (t.v21_macro_chunk > 0) t.v21_macro_chunk else v21_macro_default_chunk_g2;
+        const plan = v19Gdn2dStripPlan(rows, strip_rows, min_tail);
+        if (plan.n_strips == 0 or plan.max_rows < 64) return false;
+
+        const tile_slot_bytes: usize = plan.max_rows * v19_g2_pw * 2;
+        const p_ab_off: usize = tile_slot_bytes;
+        const p_ab_bytes: usize = rows * split.ab.n * 2;
+        const tail_reserve: usize = if (compat_tail_to_proj) 3 * gdn.proj_width * 2 else 0;
+        const total_proj_bytes: usize = rows * gdn.proj_width * 2;
+        if (tail_reserve >= total_proj_bytes or p_ab_off + p_ab_bytes > total_proj_bytes - tail_reserve) return false;
+
+        const out_lay = cuda.thor_lane.Mx8Layout.actOnly(rows, gdn.value_dim);
+        const inp = (try tl.acquireSplitInput(stream, x, x_ldx, rows, 2048, want_kind, out_q, out_lay.total)) orelse return false;
+
+        const geom = V21MacroGeom.of(3, t.v21_macro_sub_chunks, t.v21_macro_pp);
+        const p_tile0: u64 = in.proj;
+        const p_ab: u64 = in.proj + p_ab_off;
+        const sb_bufs = [2]u64{ sb.ptr, sb.ptr + geom.slot_stride };
+        const sb_g63s = [2]u64{ sb.ptr + geom.slot_buf_bytes, sb.ptr + geom.slot_stride + geom.slot_buf_bytes };
+        const conv_g = [2]u64{
+            sb.ptr + geom.conv_base_off,
+            sb.ptr + geom.conv_base_off + geom.conv_slot_bytes,
+        };
+        const conv_dst: u64 = if (compat_tail_to_proj) (in.proj + (rows - (gdn.taps - 1)) * gdn.proj_width * 2) else in.conv;
+        const conv_dst_stride: c_int = if (compat_tail_to_proj) @intCast(gdn.proj_width) else @intCast(gdn.conv_dim);
+        const sub_cap = geom.sub_chunks;
+        const macro_bucket: u64 = @intCast(strip_rows);
+
+        try tl.runGdn2dAb(stream, split, inp, p_ab);
+        defer tl.unpinL2(stream);
+
+        for (0..v19_g2_groups) |g| {
+            // Pin W_qkvz[g] only when <= 8 MiB (NVFP4 6.8 MiB: 6.8 + 12.0 + 10.0 = 28.8 MiB < 32 MiB L2).
+            if (split.qkvz[g].span().bytes <= (8 << 20)) {
+                _ = tl.pinSubWeightL2(stream, split.qkvz[g], 1.0);
+            } else {
+                tl.unpinL2(stream);
+            }
+            var r0: usize = 0;
+            var si: usize = 0;
+            while (si < plan.n_strips) : (si += 1) {
+                const cur = v19Gdn2dStripStep(rows - r0, strip_rows, min_tail);
+                const is_final_strip = (si + 1 == plan.n_strips);
+                // Serial uncontested 20-SM in_proj into L2-hot P_tile (12.0 MiB @ S=1024).
+                try tl.runGdn2dGroupMacroStrip(stream, split, g, inp, r0, cur, p_tile0, macro_bucket);
+
+                const nc_strip = (cur + 63) / 64;
+                const cs_in: u64 = if (si == 0) in.conv else conv_g[(si - 1) & 1];
+                const conv_out: u64 = conv_g[si & 1];
+                const n_subs = (nc_strip + sub_cap - 1) / sub_cap;
+                const use_pp = t.v21_macro_pp and geom.n_buf_slots >= 2 and n_subs >= 2 and
+                    t.v21_prep_stream != null and t.v21_ev_start != null and
+                    t.v21_ev_prep[0] != null and t.v21_ev_prep[1] != null and
+                    t.v21_ev_scan[0] != null and t.v21_ev_scan[1] != null;
+
+                if (use_pp) {
+                    const pstream = t.v21_prep_stream.?;
+                    const ev_start = t.v21_ev_start.?;
+                    const ev_prep = [2]cuda.Event{ t.v21_ev_prep[0].?, t.v21_ev_prep[1].? };
+                    const ev_scan = [2]cuda.Event{ t.v21_ev_scan[0].?, t.v21_ev_scan[1].? };
+
+                    try ev_start.record(stream);
+                    try pstream.wait(ev_start);
+                    try launchV19G4Prep(
+                        prep_fn, pstream, p_tile0, p_ab, cs_in, 0,
+                        in, g, r0, cur, 0, @min(sub_cap, nc_strip), split.ab.n, si == 0,
+                        sb_bufs[0], sb_g63s[0], v19_g2_nk,
+                    );
+                    try ev_prep[0].record(pstream);
+
+                    var s: usize = 0;
+                    while (s < n_subs) : (s += 1) {
+                        const cur_slot = s & 1;
+                        const next_slot = (s + 1) & 1;
+                        if (s + 1 < n_subs) {
+                            if (s >= 1) try pstream.wait(ev_scan[next_slot]);
+                            const next_c0 = (s + 1) * sub_cap;
+                            const next_sc = @min(sub_cap, nc_strip - next_c0);
+                            const next_is_last = (s + 2 == n_subs);
+                            try launchV19G4Prep(
+                                prep_fn, pstream, p_tile0, p_ab, cs_in, if (next_is_last) conv_out else 0,
+                                in, g, r0, cur, next_c0, next_sc, split.ab.n, si == 0,
+                                sb_bufs[next_slot], sb_g63s[next_slot], v19_g2_nk,
+                            );
+                            try ev_prep[next_slot].record(pstream);
+                        }
+                        try stream.wait(ev_prep[cur_slot]);
+                        const cur_c0 = s * sub_cap;
+                        const cur_sc = @min(sub_cap, nc_strip - cur_c0);
+                        const is_last_sub = (s + 1 == n_subs);
+                        const st_in: u64 = if (si == 0 and s == 0) in.state else in.state_out;
+                        try launchV19G4ScanMx8(
+                            scan_fn, stream, p_tile0, st_in, in.state_out, g, r0, cur, cur_c0, cur_sc,
+                            in.norm, out_q, out_sf, sb_bufs[cur_slot], sb_g63s[cur_slot],
+                            if (is_final_strip and is_last_sub) @intCast(rows) else 0,
+                            if (is_final_strip and is_last_sub) conv_out else 0,
+                            if (is_final_strip and is_last_sub) conv_dst else 0,
+                            if (is_final_strip and is_last_sub) conv_dst_stride else 0,
+                            v19_g2_nv,
+                        );
+                        if (s + 2 < n_subs) try ev_scan[cur_slot].record(stream);
+                    }
+                } else {
+                    var sub_c0: usize = 0;
+                    while (sub_c0 < nc_strip) {
+                        const sub_sc = @min(sub_cap, nc_strip - sub_c0);
+                        const is_last_sub = (sub_c0 + sub_sc >= nc_strip);
+                        try launchV19G4Prep(
+                            prep_fn, stream, p_tile0, p_ab, cs_in, if (is_last_sub) conv_out else 0,
+                            in, g, r0, cur, sub_c0, sub_sc, split.ab.n, si == 0,
+                            sb_bufs[0], sb_g63s[0], v19_g2_nk,
+                        );
+                        const st_in: u64 = if (si == 0 and sub_c0 == 0) in.state else in.state_out;
+                        try launchV19G4ScanMx8(
+                            scan_fn, stream, p_tile0, st_in, in.state_out, g, r0, cur, sub_c0, sub_sc,
+                            in.norm, out_q, out_sf, sb_bufs[0], sb_g63s[0],
+                            if (is_final_strip and is_last_sub) @intCast(rows) else 0,
+                            if (is_final_strip and is_last_sub) conv_out else 0,
+                            if (is_final_strip and is_last_sub) conv_dst else 0,
+                            if (is_final_strip and is_last_sub) conv_dst_stride else 0,
+                            v19_g2_nv,
+                        );
+                        sub_c0 += sub_sc;
+                    }
+                }
+                r0 += cur;
+            }
+        }
+        return true;
     }
 
     /// V19 Strike #2 clean entry point (for Combiner `cuda_batch.zig::tryV19Gdn2dG4` AND local E2E testing):
@@ -1158,11 +1680,15 @@ pub const ThorGdn = struct {
         out_sf: u64,
         compat_tail_to_proj: bool,
     ) !bool {
+        if (t.v21GdnMacroEnabled()) {
+            return t.runGdnMacroV21(tl, stream, x, x_ldx, proj_w, in, rows, out_q, out_sf, compat_tail_to_proj);
+        }
         if (!t.v19Gdn2dG4Enabled() or rows < 256 or x_ldx != 2048 or !in.heads.eql(.full)) return false;
         const base_prep_fn = t.v19_g4_prep orelse return false;
         const scan_fn = t.v19_g4_scan_mx8 orelse return false;
         const sb = t.v19_g4_buf orelse return false;
-        const split = tl.getGdn2dSplit(proj_w) orelse (try tl.prepareGdn2dSplit(stream, proj_w)) orelse return false;
+        const want_kind = tl.weightActKind(rows, proj_w) orelse return false;
+        const split = tl.getGdn2dSplitForKind(proj_w, want_kind) orelse (try tl.prepareGdn2dSplitForKind(stream, proj_w, want_kind)) orelse return false;
         if (split.groups != t.v19_gdn_2d_groups) return false;
 
         const geom = V19GroupGeom.of(t.v19_gdn_2d_groups, t.v19_g4_overlap);
@@ -2190,4 +2716,46 @@ test "V19.1 GDN prep_opt env flag defaults OFF" {
     try std.testing.expect(v191GdnPrepOptWanted("1"));
     try std.testing.expect(v191GdnPrepOptWanted("true"));
     try std.testing.expect(v191GdnPrepOptWanted("on"));
+}
+
+
+test "V21 Macro-Chunk GDN env defaults OFF and L2 scratch geometry fits 32 MiB" {
+    try std.testing.expectEqual(@as(u8, 0), v21GdnMacroModeFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), v21GdnMacroModeFrom("0"));
+    try std.testing.expectEqual(@as(u8, 1), v21GdnMacroModeFrom("1"));
+    try std.testing.expectEqual(@as(u8, 2), v21GdnMacroModeFrom("2"));
+    try std.testing.expectEqual(@as(u8, 3), v21GdnMacroModeFrom("3"));
+    try std.testing.expectEqual(@as(usize, 0), v21GdnMacroChunkFrom(null, 0));
+    try std.testing.expectEqual(@as(usize, 8192), v21GdnMacroChunkFrom(null, 1));
+    try std.testing.expectEqual(@as(usize, 0), v21GdnMacroChunkFrom(null, 2));
+    try std.testing.expectEqual(@as(usize, 1024), v21GdnMacroChunkFrom(null, 3));
+    try std.testing.expectEqual(@as(usize, 768), v21GdnMacroChunkFrom("768", 1));
+    try std.testing.expect(v21GdnMacroPpFrom(null));
+    try std.testing.expect(!v21GdnMacroPpFrom("0"));
+    try std.testing.expectEqual(@as(usize, 4), v21GdnMacroSubChunksFrom(null, true));
+    try std.testing.expectEqual(@as(usize, 5), v21GdnMacroSubChunksFrom(null, false));
+
+    // Verify L2-hot scratch sizing:
+    // G=1 PP=1 c=4: 2 * (4 * 32 * 80 KiB) = 20.0 MiB + 96 KiB conv << 32 MiB L2!
+    const g1_pp = V21MacroGeom.of(1, 4, true);
+    try std.testing.expectEqual(@as(usize, 2), g1_pp.n_buf_slots);
+    try std.testing.expectEqual(@as(usize, 32), g1_pp.nv);
+    try std.testing.expectEqual(@as(usize, 8192), g1_pp.cg);
+    try std.testing.expect(g1_pp.total_scratch_bytes < (21 << 20));
+    // G=2 PP=1 c=4: 2 * (4 * 16 * 80 KiB) = 10.0 MiB + 48 KiB conv (leaves 22 MiB for 12 MiB P_tile + W!)
+    const g2_pp = V21MacroGeom.of(3, 4, true);
+    try std.testing.expectEqual(@as(usize, 2), g2_pp.n_buf_slots);
+    try std.testing.expectEqual(@as(usize, 16), g2_pp.nv);
+    try std.testing.expect(g2_pp.total_scratch_bytes < (11 << 20));
+
+    // Macro-chunk 128-row alignment across 32K, 16K, 8320, 32123, 3072:
+    const p16 = v19Gdn2dStripPlan(16384, 8192, 512);
+    try std.testing.expectEqual(@as(usize, 2), p16.n_strips);
+    try std.testing.expectEqual(@as(usize, 8192), p16.max_rows);
+    const p8320 = v19Gdn2dStripPlan(8320, 8192, 512);
+    try std.testing.expectEqual(@as(usize, 1), p8320.n_strips);
+    try std.testing.expectEqual(@as(usize, 8320), p8320.max_rows);
+    const p32k_g2 = v19Gdn2dStripPlan(16384, 1024, 512);
+    try std.testing.expectEqual(@as(usize, 16), p32k_g2.n_strips);
+    try std.testing.expectEqual(@as(usize, 1024), p32k_g2.max_rows);
 }

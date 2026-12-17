@@ -13,7 +13,7 @@ const window_graph = @import("cuda_window_graph.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const be = lanes.backend;
 
-const round_streams: usize = 64;
+const round_streams: usize = 128;
 const vocab = wt.vocab;
 const full = @import("core").proposal_rows.Scores{ .vocab = vocab, .logical = vocab, .stride = vocab };
 

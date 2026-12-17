@@ -37,15 +37,18 @@ pub fn opened(e: *Engine, s: *Stream, reach: open.Reach, hook: ?be.Committed) !v
     if (s.finished) {
         {
             // The host will not discard a finished stream if tracing fails.
-            defer e.release(s);
+            errdefer e.release(s);
             try trail.resolve(e);
             try trail.finish(e, s);
         }
         if (hook) |h| h.call(h.ptr);
+        e.backend.postFirst(s) catch {};
+        e.release(s);
         return;
     }
     try trail.resolve(e);
     if (hook) |h| h.call(h.ptr);
+    e.backend.postFirst(s) catch {};
     if (s.isCancelled()) {
         e.release(s);
         return error.Cancelled;

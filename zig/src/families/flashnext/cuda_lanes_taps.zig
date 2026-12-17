@@ -22,17 +22,52 @@ pub fn ringRows(chunk: usize) usize {
     return @max(chunk, 2048) + slack;
 }
 
-/// Multi-stream tap ring sizing: solo (`one_stream`) keeps full `chunk + slack`, concurrent caps to 2048 + slack
-/// (saves ~17.9 GiB at C64 while keeping DFlash2's 2,048-token window exact); TF_THOR_TAP_RING_ROWS overrides.
-pub fn ringRowsFor(chunk: usize, one_stream: bool) usize {
-    if (std.c.getenv("TF_THOR_TAP_RING_ROWS")) |raw| {
-        if (std.fmt.parseInt(usize, std.mem.span(raw), 10)) |v| {
+/// V21 opt-in C128 OOM + deadlock guard (default OFF): caps concurrent Q4-DSpark-16 tap rings to 2048 + slack
+/// (42.5 MiB vs 642.5 MiB per stream -> saves 76.8 GiB at C128 while keeping 2048-token SWA ring exact),
+/// accounts for target taps in drafter stream_bytes, and enables clean OOM->LaneMemory backpressure.
+pub const v21_c128_safe_env = "TF_THOR_V21_C128_SAFE";
+
+pub fn v21C128SafeEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v21C128SafeEnabled() bool {
+    const raw = if (std.c.getenv(v21_c128_safe_env)) |v| std.mem.span(v) else null;
+    return v21C128SafeEnabledFor(raw);
+}
+
+/// Pure ring-row policy (host-testable across default OFF and TF_THOR_V21_C128_SAFE=1).
+pub fn ringRowsPolicy(chunk: usize, one_stream: bool, hc4: bool, c128_safe: bool, env_override: ?[]const u8) usize {
+    if (env_override) |raw| {
+        if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |v| {
             if (v >= 2048) return v + slack;
         } else |_| {}
     }
-    // Preserve full solo prefill chunk size (e.g. 16384) when Q4-DSpark-16 (wants_hc4) or solo stream is active
-    // so 32K prefill runs in 2x16384 chunks instead of 16x2048 chunks.
-    return if (one_stream or wants_hc4) ringRows(chunk) else 2048 + slack;
+    if (one_stream) return ringRows(chunk);
+    // V21 C128-safe: Q4-DSpark-16 has a 2048-token SWA KV ring; concurrent streams only ever need 2048 + slack rows
+    // (42.5 MiB/stream -> 5.31 GiB at C128 instead of 82.24 GiB at chunk=32768).
+    if (c128_safe) return 2048 + slack;
+    // Legacy default (OFF): preserve full prefill chunk size when Q4-DSpark-16 (wants_hc4) is active.
+    return if (hc4) ringRows(chunk) else 2048 + slack;
+}
+
+/// Multi-stream tap ring sizing: solo (`one_stream`) keeps full `chunk + slack`, concurrent caps to 2048 + slack
+/// under TF_THOR_V21_C128_SAFE=1 (or non-HC4 DFlash2); TF_THOR_TAP_RING_ROWS overrides.
+pub fn ringRowsFor(chunk: usize, one_stream: bool) usize {
+    const ov = if (std.c.getenv("TF_THOR_TAP_RING_ROWS")) |raw| std.mem.span(raw) else null;
+    return ringRowsPolicy(chunk, one_stream, wants_hc4, v21C128SafeEnabled(), ov);
+}
+
+/// Pure prefill-chunk clamp helper: under V21 C128-safe with standard Q4-DSpark-16 (photon_sink_pins == 0),
+/// `tapRows` writes modulo `ring_rows` (`2176 >= 2048`) and `absorbOne` reads only the final 2,048 rows,
+/// so full 32K prefill chunks run unclamped even on a 42.5 MiB ring. DSpark-24 (PHOTON sinks [0..32)) stays clamped.
+pub fn clampPrefillToRing(raw_rows: usize, ring_rows: usize, taps_on: bool, hc4: bool, c128_safe: bool, dspark24: bool) usize {
+    if (!taps_on) return raw_rows;
+    if (c128_safe and hc4 and !dspark24) return raw_rows;
+    const cap = if (ring_rows > slack) ring_rows - slack else 2048;
+    return @min(raw_rows, cap);
 }
 
 pub fn maxPrefillRows() usize {
@@ -168,7 +203,8 @@ pub fn Taps(comptime Cuda: type) type {
                 // Q4-DSpark-16 has a 2048-token circular SWA KV ring; chunks strictly before the
                 // final 2048 prompt tokens are 100% overwritten and need zero drafter absorb work.
                 const skip_swa = wants_hc4 and prompt_len > 2048 and to <= prompt_len - 2048;
-                if (to > at and !skip_swa) try sink.take(sink.ptr, s, try rows(self, l, at, @intCast(to - at), true), at);
+                const skip_one = wants_hc4 and s.max_new <= 1 and dspark16.v18DsparkLazyPrefillEnabled() and @import("cuda_lanes.zig").v20SkipDeadDraftFeatsEnabled();
+                if (to > at and !skip_swa and !skip_one) try sink.take(sink.ptr, s, try rows(self, l, at, @intCast(to - at), true), at);
                 if (done) return;
             }
             s.keepInterruptedPrefill(@intCast(l.filled.?));
@@ -341,6 +377,25 @@ test "a ring holds a whole prompt pass or the drafter's window, and the slack" {
     try std.testing.expectEqual(@as(usize, 2176), ringRows(64));
     try std.testing.expectEqual(@as(usize, 8320), ringRows(8192));
     try std.testing.expect(!wants_hc4);
+}
+
+test "V21 C128-safe tap ring sizing saves 76.8 GiB at C128 while preserving unclamped Q4-DSpark-16 prefill" {
+    const t = std.testing;
+    try t.expect(!v21C128SafeEnabledFor(null));
+    try t.expect(!v21C128SafeEnabledFor("0"));
+    try t.expect(v21C128SafeEnabledFor("1"));
+    try t.expect(v21C128SafeEnabledFor("true"));
+    // Legacy OFF: concurrent HC4 allocates chunk + slack (32896 rows = 642.5 MiB/stream -> 82.24 GiB @ C128).
+    try t.expectEqual(@as(usize, 32896), ringRowsPolicy(32768, false, true, false, null));
+    // V21 C128-safe ON: concurrent HC4 caps ring to 2176 rows (42.5 MiB/stream -> 5.31 GiB @ C128); solo stays full.
+    try t.expectEqual(@as(usize, 2176), ringRowsPolicy(32768, false, true, true, null));
+    try t.expectEqual(@as(usize, 32896), ringRowsPolicy(32768, true, true, true, null));
+    // Explicit override always wins.
+    try t.expectEqual(@as(usize, 4224), ringRowsPolicy(32768, false, true, true, "4096"));
+    // Prefill chunk clamp: standard Q4-DSpark-16 (dspark24=false) runs full 32768 chunk on 2176 ring; DSpark-24 clamps to 2048.
+    try t.expectEqual(@as(usize, 32768), clampPrefillToRing(32768, 2176, true, true, true, false));
+    try t.expectEqual(@as(usize, 2048), clampPrefillToRing(32768, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 2048), clampPrefillToRing(32768, 2176, true, true, false, false));
 }
 
 test {

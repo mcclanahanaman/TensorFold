@@ -767,15 +767,15 @@ test "V16.2 C32 depth override: parser, band isolation [17..48], and Rule.budget
     };
     defer rule.deinit();
 
-    var states: [64]?State = @splat(null);
+    var states: [128]?State = @splat(null);
     defer for (&states) |*s| if (s.*) |*x| x.deinit(gpa);
-    var whos: [64]Who = undefined;
+    var whos: [128]Who = undefined;
     for (&whos, &states) |*w, *st| w.* = .{ .state = st, .draft_room = 100, .finished = false, .forced = false };
 
-    // Untouched outside [17..48]: OFF vs override="6" produce identical budgets at live=1,8,16,64
-    var out_off: [64]i64 = undefined;
-    var out_ov: [64]i64 = undefined;
-    for ([_]usize{ 1, 8, 16, 64 }) |live| {
+    // Untouched outside [17..48]: OFF vs override="6" produce identical budgets at live=1,8,16,64,128
+    var out_off: [128]i64 = undefined;
+    var out_ov: [128]i64 = undefined;
+    for ([_]usize{ 1, 8, 16, 64, 128 }) |live| {
         const saved_rounds = rule.shared_rounds;
         try rule.budgetsForWith(whos[0..live], probe, false, out_off[0..live], live, null);
         rule.shared_rounds = saved_rounds;

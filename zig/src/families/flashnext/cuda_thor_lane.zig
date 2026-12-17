@@ -48,7 +48,25 @@ pub fn attach(gpa: std.mem.Allocator, io: std.Io, lane: *cuda.qmmf.Lane, d: *con
     defer list.deinit(gpa);
     const with_hc_down = hcDownWanted();
     var buf: [11]?*const Q4 = undefined;
-    for (layers) |*l| for (faces(l, &buf, with_hc_down)) |q| if (q) |p| if (p.native != null) try list.append(gpa, p);
+    for (layers, 0..) |*l, li| {
+        // V21 Strike 1B (ALDRISE V8.2 selective interior NVFP4 policy, default OFF):
+        // Register interior-layer MXFP8 weights before prepare() so thor_lane dual-caches NVFP4 strictly for m >= MIN.
+        if (t.v21PfNvfp4Enabled() and cuda.thor_lane.v21PfNvfp4AllowsLayer(li, layers.len, t.v21_pf_nvfp4_skip_first, t.v21_pf_nvfp4_skip_last)) {
+            if (l.proj.native) |pw| if (pw.mode == .mxfp8 and pw.n == 12352 and pw.k == 2048) {
+                try t.registerV21PfNvfp4Weight(pw.codes);
+            };
+            if (t.v21_pf_nvfp4_mask >= 2) {
+                if (l.native_experts) |*e| for (&e.shared) |*sq| {
+                    if (sq.native) |sw| if (sw.mode == .mxfp8) try t.registerV21PfNvfp4Weight(sw.codes);
+                };
+                if (with_hc_down) {
+                    if (l.attn_hc.down.native) |dw| if (dw.mode == .mxfp8) try t.registerV21PfNvfp4Weight(dw.codes);
+                    if (l.mlp_hc.down.native) |dw| if (dw.mode == .mxfp8) try t.registerV21PfNvfp4Weight(dw.codes);
+                }
+            }
+        }
+        for (faces(l, &buf, with_hc_down)) |q| if (q) |p| if (p.native != null) try list.append(gpa, p);
+    }
     if (mixer.up.native != null) try list.append(gpa, &mixer.up);
     if (with_hc_down) if (mixer.down.native) |w| if (wt.dims == 2048 or w.mode == .mxfp8) try list.append(gpa, &mixer.down);
     var kmax: usize = 0;

@@ -444,11 +444,14 @@ pub const Head1b = struct {
     pub const default_max_m: usize = 64;
     pub const max_m_env = "TF_THOR_HEAD1B_MAX_M";
     pub const v164_max_m_env = "TF_THOR_V164_HEAD1B_MAX_M";
+    pub const v20_m32_env = "TF_THOR_V20_HEAD1B_M32";
 
     mod: cuda.Module,
     prerot_fn: cuda.Function,
     stage1_m8_fn: cuda.Function,
     stage1_m16_fn: cuda.Function,
+    stage1_m32_fn: ?cuda.Function = null,
+    v20_m32_enabled: bool = false,
     fill_ninf_fn: cuda.Function,
     merge_refine_fn: cuda.Function,
     w_q3_hot: cuda.DeviceBuffer,
@@ -479,6 +482,26 @@ pub const Head1b = struct {
         return n <= max_m or !has_fallback;
     }
 
+    pub const V20M32Config = struct { enabled: bool, max_m: usize, explicit: bool };
+
+    /// Resolve V20 Head1b M=32 single-pass scanner (`TF_THOR_V20_HEAD1B_M32`, default OFF):
+    /// `"1"` enables M=32 kernel and lifts max_m to at least 32; `"32"`/`"64"` sets exact cap up to 64.
+    pub fn resolveV20M32(raw: ?[]const u8, base_max_m: usize) V20M32Config {
+        const s0 = raw orelse return .{ .enabled = false, .max_m = base_max_m, .explicit = false };
+        const s = std.mem.trim(u8, s0, " \t\r\n");
+        if (s.len == 0 or std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) {
+            return .{ .enabled = false, .max_m = base_max_m, .explicit = false };
+        }
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) {
+            return .{ .enabled = true, .max_m = @max(base_max_m, @as(usize, 32)), .explicit = true };
+        }
+        if (std.fmt.parseInt(usize, s, 10)) |v| {
+            if (v == 0) return .{ .enabled = false, .max_m = base_max_m, .explicit = false };
+            return .{ .enabled = true, .max_m = @max(@as(usize, 1), @min(max_rows, v)), .explicit = true };
+        } else |_| {}
+        return .{ .enabled = false, .max_m = base_max_m, .explicit = false };
+    }
+
     fn maxMFromEnv() usize {
         return resolveMaxM(
             if (std.c.getenv(v164_max_m_env)) |p| std.mem.span(p) else null,
@@ -502,6 +525,7 @@ pub const Head1b = struct {
         const prerot_fn = try mod.function("tf_thor_head1b_prerot_k");
         const stage1_m8_fn = try mod.function("tf_thor_head1b_stage1_m8_k");
         const stage1_m16_fn = try mod.function("tf_thor_head1b_stage1_m16_k");
+        const stage1_m32_fn = mod.function("tf_thor_head1b_stage1_m32_k") catch null;
         const fill_ninf_fn = try mod.function("tf_thor_head1b_fill_ninf_k");
         const merge_refine_fn = try mod.function("tf_thor_head1b_merge_refine_k");
 
@@ -589,6 +613,11 @@ pub const Head1b = struct {
             .prerot_fn = prerot_fn,
             .stage1_m8_fn = stage1_m8_fn,
             .stage1_m16_fn = stage1_m16_fn,
+            .stage1_m32_fn = stage1_m32_fn,
+            .v20_m32_enabled = blk: {
+                const v20 = resolveV20M32(if (std.c.getenv(v20_m32_env)) |p| std.mem.span(p) else null, maxMFromEnv());
+                break :blk v20.enabled and stage1_m32_fn != null;
+            },
             .fill_ninf_fn = fill_ninf_fn,
             .merge_refine_fn = merge_refine_fn,
             .w_q3_hot = w_q3_hot,
@@ -603,8 +632,16 @@ pub const Head1b = struct {
             .hot_total = part.hot_total,
             .cold_total = part.cold_total,
             .ws2_3b = ws2_3b,
-            .max_m = maxMFromEnv(),
-            .max_m_explicit = (std.c.getenv(v164_max_m_env) != null) or (std.c.getenv(max_m_env) != null),
+            .max_m = blk: {
+                const base = maxMFromEnv();
+                const v20 = resolveV20M32(if (std.c.getenv(v20_m32_env)) |p| std.mem.span(p) else null, base);
+                break :blk if (v20.enabled and stage1_m32_fn != null) v20.max_m else base;
+            },
+            .max_m_explicit = blk: {
+                const base_exp = (std.c.getenv(v164_max_m_env) != null) or (std.c.getenv(max_m_env) != null);
+                const v20 = resolveV20M32(if (std.c.getenv(v20_m32_env)) |p| std.mem.span(p) else null, maxMFromEnv());
+                break :blk base_exp or (v20.enabled and stage1_m32_fn != null and v20.explicit);
+            },
         };
         const total_mb = (w_q3_hot.len + w_s3_hot.len + w_hot_ids.len + w_q1.len + w_rs1.len + w_cold_ids.len) >> 20;
         std.log.info("flashnext(thor): Head1b Stage-1 Tiered 3b-hot({d})/1b-cold({d}) Had-32 active ({d} MB; max_m={d}; exact BF16 Top-128 refine)", .{ part.hot_total, part.cold_total, total_mb, h1b.max_m });
@@ -643,10 +680,11 @@ pub const Head1b = struct {
                 a.add(cint(m));
                 try cuda.launch.launch(h1b.prerot_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, st, &a);
             }
+            const step_m: usize = if (h1b.v20_m32_enabled and h1b.stage1_m32_fn != null) 32 else 16;
             var m0: usize = 0;
-            while (m0 < m) : (m0 += 16) {
-                const mc = @min(@as(usize, 16), m - m0);
-                const s1_fn = if (mc <= 8) h1b.stage1_m8_fn else h1b.stage1_m16_fn;
+            while (m0 < m) : (m0 += step_m) {
+                const mc = @min(step_m, m - m0);
+                const s1_fn = if (mc <= 8) h1b.stage1_m8_fn else if (mc <= 16) h1b.stage1_m16_fn else h1b.stage1_m32_fn.?;
                 var a: cuda.Args = .{};
                 a.add(h1b.x_had_h2.ptr + m0 * (head_k_dim / 2) * 4);
                 a.add(h1b.x_had_sc.ptr + m0 * 4);
@@ -975,10 +1013,458 @@ pub const Pca32Stage1 = struct {
     }
 };
 
+
+/// V21 Strike 4C opt-in (`TF_THOR_V21_LM_HEAD_SOA16`, default OFF):
+/// Zero-sidecar 0-ULP 16-segment outward-rounded SoA `__half2` lm_head bounds (`15.89 MiB` in Thor's `32 MiB` L2)
+/// paired with INT8 `__dp4a` (M=1) / Blackwell INT8 `mma.m16n8k16` (M=2..32) NVFP4 screening and exact BF16
+/// `W_packed` refinement. Adapted from ALDRISE V8.2 `wave9_lm.cuh` / `wave13_lm.cuh` / `w19_lm_wide.cuh`
+/// (Apache-2.0, credit: ALDRISE @robertjala & @Blackwellboy).
+pub const Soa16Stage1 = struct {
+    pub const env_mode = "TF_THOR_V21_LM_HEAD_SOA16";
+    pub const chunk_m: usize = 32;
+    pub const segs: usize = 16;
+    pub const groups: usize = dims / 16; // 128
+    /// Exact byte size of `thor_soa16::Workspace` in `thor_head1b.cu`:
+    /// xq[128][32][4] (65536) + xs[128][32] (16384) + hx16[32][16] float2 (4096) = 86016 B.
+    pub const workspace_bytes: usize = groups * chunk_m * 16 + groups * chunk_m * 4 + chunk_m * segs * 8;
+    pub const wr16_bytes: usize = segs * vocab * 4; // 15,892,480 B = 15.16 MiB (15.89 MB)
+
+    pub const Mode = enum { off, all, wide };
+
+    mod: cuda.Module,
+    quant_fn: cuda.Function,
+    screen_m1_fn: cuda.Function,
+    screen_m8_fn: cuda.Function,
+    screen_m16_fn: cuda.Function,
+    screen_m32_fn: cuda.Function,
+    seed_fn: cuda.Function,
+    filter_fn: cuda.Function,
+    refine_fn: cuda.Function,
+    pick_topk_fn: cuda.Function,
+    fill_ninf_fn: cuda.Function,
+    w_q: cuda.DeviceBuffer, // [vocab/32, 64, 32] uint4
+    w_s: cuda.DeviceBuffer, // [vocab/32, 64, 32] u16
+    wr16: cuda.DeviceBuffer, // [16, vocab] __half2 SoA (15.89 MiB L2-resident!)
+    work: cuda.DeviceBuffer, // thor_soa16::Workspace (84 KiB)
+    upper: cuda.DeviceBuffer, // [32, vocab] u16 (496 KiB/row L2-hot)
+    pairs: cuda.DeviceBuffer, // [32, vocab/32] uint2 (62 KiB/row)
+    proxy_best: cuda.DeviceBuffer, // [32] u64
+    exact_best: cuda.DeviceBuffer, // [32] u64
+    thr_ord: cuda.DeviceBuffer, // [32] u32
+    count_buf: cuda.DeviceBuffer, // [32] u32
+    ws2: f32,
+    mode: Mode,
+
+    pub fn resolveMode(raw: ?[]const u8) Mode {
+        const s = raw orelse return .off;
+        const t = std.mem.trim(u8, s, " \t\r\n");
+        if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return .off;
+        if (std.ascii.eqlIgnoreCase(t, "wide") or std.ascii.eqlIgnoreCase(t, "m17_64") or std.ascii.eqlIgnoreCase(t, "m33_64")) return .wide;
+        if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on") or
+            std.ascii.eqlIgnoreCase(t, "all") or std.ascii.eqlIgnoreCase(t, "exact")) return .all;
+        return .off;
+    }
+
+    pub fn modeFromEnv() Mode {
+        const v = if (std.c.getenv(env_mode)) |p| std.mem.span(p) else null;
+        return resolveMode(v);
+    }
+
+    /// Compute NVFP4 global scale `ws2 = clamp(amax / (6 * 448), 1e-6, 1.0)` from raw little-endian BF16 bytes.
+    pub fn computeWs2FromBf16(bytes: []const u8) f32 {
+        const elems = bytes.len / 2;
+        if (elems == 0) return 1.0 / (6.0 * 448.0);
+        const Work = struct {
+            bytes: []const u8,
+            e0: usize,
+            e1: usize,
+            max_mag: u16 = 0,
+            fn run(w: *@This()) void {
+                var m: u16 = 0;
+                var i = w.e0;
+                while (i < w.e1) : (i += 1) {
+                    const bits = std.mem.readInt(u16, w.bytes[i * 2 ..][0..2], .little);
+                    const mag = bits & 0x7FFF;
+                    if (mag < 0x7F80 and mag > m) m = mag;
+                }
+                w.max_mag = m;
+            }
+        };
+        const n_threads: usize = if (elems >= 65536) 16 else 1;
+        var works: [16]Work = undefined;
+        var handles: [16]?std.Thread = @splat(null);
+        for (0..n_threads) |t| {
+            works[t] = .{
+                .bytes = bytes,
+                .e0 = elems * t / n_threads,
+                .e1 = elems * (t + 1) / n_threads,
+            };
+            if (n_threads > 1) {
+                handles[t] = std.Thread.spawn(.{}, Work.run, .{&works[t]}) catch blk: {
+                    works[t].run();
+                    break :blk null;
+                };
+            } else {
+                works[t].run();
+            }
+        }
+        var max_mag: u16 = 0;
+        for (0..n_threads) |t| {
+            if (handles[t]) |h| h.join();
+            if (works[t].max_mag > max_mag) max_mag = works[t].max_mag;
+        }
+        const amax: f32 = @bitCast(@as(u32, max_mag) << 16);
+        const raw_ws2 = amax / (6.0 * 448.0);
+        return std.math.clamp(if (std.math.isFinite(raw_ws2) and raw_ws2 > 0.0) raw_ws2 else 1e-6, @as(f32, 1e-6), @as(f32, 1.0));
+    }
+
+    pub fn takesPrecedenceOverHead1b(mode: Mode) bool {
+        return mode == .all;
+    }
+
+    pub fn load(gpa: std.mem.Allocator, driver: *const cuda.Driver, bytes: []const u8) !?*Soa16Stage1 {
+        const mode = modeFromEnv();
+        if (mode == .off) return null;
+        if (dims != 2048 or vocab % 128 != 0 or bytes.len != vocab * dims * 2) return null;
+        if ((driver.currentCapability() catch 0) != 110) return null;
+
+        var mod = cuda.Module.loadExternal(driver, "thor_head1b", null) catch |err| {
+            std.log.warn("flashnext(thor): TF_THOR_V21_LM_HEAD_SOA16 requested but thor_head1b.fatbin unavailable ({s}); falling back", .{@errorName(err)});
+            return null;
+        };
+        errdefer mod.unload();
+
+        const quant_nvfp4_fn = mod.function("tf_thor_pca32_quant_nvfp4_k") catch |err| {
+            std.log.warn("flashnext(thor): thor_head1b.fatbin missing SoA16 quant symbol ({s}); falling back", .{@errorName(err)});
+            return null;
+        };
+        const radius_fn = mod.function("tf_thor_soa16_radius_k") catch |err| {
+            std.log.warn("flashnext(thor): thor_head1b.fatbin missing SoA16 radius symbol ({s}); falling back", .{@errorName(err)});
+            return null;
+        };
+        const quant_fn = try mod.function("tf_thor_soa16_quant_k");
+        const screen_m1_fn = try mod.function("tf_thor_soa16_screen_m1_k");
+        const screen_m8_fn = try mod.function("tf_thor_soa16_screen_m8_k");
+        const screen_m16_fn = try mod.function("tf_thor_soa16_screen_m16_k");
+        const screen_m32_fn = try mod.function("tf_thor_soa16_screen_m32_k");
+        const seed_fn = try mod.function("tf_thor_soa16_seed_k");
+        const filter_fn = try mod.function("tf_thor_soa16_filter_k");
+        const refine_fn = try mod.function("tf_thor_soa16_refine_k");
+        const pick_topk_fn = try mod.function("tf_thor_soa16_pick_topk_k");
+        const fill_ninf_fn = try mod.function("tf_thor_head1b_fill_ninf_k");
+
+        const ws2 = computeWs2FromBf16(bytes);
+        const n_blks = vocab / 32;
+        var w_q = try cuda.DeviceBuffer.alloc(driver, n_blks * 64 * 32 * 16);
+        errdefer w_q.free();
+        var w_s = try cuda.DeviceBuffer.alloc(driver, n_blks * 64 * 32 * 2);
+        errdefer w_s.free();
+        var wr16 = try cuda.DeviceBuffer.alloc(driver, wr16_bytes);
+        errdefer wr16.free();
+        var work = try cuda.DeviceBuffer.alloc(driver, workspace_bytes);
+        errdefer work.free();
+        var upper = try cuda.DeviceBuffer.alloc(driver, chunk_m * vocab * 2);
+        errdefer upper.free();
+        var pairs = try cuda.DeviceBuffer.alloc(driver, chunk_m * (vocab / 32) * 8);
+        errdefer pairs.free();
+        var proxy_best = try cuda.DeviceBuffer.alloc(driver, chunk_m * 8);
+        errdefer proxy_best.free();
+        var exact_best = try cuda.DeviceBuffer.alloc(driver, chunk_m * 8);
+        errdefer exact_best.free();
+        var thr_ord = try cuda.DeviceBuffer.alloc(driver, chunk_m * 4);
+        errdefer thr_ord.free();
+        var count_buf = try cuda.DeviceBuffer.alloc(driver, chunk_m * 4);
+        errdefer count_buf.free();
+
+        // Stream BF16 lm_head in 16,384-row chunks (64 MiB staging) -> NVFP4 + 16-segment SoA __half2 bounds (<80 ms).
+        {
+            const quant_chunk: usize = 16384;
+            var stage = try cuda.DeviceBuffer.alloc(driver, quant_chunk * dims * 2);
+            defer stage.free();
+            var st = try cuda.Stream.init(driver, true);
+            defer st.deinit();
+
+            var row0: usize = 0;
+            while (row0 < vocab) {
+                const cn = @min(quant_chunk, vocab - row0);
+                try stage.upload(0, bytes[row0 * dims * 2 ..][0 .. cn * dims * 2]);
+                const blk_off = row0 / 32;
+                const wq_at = w_q.ptr + blk_off * 64 * 32 * 16;
+                const ws_at = w_s.ptr + blk_off * 64 * 32 * 2;
+                {
+                    var a: cuda.Args = .{};
+                    a.add(stage.ptr);
+                    a.add(wq_at);
+                    a.add(ws_at);
+                    a.add(cint(cn));
+                    a.add(ws2);
+                    try cuda.launch.launch(quant_nvfp4_fn, .{ .grid = .{ .x = @intCast((cn + 127) / 128) }, .block = .{ .x = 128 } }, st, &a);
+                }
+                {
+                    var b: cuda.Args = .{};
+                    b.add(stage.ptr);
+                    b.add(wq_at);
+                    b.add(ws_at);
+                    b.add(ws2);
+                    b.add(wr16.ptr);
+                    b.add(cint(cn));
+                    b.add(cint(row0));
+                    b.add(cint(vocab));
+                    try cuda.launch.launch(radius_fn, .{ .grid = .{ .x = @intCast((cn + 3) / 4) }, .block = .{ .x = 128 } }, st, &b);
+                }
+                row0 += cn;
+            }
+            try st.synchronize();
+        }
+
+        const s16 = try gpa.create(Soa16Stage1);
+        s16.* = .{
+            .mod = mod,
+            .quant_fn = quant_fn,
+            .screen_m1_fn = screen_m1_fn,
+            .screen_m8_fn = screen_m8_fn,
+            .screen_m16_fn = screen_m16_fn,
+            .screen_m32_fn = screen_m32_fn,
+            .seed_fn = seed_fn,
+            .filter_fn = filter_fn,
+            .refine_fn = refine_fn,
+            .pick_topk_fn = pick_topk_fn,
+            .fill_ninf_fn = fill_ninf_fn,
+            .w_q = w_q,
+            .w_s = w_s,
+            .wr16 = wr16,
+            .work = work,
+            .upper = upper,
+            .pairs = pairs,
+            .proxy_best = proxy_best,
+            .exact_best = exact_best,
+            .thr_ord = thr_ord,
+            .count_buf = count_buf,
+            .ws2 = ws2,
+            .mode = mode,
+        };
+        std.log.info("flashnext(thor): V21 SoA16 0-ULP 16-segment lm_head active (mode={s}, wr16={d:.2} MiB L2-resident, ws2={d:.6}, M=1..32 zero-logits greedy + exact top-k)", .{
+            @tagName(mode),
+            @as(f64, @floatFromInt(wr16_bytes)) / (1024.0 * 1024.0),
+            ws2,
+        });
+        return s16;
+    }
+
+    pub fn free(s16: *Soa16Stage1, gpa: std.mem.Allocator) void {
+        s16.mod.unload();
+        for ([_]*cuda.DeviceBuffer{
+            &s16.w_q,       &s16.w_s,        &s16.wr16,     &s16.work, &s16.upper,
+            &s16.pairs,     &s16.proxy_best, &s16.exact_best, &s16.thr_ord, &s16.count_buf,
+        }) |b| b.free();
+        gpa.destroy(s16);
+    }
+
+    fn launchScreen(s16: *const Soa16Stage1, st: cuda.Stream, m: usize, head_scale: f32, out_ptr: u64) !void {
+        const gx: u32 = @intCast((vocab + 127) / 128);
+        var a: cuda.Args = .{};
+        a.add(s16.work.ptr);
+        a.add(s16.w_q.ptr);
+        a.add(s16.w_s.ptr);
+        a.add(s16.ws2);
+        a.add(head_scale);
+        a.add(s16.wr16.ptr);
+        a.add(s16.upper.ptr);
+        a.add(s16.proxy_best.ptr);
+        a.add(out_ptr);
+        if (m == 1) {
+            a.add(cint(vocab));
+            try cuda.launch.launch(s16.screen_m1_fn, .{ .grid = .{ .x = gx }, .block = .{ .x = 128 } }, st, &a);
+        } else {
+            a.add(cint(m));
+            a.add(cint(vocab));
+            const fn_screen = if (m <= 8) s16.screen_m8_fn else if (m <= 16) s16.screen_m16_fn else s16.screen_m32_fn;
+            try cuda.launch.launch(fn_screen, .{ .grid = .{ .x = gx }, .block = .{ .x = 128 } }, st, &a);
+        }
+    }
+
+    /// Strict 0-ULP greedy (`k == 1`) projection: zero DRAM logits write when `direct_best_out != 0`;
+    /// exact BF16 winner + surviving candidates scattered into `out` (with `-inf` elsewhere) when `direct_best_out == 0`.
+    pub fn projectGreedy(
+        s16: *const Soa16Stage1,
+        st: cuda.Stream,
+        x: u64,
+        head: cuda.qmmf.Weight,
+        out: u64,
+        n: usize,
+        direct_best_out: u64,
+    ) !void {
+        var r0: usize = 0;
+        while (r0 < n) : (r0 += chunk_m) {
+            const m = @min(chunk_m, n - r0);
+            const x_at = x + r0 * dims * 2;
+            const out_at: u64 = if (direct_best_out != 0) 0 else out + r0 * vocab * 2;
+            const best_at: u64 = if (direct_best_out != 0) direct_best_out + r0 * 16 else 0;
+
+            if (out_at != 0) {
+                const total_elems = m * vocab;
+                const fill_gx: u32 = @intCast(@min(@as(usize, 240), ((total_elems / 8) + 255) / 256));
+                var fa: cuda.Args = .{};
+                fa.add(out_at);
+                fa.add(cint(total_elems));
+                try cuda.launch.launch(s16.fill_ninf_fn, .{ .grid = .{ .x = fill_gx }, .block = .{ .x = 256 } }, st, &fa);
+            }
+            {
+                var qa: cuda.Args = .{};
+                qa.add(x_at);
+                qa.add(s16.work.ptr);
+                qa.add(s16.proxy_best.ptr);
+                qa.add(s16.exact_best.ptr);
+                qa.add(s16.count_buf.ptr);
+                qa.add(@as(u64, 0));
+                qa.add(@as(u64, 0));
+                try cuda.launch.launch(s16.quant_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 128 } }, st, &qa);
+            }
+            try s16.launchScreen(st, m, head.scale, 0);
+            {
+                var sa: cuda.Args = .{};
+                sa.add(x_at);
+                sa.add(cint(dims));
+                sa.add(head.codes);
+                sa.add(cint(dims));
+                sa.add(head.scale);
+                sa.add(s16.proxy_best.ptr);
+                sa.add(s16.exact_best.ptr);
+                sa.add(s16.thr_ord.ptr);
+                sa.add(out_at);
+                sa.add(cint(vocab));
+                try cuda.launch.launch(s16.seed_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 32 } }, st, &sa);
+            }
+            {
+                var fa: cuda.Args = .{};
+                fa.add(s16.upper.ptr);
+                fa.add(s16.thr_ord.ptr);
+                fa.add(s16.exact_best.ptr);
+                fa.add(s16.count_buf.ptr);
+                fa.add(s16.pairs.ptr);
+                fa.add(cint(vocab));
+                try cuda.launch.launch(s16.filter_fn, .{ .grid = .{ .x = @intCast((vocab + 255) / 256), .y = @intCast(m) }, .block = .{ .x = 256 } }, st, &fa);
+            }
+            {
+                var ra: cuda.Args = .{};
+                ra.add(x_at);
+                ra.add(cint(dims));
+                ra.add(head.codes);
+                ra.add(cint(dims));
+                ra.add(head.scale);
+                ra.add(s16.pairs.ptr);
+                ra.add(s16.count_buf.ptr);
+                ra.add(s16.exact_best.ptr);
+                ra.add(out_at);
+                ra.add(best_at);
+                ra.add(cint(vocab));
+                try cuda.launch.launch(s16.refine_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, st, &ra);
+            }
+        }
+    }
+
+    /// Strict 0-ULP top-k (`k > 1`) projection: uses L2-hot 16-segment SoA bounds to prune `out`, then exact BF16 verify.
+    pub fn projectTopk(
+        s16: *const Soa16Stage1,
+        h2: *const Head2,
+        st: cuda.Stream,
+        x: u64,
+        head: cuda.qmmf.Weight,
+        out: u64,
+        n: usize,
+        k: usize,
+    ) !void {
+        var r0: usize = 0;
+        while (r0 < n) : (r0 += chunk_m) {
+            const m = @min(chunk_m, n - r0);
+            const x_at = x + r0 * dims * 2;
+            const out_at = out + r0 * vocab * 2;
+            const hn_at = h2.hn.ptr + r0 * 4;
+            const thr_at = h2.thr.ptr + r0 * 4;
+            const cnt_at = h2.count.ptr + r0 * 4;
+            const flag_at = h2.flag.ptr + r0 * 4;
+
+            {
+                var qa: cuda.Args = .{};
+                qa.add(x_at);
+                qa.add(s16.work.ptr);
+                qa.add(s16.proxy_best.ptr);
+                qa.add(s16.exact_best.ptr);
+                qa.add(cnt_at);
+                qa.add(flag_at);
+                qa.add(hn_at);
+                try cuda.launch.launch(s16.quant_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 128 } }, st, &qa);
+            }
+            try s16.launchScreen(st, m, head.scale, out_at);
+
+            if (h2.topk_split) |ts| {
+                try ts.run(st, out_at, vocab, vocab, m, k, h2.seeds_v.ptr, h2.seeds_c.ptr);
+            } else {
+                var a: cuda.Args = .{};
+                a.add(out_at);
+                a.add(cint(vocab));
+                a.add(@as(c_longlong, vocab));
+                a.add(cint(k));
+                a.add(h2.seeds_v.ptr);
+                a.add(h2.seeds_c.ptr);
+                try cuda.launch.launch(h2.topk_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, st, &a);
+            }
+            {
+                var a: cuda.Args = .{};
+                a.add(x_at);
+                a.add(cint(dims));
+                a.add(head.codes);
+                a.add(cint(dims));
+                a.add(head.scale);
+                a.add(h2.seeds_c.ptr);
+                a.add(cint(k));
+                a.add(hn_at);
+                a.add(thr_at);
+                a.add(cnt_at);
+                a.add(flag_at);
+                try cuda.launch.launch(h2.seed_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, st, &a);
+            }
+            {
+                const gx: usize = @min(@as(usize, if (m >= 16) 16 else 64), (vocab + 2047) / 2048);
+                var pa: cuda.Args = .{};
+                pa.add(out_at);
+                pa.add(s16.upper.ptr);
+                pa.add(thr_at);
+                pa.add(h2.cand.ptr);
+                pa.add(cint(cap));
+                pa.add(cnt_at);
+                pa.add(flag_at);
+                pa.add(cint(1));
+                pa.add(cint(vocab));
+                try cuda.launch.launch(s16.pick_topk_fn, .{ .grid = .{ .x = @intCast(gx), .y = @intCast(m) }, .block = .{ .x = 256 } }, st, &pa);
+            }
+            inline for (.{ true, false }) |listed| {
+                var a: cuda.Args = .{};
+                a.add(x_at);
+                a.add(cint(dims));
+                a.add(head.codes);
+                a.add(cint(dims));
+                a.add(head.scale);
+                if (listed) {
+                    a.add(h2.cand.ptr);
+                    a.add(cint(cap));
+                    a.add(cnt_at);
+                }
+                a.add(flag_at);
+                a.add(cint(m));
+                a.add(out_at);
+                a.add(cint(vocab));
+                try cuda.launch.launch(if (listed) h2.exact_ex_fn else h2.full_ex_fn, .{ .grid = .{ .x = h2.blocks }, .block = .{ .x = 256 } }, st, &a);
+            }
+        }
+    }
+};
+
 pub const Head2 = struct {
     q4: ?Q4 = null,
     mx8: ?*Mx8Stage1 = null,
     pca32: ?*Pca32Stage1 = null,
+    soa16: ?*Soa16Stage1 = null,
     head1b: ?*Head1b = null,
     c: ?cuda.DeviceBuffer = null, // [vocab] fp32 (affine4 Q4 bound, present iff q4 != null)
     argmax_keys: cuda.DeviceBuffer, // [stage2_chunk] u64 (reset in-place by fn_head2_seed_k1)
@@ -1014,20 +1500,26 @@ pub const Head2 = struct {
         var mod = try cuda.Module.load(driver, cuda.kernels.flashnext_mtp);
         errdefer mod.unload();
 
-        const head1b = try Head1b.load(gpa, driver, bytes);
+        const soa16 = try Soa16Stage1.load(gpa, driver, bytes);
+        errdefer if (soa16) |s16| s16.free(gpa);
+
+        const head1b = if (soa16 != null and Soa16Stage1.takesPrecedenceOverHead1b(soa16.?.mode))
+            null
+        else
+            try Head1b.load(gpa, driver, bytes);
         errdefer if (head1b) |h| h.free(gpa);
 
-        const pca32 = try Pca32Stage1.load(gpa, driver, bytes);
+        const pca32 = if (soa16 != null) null else try Pca32Stage1.load(gpa, driver, bytes);
         errdefer if (pca32) |p32| p32.free(gpa);
 
-        const mx8 = try Mx8Stage1.load(gpa, driver, mod, bytes);
+        const mx8 = if (soa16 != null) null else try Mx8Stage1.load(gpa, driver, mod, bytes);
         errdefer if (mx8) |m| m.free(gpa);
 
         var q4_val: ?Q4 = null;
         errdefer if (q4_val) |*q| q.free();
         var c_q4_dev: ?cuda.DeviceBuffer = null;
         errdefer if (c_q4_dev) |*b| b.free();
-        const need_q4 = if (head1b != null)
+        const need_q4 = if (soa16 != null or head1b != null)
             envOn("TF_THOR_HEAD2_KEEP_Q4", false)
         else
             (mx8 == null or envOn("TF_THOR_HEAD2_KEEP_Q4", true));
@@ -1076,6 +1568,7 @@ pub const Head2 = struct {
         h2.q4 = q4_val;
         h2.mx8 = mx8;
         h2.pca32 = pca32;
+        h2.soa16 = soa16;
         h2.head1b = head1b;
         h2.c = c_q4_dev;
         h2.argmax_keys = try cuda.DeviceBuffer.alloc(driver, stage2_chunk * 8);
@@ -1112,7 +1605,7 @@ pub const Head2 = struct {
         h2.blocks = @intCast(@max(sms, 1) * 8);
         h2.topk_split = try mtp_draw.TopkSplit.load(driver, mod);
         errdefer if (h2.topk_split) |*ts| ts.deinit();
-        h2.topk_stage1 = if (mx8 == null and head1b == null) try head2_topk.Stage1.maybeLoad(gpa, driver, mod, bytes, @intCast(@max(sms, 1))) else null;
+        h2.topk_stage1 = if (mx8 == null and head1b == null and soa16 == null) try head2_topk.Stage1.maybeLoad(gpa, driver, mod, bytes, @intCast(@max(sms, 1))) else null;
         if (q4_val) |q4| {
             const c_len = if (h2.c) |cb| cb.len else 0;
             std.log.info("flashnext: two-stage head on: affine4 lm_head copy {d} MB beside the BF16 head (TF_FLASHNEXT_HEAD_TWOSTAGE=0: off)", .{(q4.w.len + q4.s.len + q4.b.len + c_len) >> 20});
@@ -1223,6 +1716,7 @@ pub const Head2 = struct {
         if (h2.topk_split) |*ts| ts.deinit();
         if (h2.mx8) |m| m.free(gpa);
         if (h2.pca32) |p32| p32.free(gpa);
+        if (h2.soa16) |s16| s16.free(gpa);
         if (h2.head1b) |h| h.free(gpa);
         h2.module.unload();
         if (h2.check) |*b| b.free();
@@ -1245,8 +1739,8 @@ pub const Head2 = struct {
         const st = pass.stream;
         const direct_best = best_out != 0 and k == 1 and h2.check == null;
         if (h2.head1b) |h1b| {
-            const pca_mode: Pca32Stage1.Mode = if (h2.pca32) |p32| p32.mode else .off;
-            if (Pca32Stage1.head1bEligibleWithPca32(n, h1b.max_m, h1b.max_m_explicit, pca_mode, h2.pca32 != null or h2.mx8 != null or h2.q4 != null)) {
+            const pca_mode: Pca32Stage1.Mode = if (h2.pca32) |p32| p32.mode else if (h2.soa16) |s16| (if (s16.mode == .wide) Pca32Stage1.Mode.m17_64 else .off) else .off;
+            if (Pca32Stage1.head1bEligibleWithPca32(n, h1b.max_m, h1b.max_m_explicit, pca_mode, h2.soa16 != null or h2.pca32 != null or h2.mx8 != null or h2.q4 != null)) {
                 try h1b.projectBest(st, s.mixed, head, out, n, if (direct_best) best_out else 0);
                 if (h2.check) |chk| {
                     var r0: usize = 0;
@@ -1270,6 +1764,34 @@ pub const Head2 = struct {
                 }
                 return;
             }
+        }
+        if (h2.soa16) |s16| {
+            if (k == 1) {
+                try s16.projectGreedy(st, s.mixed, head, out, n, if (direct_best) best_out else 0);
+            } else {
+                try s16.projectTopk(h2, st, s.mixed, head, out, n, k);
+            }
+            if (h2.check) |chk| {
+                var r0: usize = 0;
+                while (r0 < n) : (r0 += stage2_chunk) {
+                    const m = @min(stage2_chunk, n - r0);
+                    const x_at = s.mixed + r0 * dims * 2;
+                    const out_at = out + r0 * vocab * 2;
+                    try pass.k.nativeMatmul(st, x_at, dims, m, head, chk.ptr, s.native_part, .bf16);
+                    const ba = chk.ptr + stage2_chunk * vocab * 2;
+                    const bb = ba + stage2_chunk * 16;
+                    inline for (.{ .{ out_at, ba }, .{ chk.ptr, bb } }) |pair| {
+                        var a: cuda.Args = .{};
+                        a.add(pair[0]);
+                        a.add(cint(vocab));
+                        a.add(@as(c_longlong, vocab));
+                        a.add(pair[1]);
+                        try cuda.launch.launch(h2.best_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 1024 } }, st, &a);
+                    }
+                    try h2.statLaunch(st, m, ba, bb, h2.count.ptr + r0 * 4, h2.flag.ptr + r0 * 4);
+                }
+            }
+            return;
         }
         const use_pca32 = if (h2.pca32) |p32| p32.handles(n) else false;
         const use_mx8 = !use_pca32 and h2.mx8 != null and (h2.q4 == null or n >= 16 or k > 1);
@@ -1586,6 +2108,18 @@ test "Head2/Head1b top-k boundary invariant keeps head_k==0 and head_k>64 on exa
     try std.testing.expect(!fastHeadEligible(1, false, vocab, max_rows + 1));
 }
 
+test "V20 Head1b M=32 single-pass resolver stays default OFF and lifts max_m when enabled" {
+    const t = std.testing;
+    const off = Head1b.resolveV20M32(null, 16);
+    try t.expect(!off.enabled and off.max_m == 16 and !off.explicit);
+    const zero = Head1b.resolveV20M32("0", 16);
+    try t.expect(!zero.enabled and zero.max_m == 16);
+    const on = Head1b.resolveV20M32("1", 16);
+    try t.expect(on.enabled and on.max_m == 32 and on.explicit);
+    const on64 = Head1b.resolveV20M32("64", 16);
+    try t.expect(on64.enabled and on64.max_m == 64 and on64.explicit);
+}
+
 test "V16.4 Head1b max_m resolver preserves V16.3 default 64 and cleanly routes M in 17..64 to Mx8Stage1 at max_m=16" {
     const t = std.testing;
     // Default OFF: exact V16.3 invariant (max_m = 64).
@@ -1669,4 +2203,30 @@ test "V19 Lever C: PCA-32 mode resolver, header validation, FNV-1a fingerprint, 
     try t.expectError(error.BadPca32Truncated, Pca32Stage1.parseHeader(std.mem.asBytes(&hdr), fp));
     hdr.lm_fp64 = fp ^ 1;
     try t.expectError(error.BadPca32Fingerprint, Pca32Stage1.parseHeader(std.mem.asBytes(&hdr), fp));
+}
+
+
+test "V21 Strike 4C: Soa16Stage1 mode resolver, 15.89 MiB L2 budget, ws2 BF16 amax, and Workspace ABI" {
+    const t = std.testing;
+    try t.expectEqual(Soa16Stage1.Mode.off, Soa16Stage1.resolveMode(null));
+    try t.expectEqual(Soa16Stage1.Mode.off, Soa16Stage1.resolveMode("0"));
+    try t.expectEqual(Soa16Stage1.Mode.off, Soa16Stage1.resolveMode("false"));
+    try t.expectEqual(Soa16Stage1.Mode.all, Soa16Stage1.resolveMode("1"));
+    try t.expectEqual(Soa16Stage1.Mode.all, Soa16Stage1.resolveMode("true"));
+    try t.expectEqual(Soa16Stage1.Mode.all, Soa16Stage1.resolveMode("all"));
+    try t.expectEqual(Soa16Stage1.Mode.wide, Soa16Stage1.resolveMode("wide"));
+    try t.expectEqual(Soa16Stage1.Mode.wide, Soa16Stage1.resolveMode("m17_64"));
+    try t.expect(Soa16Stage1.takesPrecedenceOverHead1b(.all));
+    try t.expect(!Soa16Stage1.takesPrecedenceOverHead1b(.wide));
+    try t.expect(!Soa16Stage1.takesPrecedenceOverHead1b(.off));
+    // 16 segments x 248,320 rows x 4 bytes (__half2) = 15,892,480 B (< 16 MiB = half of Thor 32 MiB L2!)
+    try t.expectEqual(@as(usize, 15_892_480), Soa16Stage1.wr16_bytes);
+    try t.expectEqual(@as(usize, 86_016), Soa16Stage1.workspace_bytes);
+    // BF16 max magnitude: 1.5 = 0x3FC0, -3.0 = 0xC040 -> amax = 3.0 -> ws2 = 3.0 / (6 * 448).
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], 0x3FC0, .little);
+    std.mem.writeInt(u16, buf[2..4], 0xC040, .little);
+    std.mem.writeInt(u16, buf[4..6], 0x7FC0, .little); // NaN ignored
+    std.mem.writeInt(u16, buf[6..8], 0x0000, .little);
+    try t.expectApproxEqAbs(@as(f32, 3.0 / (6.0 * 448.0)), Soa16Stage1.computeWs2FromBf16(&buf), 1e-7);
 }

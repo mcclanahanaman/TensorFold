@@ -372,6 +372,8 @@ pub const v191_lazy_kv_zero_env = "TF_THOR_V191_LAZY_KV_ZERO";
 pub const v191_batch_vocab32k_env = "TF_THOR_V191_BATCH_VOCAB32K";
 pub const v191_drain_conf_m_env = "TF_THOR_V191_DRAIN_CONF_M";
 pub const v191_solo_hold_graph_env = "TF_THOR_V191_SOLO_HOLD_GRAPH";
+/// V20 opt-in: fuse w20_shortlist_k (1.47 MB Markov scan + optional --tree-m 16) INSIDE frozen holdBatch(1) CUDA graph (default OFF).
+pub const v20_solo_shortlist_graph_env = "TF_THOR_V20_SOLO_SHORTLIST_GRAPH";
 pub const v191_prose_mtp_env = "TF_THOR_V191_PROSE_MTP";
 pub const v191_prose_mtp_ema_env = "TF_THOR_V191_PROSE_MTP_EMA";
 pub const v191_prose_mtp_depth_env = "TF_THOR_V191_PROSE_MTP_DEPTH";
@@ -903,13 +905,20 @@ const max_depth: u32 = max_block - 1;
 const absorb_tile: usize = 24;
 const ring_cap: usize = 2048;
 const attn_splits: usize = 16;
-pub const batch_max_lanes: usize = 64;
+pub const batch_max_lanes: usize = 128;
 pub const default_batched_uniform_b: usize = 8;
 pub const default_batched_c64_depth: u32 = 3;
 const batch_absorb_tile: usize = 512;
 const batch_pin_absorb_off: usize = 0;
-const batch_pin_hold_off: usize = 49152; // strictly disjoint from absorb DMA region (48 KiB each, 96 KiB total)
-const batch_pin_bytes: usize = 98304;
+const batch_pin_hold_off: usize = 49152; // strictly disjoint from absorb DMA region (48 KiB absorb + 64 KiB hold)
+const hold_pin_tok_rel: usize = 0; // <= 128 * 24 * 4 = 12,288 B (16 KiB)
+const hold_pin_hist_rel: usize = 16384; // <= 128 * 5 * 4 = 2,560 B (4 KiB)
+const hold_pin_attn_rel: usize = 20480; // <= 128 * 32 = 4,096 B (4 KiB)
+const hold_pin_head_rel: usize = 24576; // <= 128 * 40 = 5,120 B (8 KiB)
+const hold_pin_out_toks_rel: usize = 32768; // <= 128 * 24 * 4 = 12,288 B (16 KiB)
+const hold_pin_out_conf_rel: usize = 49152; // <= 128 * 24 * 4 = 12,288 B (16 KiB)
+const hold_pin_region_bytes: usize = 65536;
+const batch_pin_bytes: usize = batch_pin_hold_off + hold_pin_region_bytes;
 
 // ---- V14-P1B Batched CUDA ABI Descriptors (must match static_asserts in thor_dspark16.cu) ------
 
@@ -1209,7 +1218,7 @@ pub fn v18DsparkLazyPrefillEnabledFor(raw: ?[]const u8) bool {
     return parseV165Flag(raw);
 }
 
-fn v18DsparkLazyPrefillEnabled() bool {
+pub fn v18DsparkLazyPrefillEnabled() bool {
     const raw = if (std.c.getenv(v18_dspark_lazy_prefill_env)) |v| std.mem.span(v) else null;
     return v18DsparkLazyPrefillEnabledFor(raw);
 }
@@ -1316,10 +1325,15 @@ pub const HoldGraphKey = struct {
     max_d: u8,
     n_splits: u8,
     scratch_gen: u32,
+    solo_shortlist: bool = false,
 };
 
+pub fn canUseSoloShortlistGraph(enabled: bool, b_cnt: usize, temp: f32, shortlist_k: u32, has_kernels: bool) bool {
+    return enabled and b_cnt == 1 and temp == 0.0 and shortlist_k > 0 and has_kernels;
+}
+
 pub fn isHoldGraphCanonicalB(b_cnt: usize) bool {
-    return b_cnt == 1 or b_cnt == 2 or b_cnt == 4 or b_cnt == 8 or b_cnt == 16 or b_cnt == 24 or b_cnt == 32 or b_cnt == 48 or b_cnt == 64;
+    return b_cnt == 1 or b_cnt == 2 or b_cnt == 4 or b_cnt == 8 or b_cnt == 16 or b_cnt == 24 or b_cnt == 32 or b_cnt == 48 or b_cnt == 64 or b_cnt == 96 or b_cnt == 128;
 }
 
 /// Warmup runs before capturing a `holdBatch` CUDA graph:
@@ -1334,11 +1348,25 @@ pub fn holdGraphCaptureAfter(b_cnt: usize) u8 {
 pub const default_v15_mx8_min_m: usize = 64;
 pub const mx8_workspace_bytes: usize = 32 << 20;
 pub const mx8_max_act_m: usize = 1024;
-pub const mx8_buckets = [_]u64{ 64, 128, 192, 256 };
-pub const mx8_prewarm_ms = [_]u64{ 64, 80, 96, 128, 144, 160, 192, 256 };
-pub const conv_prewarm_ms = [_]u64{ 32, 48, 56, 64, 80, 96, 128, 144, 160, 192, 256 };
-pub const mx8_prewarm_ms_v18 = [_]u64{ 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 256 };
-pub const conv_prewarm_ms_v18 = [_]u64{ 16, 20, 24, 25, 28, 30, 32, 35, 36, 40, 42, 45, 48, 50, 55, 56, 60, 64, 80, 96, 128, 144, 160, 192, 256 };
+pub const mx8_buckets = [_]u64{ 64, 128, 192, 256, 384, 512 };
+pub const mx8_prewarm_ms = [_]u64{ 64, 80, 96, 128, 144, 160, 192, 256, 384, 512 };
+pub const conv_prewarm_ms = [_]u64{ 32, 48, 56, 64, 80, 96, 128, 144, 160, 192, 256, 384, 512 };
+pub const mx8_prewarm_ms_v18 = [_]u64{ 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 192, 256, 384, 512 };
+pub const conv_prewarm_ms_v18 = [_]u64{ 16, 20, 24, 25, 28, 30, 32, 35, 36, 40, 42, 45, 48, 50, 55, 56, 60, 64, 80, 96, 128, 144, 160, 192, 256, 384, 512 };
+pub const mx8_max_prewarm_m: usize = blk: {
+    var m: u64 = 0;
+    for (mx8_buckets) |v| m = @max(m, v);
+    for (mx8_prewarm_ms) |v| m = @max(m, v);
+    for (conv_prewarm_ms) |v| m = @max(m, v);
+    for (mx8_prewarm_ms_v18) |v| m = @max(m, v);
+    for (conv_prewarm_ms_v18) |v| m = @max(m, v);
+    if (m > mx8_max_act_m) @compileError("mx8_max_prewarm_m exceeds mx8_max_act_m");
+    break :blk @intCast(m);
+};
+
+pub fn mx8ProbeYBytes(max_n: usize) usize {
+    return mx8_max_prewarm_m * max_n * 2;
+}
 
 pub fn parseV15Mx8Enabled(raw: ?[]const u8) bool {
     const s = raw orelse return false;
@@ -1368,12 +1396,14 @@ pub fn alignUp16(m: usize) usize {
     return (m + 15) & ~@as(usize, 15);
 }
 
-/// Map padded row count `m_pad` to one of the 4 load-time autotuned cuBLASLt buckets `{64, 128, 192, 256}`.
+/// Map padded row count `m_pad` to one of the load-time autotuned cuBLASLt buckets `{64, 128, 192, 256, 384, 512}`.
 pub fn mx8Bucket(m_pad: usize) u64 {
     if (m_pad <= 64) return 64;
     if (m_pad <= 128) return 128;
     if (m_pad <= 192) return 192;
-    return 256;
+    if (m_pad <= 256) return 256;
+    if (m_pad <= 384) return 384;
+    return 512;
 }
 
 /// Pure host mirror of `ds_sf_swizzle_128x4` / `rht4_epi::sf_swizzle_128x4`.
@@ -1867,7 +1897,7 @@ const Mx8State = struct {
         const one: f32 = 1.0;
         const zero: f32 = 0.0;
 
-        // 1. Autotune all 4 canonical buckets {64, 128, 192, 256}
+        // 1. Autotune all canonical buckets {64, 128, 192, 256, 384, 512}
         for (mx8_buckets) |b| {
             const x_q = self.act_buf.ptr;
             var x_sf: u64 = 0;
@@ -1953,7 +1983,7 @@ const Mx8State = struct {
 
         const max_act_k: usize = @max(tap_in, @max(@as(usize, wt.wide), @max(inter, h_dim)));
         // Size act_buf to hold max_act_m rows of MXFP8 E4M3 + UE8M0 (also >= max_act_m * 2048 * 2 B BF16 for conv_proj warmup).
-        const act_bytes = @max(mx8ActLayout(mx8_max_act_m, max_act_k).total, 256 * h_dim * 2);
+        const act_bytes = @max(mx8ActLayout(mx8_max_act_m, max_act_k).total, mx8_max_prewarm_m * h_dim * 2);
         var act_buf = try cuda.DeviceBuffer.alloc(d, act_bytes);
         errdefer act_buf.free();
 
@@ -2010,7 +2040,7 @@ const Mx8State = struct {
 
         // 2. Alloc temporary probe_y for load-time prewarm (act_buf zero/127 initialized per shape in prewarmShape).
         const max_n: usize = @max(v_sub, @max(2 * inter, qkv_dim));
-        var probe_y = try cuda.DeviceBuffer.alloc(d, 256 * max_n * 2);
+        var probe_y = try cuda.DeviceBuffer.alloc(d, mx8ProbeYBytes(max_n));
         defer probe_y.free();
         try state.act_buf.fill8(0, stream.handle);
         try probe_y.fill8(0, stream.handle);
@@ -2666,6 +2696,7 @@ pub const DSpark16 = struct {
     v191_batch_vocab32k: bool = false,
     v191_drain_conf_m: bool = false,
     v191_solo_hold_graph: bool = false,
+    v20_solo_shortlist_graph: bool = false,
     v191_prose_mtp: u8 = 0,
     v191_prose_mtp_ema: f64 = 1.25,
     v191_prose_mtp_depth: u32 = 5,
@@ -2836,7 +2867,13 @@ pub const DSpark16 = struct {
                 buf.free();
             }
         }
-        return try cuda.DeviceBuffer.alloc(self.d, want_bytes);
+        return cuda.DeviceBuffer.alloc(self.d, want_bytes) catch |err| {
+            if (err == error.OutOfDeviceMemory and self.kv_ring_pool.items.len > 0) {
+                self.flushKvRingPool();
+                return try cuda.DeviceBuffer.alloc(self.d, want_bytes);
+            }
+            return err;
+        };
     }
 
     fn flushKvRingPool(self: *DSpark16) void {
@@ -4038,6 +4075,7 @@ pub const DSpark16 = struct {
         m_pred: usize,
         t_tiles: usize,
         n_splits: usize,
+        solo_shortlist: bool,
     ) !void {
         const h_dim: usize = self.cfg.hidden_size;
         const inter: usize = self.cfg.intermediate_size;
@@ -4300,6 +4338,71 @@ pub const DSpark16 = struct {
             @as(c_int, @intCast(max_d)),
         });
 
+        // V20 SoloShortlistGraph: B=1 greedy uses 3-kernel w20_shortlist_k (1.47 MB + optional --tree-m 16) INSIDE frozen CUDA graph!
+        if (solo_shortlist and b_cnt == 1) {
+            const k_sl: usize = @min(@as(usize, self.v19_shortlist_k), v_sub);
+            try self.run(self.k.shortlist_blk_top8.?, .{ n_blks, max_d, 1 }, .{ 256, 1, 1 }, .{
+                bs.base_bf16.ptr,
+                self.scratch.d_sl_blk_ids.ptr,
+                self.scratch.d_sl_blk_vals.ptr,
+                @as(c_int, @intCast(v_sub)),
+                @as(c_int, @intCast(n_blks)),
+            });
+            try self.run(self.k.shortlist_select256.?, .{ max_d, 1, 1 }, .{ 256, 1, 1 }, .{
+                self.scratch.d_sl_blk_ids.ptr,
+                self.scratch.d_sl_blk_vals.ptr,
+                self.scratch.d_sl_sub.ptr,
+                self.scratch.d_sl_uval.ptr,
+                @as(c_int, @intCast(n_blks)),
+                @as(c_int, @intCast(k_sl)),
+            });
+            const tree_ids: u64 = if (self.v19_tree_m > 0) self.scratch.d_tree_top_ids.ptr else 0;
+            const tree_probs: u64 = if (self.v19_tree_m > 0) self.scratch.d_tree_top_probs.ptr else 0;
+            try self.run(self.k.w20_shortlist_k.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, .{
+                bs.d_hp.ptr,
+                if (self.has_engram56) bs.d_q34.ptr else @as(u64, 0),
+                if (self.has_engram56) bs.d_q56.ptr else @as(u64, 0),
+                self.sel_pred_cb.ptr,
+                if (self.has_engram56) self.eng_tables[0].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_tables[1].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_tables[2].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_tables[3].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_tables[4].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_tables[5].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_tables[6].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_tables[7].ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_k_proj.ptr else @as(u64, 0),
+                if (self.has_engram56) self.eng_k_proj_56.ptr else @as(u64, 0),
+                self.eng_gate_scale,
+                self.eng_gate_bias,
+                self.eng_gate_scale_56,
+                self.eng_gate_bias_56,
+                @as(c_int, @intCast(self.cfg.engram_slots_34)),
+                @as(c_int, @intCast(self.cfg.engram_slots_56)),
+                self.scratch.d_sl_sub.ptr,
+                self.scratch.d_sl_uval.ptr,
+                self.d_sub_ids.ptr,
+                self.sel_succ_i8.ptr,
+                self.sel_succ_sc.ptr,
+                bs.d_hist_init.ptr,
+                bs.d_hist_cur.ptr,
+                bs.d_draft_toks.ptr,
+                bs.d_conf_probs.ptr,
+                tree_ids,
+                tree_probs,
+                @as(c_int, 0),
+                @as(c_int, @intCast(max_d)),
+                @as(c_int, @intCast(k_sl)),
+                @as(c_int, @intCast(self.mk_vocab)),
+                @as(f32, 0.0),
+                @as(c_int, 0),
+                @as(f32, 1.0),
+                @as(u64, 42),
+                @as(u64, 0),
+            });
+            return;
+        }
+
         for (0..max_d) |j| {
             try self.run(bk.engram56_markov_vec_batch, .{ b_cnt, 1, 1 }, .{ 256, 1, 1 }, .{
                 bs.d_hp.ptr,
@@ -4395,15 +4498,17 @@ pub const DSpark16 = struct {
         m_pred: usize,
         t_tiles: usize,
         n_splits: usize,
+        solo_shortlist: bool,
     ) !void {
-        if (!self.v18_hold_graph_enabled or self.v18_hold_graph_off) {
-            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+        if ((!self.v18_hold_graph_enabled and !solo_shortlist) or self.v18_hold_graph_off) {
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
         }
         const key: HoldGraphKey = .{
             .b_cnt = @intCast(b_cnt),
             .max_d = @intCast(max_d),
             .n_splits = @intCast(n_splits),
             .scratch_gen = self.batch_scratch_gen,
+            .solo_shortlist = solo_shortlist,
         };
         if (self.hold_graphs.getPtr(key)) |exec| {
             return exec.launchOn(self.stream);
@@ -4413,17 +4518,17 @@ pub const DSpark16 = struct {
             const seen_ent = try self.hold_graph_seen.getOrPut(self.gpa, key);
             if (!seen_ent.found_existing) {
                 seen_ent.value_ptr.* = 1;
-                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
             }
             if (seen_ent.value_ptr.* < cap_after) {
                 seen_ent.value_ptr.* += 1;
-                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
             }
         }
         if (self.hold_graphs.count() >= 64) self.clearHoldGraphs();
         const exec_res: anyerror!cuda.graph.Exec = blk: {
             cuda.graph.beginCapture(self.stream, .thread_local) catch |err| break :blk err;
-            self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits) catch |err| {
+            self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist) catch |err| {
                 if (cuda.graph.endCapture(self.stream)) |g| {
                     var discarded = g;
                     discarded.deinit();
@@ -4445,7 +4550,7 @@ pub const DSpark16 = struct {
         } else |err| {
             std.log.warn("flashnext(dspark16): V18 holdBatch CUDA graph capture failed ({s}); falling back to eager", .{@errorName(err)});
             self.v18_hold_graph_off = true;
-            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
         }
     }
 
@@ -4476,13 +4581,22 @@ pub const DSpark16 = struct {
         const m_pred: usize = b_cnt * max_d;
         const bs = try self.ensureBatchScratch(@max(m_tot, m_pred), b_cnt);
 
+        comptime {
+            std.debug.assert(batch_max_lanes * max_block * 4 <= hold_pin_hist_rel - hold_pin_tok_rel);
+            std.debug.assert(batch_max_lanes * 5 * 4 <= hold_pin_attn_rel - hold_pin_hist_rel);
+            std.debug.assert(batch_max_lanes * @sizeOf(DsparkAttnLane) <= hold_pin_head_rel - hold_pin_attn_rel);
+            std.debug.assert(batch_max_lanes * @sizeOf(DsparkHeadLane) <= hold_pin_out_toks_rel - hold_pin_head_rel);
+            std.debug.assert(batch_max_lanes * max_block * 4 <= hold_pin_out_conf_rel - hold_pin_out_toks_rel);
+            std.debug.assert(hold_pin_out_conf_rel + batch_max_lanes * max_block * 4 <= hold_pin_region_bytes);
+            std.debug.assert(batch_pin_hold_off + hold_pin_region_bytes <= batch_pin_bytes);
+        }
         const pin_u8 = bs.host_pin.slice(u8);
-        const tok_off: usize = batch_pin_hold_off + 0;
-        const hist_off: usize = batch_pin_hold_off + 8192;
-        const attn_off: usize = batch_pin_hold_off + 10240;
-        const head_off: usize = batch_pin_hold_off + 12288;
-        const out_toks_off: usize = batch_pin_hold_off + 16384;
-        const out_conf_off: usize = batch_pin_hold_off + 24576;
+        const tok_off: usize = batch_pin_hold_off + hold_pin_tok_rel;
+        const hist_off: usize = batch_pin_hold_off + hold_pin_hist_rel;
+        const attn_off: usize = batch_pin_hold_off + hold_pin_attn_rel;
+        const head_off: usize = batch_pin_hold_off + hold_pin_head_rel;
+        const out_toks_off: usize = batch_pin_hold_off + hold_pin_out_toks_rel;
+        const out_conf_off: usize = batch_pin_hold_off + hold_pin_out_conf_rel;
 
         const tok_pin: []i32 = @alignCast(std.mem.bytesAsSlice(i32, pin_u8[tok_off .. tok_off + m_tot * 4]));
         const hist_pin: []i32 = @alignCast(std.mem.bytesAsSlice(i32, pin_u8[hist_off .. hist_off + b_cnt * 5 * 4]));
@@ -4546,17 +4660,41 @@ pub const DSpark16 = struct {
         try bs.attn_lanes.uploadAsync(0, pin_u8[attn_off .. attn_off + b_cnt * @sizeOf(DsparkAttnLane)], self.stream.handle);
         try bs.head_lanes.uploadAsync(0, pin_u8[head_off .. head_off + b_cnt * @sizeOf(DsparkHeadLane)], self.stream.handle);
 
+        const has_sl_kernels = self.k.shortlist_blk_top8 != null and self.k.shortlist_select256 != null and self.k.w20_shortlist_k != null;
+        const solo_shortlist = canUseSoloShortlistGraph(self.v20_solo_shortlist_graph, b_cnt, if (b_cnt == 1) temps[0] else 1.0, self.v19_shortlist_k, has_sl_kernels);
+        const want_solo_tree = solo_shortlist and self.v19_tree_m > 0;
         const t_tiles = (bs_stride + 7) / 8;
         const n_splits = chooseBatchAttnSplits(self.v18_dyn_splits, b_cnt, self.cfg.num_kv_heads, t_tiles, max_eff_swa);
-        try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits);
+        try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
 
         // 5. ONE single downloadAsync + ONE single stream.synchronize() for all B streams!
         const out_bytes = m_pred * 4;
         const out_toks_pin: []u32 = @alignCast(std.mem.bytesAsSlice(u32, pin_u8[out_toks_off .. out_toks_off + out_bytes]));
         const out_conf_pin: []f32 = @alignCast(std.mem.bytesAsSlice(f32, pin_u8[out_conf_off .. out_conf_off + out_bytes]));
+        const tree_ids_pin = self.scratch.host_pin.slice(u32)[128..][0 .. max_d * 16];
+        const tree_probs_pin = self.scratch.host_pin.slice(f32)[128 + max_block * 16 ..][0 .. max_d * 16];
         try bs.d_draft_toks.downloadAsync(0, pin_u8[out_toks_off .. out_toks_off + out_bytes], self.stream.handle);
         try bs.d_conf_probs.downloadAsync(0, pin_u8[out_conf_off .. out_conf_off + out_bytes], self.stream.handle);
+        if (want_solo_tree) {
+            try self.scratch.d_tree_top_ids.downloadAsync(0, std.mem.sliceAsBytes(tree_ids_pin), self.stream.handle);
+            try self.scratch.d_tree_top_probs.downloadAsync(0, std.mem.sliceAsBytes(tree_probs_pin), self.stream.handle);
+        }
         try self.stream.synchronize();
+        if (b_cnt == 1) {
+            if (want_solo_tree) {
+                var ids_2d: [max_block][16]u32 = undefined;
+                var probs_2d: [max_block][16]f32 = undefined;
+                for (0..max_d) |si| {
+                    @memcpy(&ids_2d[si], tree_ids_pin[si * 16 ..][0..16]);
+                    @memcpy(&probs_2d[si], tree_probs_pin[si * 16 ..][0..16]);
+                }
+                var graft_buf: [16]u32 = undefined;
+                const graft_slice: []const u32 = lanes.proposer.queryGraftBranch(items[0].stream.proposer, items[0].tokens, items[0].pending, &graft_buf);
+                states[0].held_tree = TreeProposal16.build(items[0].pending, ids_2d[0..max_d], probs_2d[0..max_d], @intCast(max_d), graft_slice);
+            } else {
+                states[0].held_tree = .{};
+            }
+        }
 
         const eff_uniform_min_b: usize = self.adaptive_depth.effectiveUniformMinB(@intCast(self.uniform_min_b));
         const uniform = useUniformDepth(self.mode, eff_uniform_min_b, b_cnt) and !(self.v191_drain_conf_m and b_cnt <= 8);
@@ -4815,8 +4953,8 @@ pub const DSpark16 = struct {
             } else {
                 for (absorbs) |it| try self.absorbOne(it);
             }
-            // V19.1 SoloHoldGraph (`TF_THOR_V191_SOLO_HOLD_GRAPH=1`): route single-specialist B=1 through CUDA-graphed holdBatch(1)
-            if (self.v191_solo_hold_graph and holds.len == 1) {
+            // V19.1 SoloHoldGraph / V20 SoloShortlistGraph: route single-specialist B=1 through CUDA-graphed holdBatch(1)
+            if ((self.v191_solo_hold_graph or self.v20_solo_shortlist_graph) and holds.len == 1) {
                 if (self.streams.getPtr(holds[0].stream)) |st| {
                     if (st.specialist_idx == 0) {
                         try self.holdBatch(bk, holds);
@@ -4866,7 +5004,11 @@ pub const DSpark16 = struct {
             .hybrid_mtp => .{ eff_depth, 7, 3, 3, 3, s.c64_depth },
             .batched_dspark => .{ eff_depth, 7, 5, 4, 4, s.c64_depth },
         };
-        const stream_bytes = s.streamKvBytes() + if (s.mtp_head != null and s.mode == .hybrid_mtp) s.mtpLeanStreamBytes() else 0;
+        const tap_ring_bytes: usize = if (@import("cuda_lanes_taps.zig").v21C128SafeEnabled())
+            s.ring_rows * s.cfg.n_taps * wt.dims * 2
+        else
+            0;
+        const stream_bytes = s.streamKvBytes() + tap_ring_bytes + if (s.mtp_head != null and s.mode == .hybrid_mtp) s.mtpLeanStreamBytes() else 0;
         return .{
             .draft_kv = .{ .bytes = stream_bytes, .dtype = .bf16, .scope = .stream },
             .fixed_block = true,
@@ -4909,8 +5051,12 @@ pub const DSpark16 = struct {
             if (idx >= 1 and idx <= 3 and self.pool_extra[idx - 1] != null) break :blk idx;
             break :blk 0;
         };
+        const kv_ring = self.acquireKvRing() catch |err| {
+            _ = self.streams.remove(s);
+            return err;
+        };
         gop.value_ptr.* = .{
-            .kv_ring = try self.acquireKvRing(),
+            .kv_ring = kv_ring,
             .specialist_idx = spec_idx,
         };
         errdefer {
@@ -5720,6 +5866,7 @@ pub fn open(
     const v191_batch_vocab32k = parseBoolEnv(if (std.c.getenv(v191_batch_vocab32k_env)) |v| std.mem.span(v) else null);
     const v191_drain_conf_m = parseBoolEnv(if (std.c.getenv(v191_drain_conf_m_env)) |v| std.mem.span(v) else null);
     const v191_solo_hold_graph = parseBoolEnv(if (std.c.getenv(v191_solo_hold_graph_env)) |v| std.mem.span(v) else null);
+    const v20_solo_shortlist_graph = parseBoolEnv(if (std.c.getenv(v20_solo_shortlist_graph_env)) |v| std.mem.span(v) else null);
     const v191_prose_mtp = parseV191ProseMtpMode(if (std.c.getenv(v191_prose_mtp_env)) |v| std.mem.span(v) else null);
     const v191_prose_mtp_ema = @max(0.5, @min(5.0, parseEnvF64(v191_prose_mtp_ema_env, 1.25)));
     const v191_prose_mtp_depth = parseEnvU32(v191_prose_mtp_depth_env, 5, 1, max_depth);
@@ -5826,6 +5973,7 @@ pub fn open(
         .v191_batch_vocab32k = v191_batch_vocab32k,
         .v191_drain_conf_m = v191_drain_conf_m,
         .v191_solo_hold_graph = v191_solo_hold_graph,
+        .v20_solo_shortlist_graph = v20_solo_shortlist_graph,
         .v191_prose_mtp = v191_prose_mtp,
         .v191_prose_mtp_ema = v191_prose_mtp_ema,
         .v191_prose_mtp_depth = v191_prose_mtp_depth,
@@ -6289,7 +6437,8 @@ test "V14-P1B uniform batched DSpark16 env parsing, c64 depth sweep {1..4}, and 
     try t.expectEqual(@as(usize, 2), parseUniformMinB("1"));
     try t.expectEqual(@as(usize, 4), parseUniformMinB("4"));
     try t.expectEqual(@as(usize, 16), parseUniformMinB("16"));
-    try t.expectEqual(@as(usize, 64), parseUniformMinB("128"));
+    try t.expectEqual(@as(usize, 128), parseUniformMinB("128"));
+    try t.expectEqual(@as(usize, 128), parseUniformMinB("256"));
 
     // TF_THOR_V14_DSPARK_C64_DEPTH default 3 and clean sweep across {1, 2, 3, 4}
     try t.expectEqual(@as(u32, 3), parseDsparkC64Depth(null, null));
@@ -6387,7 +6536,19 @@ test "V15-C3 DSpark-16 MXFP8 env parsing, buckets, ~335 MiB footprint, and zero-
     try t.expectEqual(@as(u64, 192), mx8Bucket(160));
     try t.expectEqual(@as(u64, 192), mx8Bucket(192));
     try t.expectEqual(@as(u64, 256), mx8Bucket(256));
-    try t.expectEqual(@as(u64, 256), mx8Bucket(320));
+    try t.expectEqual(@as(u64, 384), mx8Bucket(320));
+    try t.expectEqual(@as(u64, 384), mx8Bucket(384));
+    try t.expectEqual(@as(u64, 512), mx8Bucket(512));
+    try t.expectEqual(@as(usize, 512), mx8_max_prewarm_m);
+    try t.expect(mx8_max_prewarm_m <= mx8_max_act_m);
+    for ([_]usize{ 32768, 98304 }) |max_n| {
+        const probe_bytes = mx8ProbeYBytes(max_n);
+        for (mx8_buckets) |b| try t.expect(probe_bytes >= @as(usize, @intCast(b)) * max_n * 2);
+        for (mx8_prewarm_ms) |m| try t.expect(probe_bytes >= @as(usize, @intCast(m)) * max_n * 2);
+        for (conv_prewarm_ms) |m| try t.expect(probe_bytes >= @as(usize, @intCast(m)) * max_n * 2);
+        for (mx8_prewarm_ms_v18) |m| try t.expect(probe_bytes >= @as(usize, @intCast(m)) * max_n * 2);
+        for (conv_prewarm_ms_v18) |m| try t.expect(probe_bytes >= @as(usize, @intCast(m)) * max_n * 2);
+    }
 
     // 3. Total unpacked MXFP8 weight footprint for 5L DSpark-16 + fc_hc4 (~335 MiB < 360 MiB)
     const cfg: Config = .{};
@@ -6619,7 +6780,7 @@ test "V16.1 DSpark16 batched prefill absorb dispatch and holdBatch chunking > ma
     try t.expectEqual(AbsorbDispatch.skip_dspark_mtp_only, planAbsorbDispatch(true, .hybrid_mtp, true, true, 4, 4, true));
     try t.expectEqual(AbsorbDispatch.batched_dspark, planAbsorbDispatch(true, .hybrid_mtp, true, true, 4, 3, true));
 
-    // Verify dispatchHolds safely chunks N > batch_max_lanes (64) without scratch overflow (e.g. 64 + 10 or 64 + 1).
+    // Verify dispatchHolds handles single-round C128 (128) and safely chunks N > batch_max_lanes (128) without scratch overflow.
     const ChunkProbe = struct {
         batch_calls: usize = 0,
         single_calls: usize = 0,
@@ -6635,19 +6796,26 @@ test "V16.1 DSpark16 batched prefill absorb dispatch and holdBatch chunking > ma
             r.total += 1;
         }
     };
-    var p74: ChunkProbe = .{};
-    try dispatchHolds(ChunkProbe, &p74, .batched_dspark, true, 74);
-    try t.expectEqual(@as(usize, 2), p74.batch_calls);
-    try t.expectEqual(@as(usize, 0), p74.single_calls);
-    try t.expectEqual(@as(usize, 64), p74.max_slice);
-    try t.expectEqual(@as(usize, 74), p74.total);
+    var p128: ChunkProbe = .{};
+    try dispatchHolds(ChunkProbe, &p128, .batched_dspark, true, 128);
+    try t.expectEqual(@as(usize, 1), p128.batch_calls);
+    try t.expectEqual(@as(usize, 0), p128.single_calls);
+    try t.expectEqual(@as(usize, 128), p128.max_slice);
+    try t.expectEqual(@as(usize, 128), p128.total);
 
-    var p65: ChunkProbe = .{};
-    try dispatchHolds(ChunkProbe, &p65, .batched_dspark, true, 65);
-    try t.expectEqual(@as(usize, 1), p65.batch_calls);
-    try t.expectEqual(@as(usize, 1), p65.single_calls);
-    try t.expectEqual(@as(usize, 64), p65.max_slice);
-    try t.expectEqual(@as(usize, 65), p65.total);
+    var p138: ChunkProbe = .{};
+    try dispatchHolds(ChunkProbe, &p138, .batched_dspark, true, 138);
+    try t.expectEqual(@as(usize, 2), p138.batch_calls);
+    try t.expectEqual(@as(usize, 0), p138.single_calls);
+    try t.expectEqual(@as(usize, 128), p138.max_slice);
+    try t.expectEqual(@as(usize, 138), p138.total);
+
+    var p129: ChunkProbe = .{};
+    try dispatchHolds(ChunkProbe, &p129, .batched_dspark, true, 129);
+    try t.expectEqual(@as(usize, 1), p129.batch_calls);
+    try t.expectEqual(@as(usize, 1), p129.single_calls);
+    try t.expectEqual(@as(usize, 128), p129.max_slice);
+    try t.expectEqual(@as(usize, 129), p129.total);
 }
 
 test "V16.2 DSpark16 prefill absorb env gating and C32/C64 batched absorb staging headroom" {
@@ -7167,6 +7335,11 @@ test "V19.1 CONF_HARD_M horizon cuts low-entropy prose cleanly while keeping ful
     try t.expectEqual(@as(u32, 7), chooseSoloDraftDepth(15, true, 4.2, 4));
     try t.expectEqual(@as(u32, 15), chooseSoloDraftDepth(15, true, 4.2, 7));
     try t.expectEqual(@as(u32, 15), chooseSoloDraftDepth(15, true, 12.0, 6));
+    try t.expect(!canUseSoloShortlistGraph(false, 1, 0.0, 256, true));
+    try t.expect(canUseSoloShortlistGraph(true, 1, 0.0, 256, true));
+    try t.expect(!canUseSoloShortlistGraph(true, 2, 0.0, 256, true));
+    try t.expect(!canUseSoloShortlistGraph(true, 1, 0.6, 256, true));
+    try t.expect(!canUseSoloShortlistGraph(true, 1, 0.0, 0, true));
 
     // V19.1 Combiner Micro-fix A: PROSE_MTP_WARM_GUARD blocks warm-repeat false triggers while cold prose latches.
     const think_idx = @intFromEnum(PoolDomain.think);

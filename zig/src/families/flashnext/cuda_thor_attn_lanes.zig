@@ -6,8 +6,29 @@ const state = @import("cuda_batch_state.zig");
 const wt = @import("cuda_prompt_wt.zig");
 
 pub const env = "TF_THOR_ATTN_LANES";
+pub const v21_qsa_top512_env = "TF_THOR_V21_QSA_TOP512";
+
+pub fn v21QsaTop512EnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v21QsaTop512Enabled() bool {
+    const raw = if (std.c.getenv(v21_qsa_top512_env)) |v| std.mem.span(v) else null;
+    return v21QsaTop512EnabledFor(raw);
+}
+
+pub const SelectTier = enum { legacy_128, v21_16k_256, v21_64k_512 };
+
+pub fn chooseSelectTier(v21_on: bool, max_blocks: usize, has_16k: bool, has_64k: bool) SelectTier {
+    if (!v21_on) return .legacy_128;
+    if (max_blocks > 4096 and has_64k) return .v21_64k_512;
+    if (has_16k) return .v21_16k_256;
+    return .legacy_128;
+}
 pub const capability: usize = 110;
-pub const max_lanes: usize = 64;
+pub const max_lanes: usize = 128;
 
 pub const LaneMeta = extern struct {
     pg_pt: u64 = 0,
@@ -61,6 +82,8 @@ pub const AttnLanes64 = struct {
     pool: cuda.Function,
     scores: cuda.Function,
     select: cuda.Function,
+    select_v21_16k: ?cuda.Function,
+    select_v21_64k: ?cuda.Function,
     chunks: cuda.Function,
     chunks_g8: ?cuda.Function,
     merge: cuda.Function,
@@ -77,6 +100,8 @@ pub const AttnLanes64 = struct {
             .pool = mod.function("tf_thor_qsa_pool_lanes64") catch return null,
             .scores = mod.function("tf_thor_qsa_scores_lanes64") catch return null,
             .select = mod.function("tf_thor_qsa_select_lanes64") catch return null,
+            .select_v21_16k = mod.function("tf_thor_qsa_select_lanes64_v21") catch null,
+            .select_v21_64k = mod.function("tf_thor_qsa_select_lanes64_v21_64k") catch null,
             .chunks = mod.function("tf_thor_kv4_chunks_lanes64") catch return null,
             .chunks_g8 = mod.function("tf_thor_kv4_chunks_lanes64_g8") catch return null,
             .merge = mod.function("tf_thor_attn_merge_lanes64") catch return null,
@@ -179,12 +204,23 @@ pub fn attn64(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
         for ([_]usize{ nb, wt.index_ratio, wt.index_top }) |v| a.add(cint(v));
         try cuda.launch.launch(k64.scores, .{ .grid = .{ .x = @intCast(grid_x), .y = 1, .z = @intCast(n_lanes) }, .block = .{ .x = 128 } }, pass.stream, &a);
     }
-    // 4. QSA radix select
+    // 4. QSA radix select (V21 Strike 4D opt-in: 1-pass register-cached 16K/64K warp-aggregated Top-512)
     {
         var a: cuda.Args = .{};
         for ([_]u64{ scores, meta, rlane, s.qids, s.qnk, s.qspr }) |p| a.add(p);
         for ([_]usize{ nb, wt.index_idw, wt.index_top, wt.index_ratio }) |v| a.add(cint(v));
-        try cuda.launch.launch(k64.select, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, pass.stream, &a);
+        const tier = chooseSelectTier(v21QsaTop512Enabled(), max_blocks, k64.select_v21_16k != null, k64.select_v21_64k != null);
+        const sel_fn = switch (tier) {
+            .v21_64k_512 => k64.select_v21_64k.?,
+            .v21_16k_256 => k64.select_v21_16k.?,
+            .legacy_128 => k64.select,
+        };
+        const sel_blk: u32 = switch (tier) {
+            .v21_64k_512 => 512,
+            .v21_16k_256 => 256,
+            .legacy_128 => 128,
+        };
+        try cuda.launch.launch(sel_fn, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = sel_blk } }, pass.stream, &a);
     }
     // 5. NVFP4 split-KV attention chunks
     {
@@ -217,5 +253,19 @@ test "TF_THOR_ATTN_LANES policy and 64-lane metadata table layout" {
     try std.testing.expect(!wanted("0"));
     try std.testing.expect(!wanted("false"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(LaneMeta));
-    try std.testing.expectEqual(@as(usize, 25088), lanes_bytes);
+    try std.testing.expectEqual(@as(usize, 56320), lanes_bytes);
+}
+
+
+test "V21 Strike 4D: multi-lane QSA Top-512 defaults OFF and selects 16K/64K register-cached tiers cleanly" {
+    const t = std.testing;
+    try t.expect(!v21QsaTop512EnabledFor(null));
+    try t.expect(!v21QsaTop512EnabledFor("0"));
+    try t.expect(v21QsaTop512EnabledFor("1"));
+    try t.expect(v21QsaTop512EnabledFor("true"));
+    try t.expectEqual(SelectTier.legacy_128, chooseSelectTier(false, 8192, true, true));
+    try t.expectEqual(SelectTier.v21_16k_256, chooseSelectTier(true, 1024, true, true));
+    try t.expectEqual(SelectTier.v21_16k_256, chooseSelectTier(true, 4096, true, true));
+    try t.expectEqual(SelectTier.v21_64k_512, chooseSelectTier(true, 4097, true, true));
+    try t.expectEqual(SelectTier.v21_64k_512, chooseSelectTier(true, 12000, true, true));
 }

@@ -46,7 +46,7 @@ pub const verify_window_buckets = [_]usize{ 1, 4, 8, 12, 16 };
 /// V16-C3: Bucketed drain-tail graph gating (`{256, 192, 128, 64, 32}`) & in-place `max_chunks`/`sg_bucket` updates
 /// eliminating 11.7-14.1 ms `cuGraphInstantiateWithFlags` drain capture stalls (`TF_THOR_V16_DRAIN_BUCKETS=1`, default OFF).
 pub const v16_drain_buckets_env = "TF_THOR_V16_DRAIN_BUCKETS";
-pub const v16_drain_row_buckets = [_]u32{ 32, 64, 128, 192, 256 };
+pub const v16_drain_row_buckets = [_]u32{ 32, 64, 128, 192, 256, 384, 512 };
 pub const v16_transient_capture_after: u8 = 8;
 
 pub fn v16DrainBucketsEnabledFor(v: ?[]const u8) bool {
@@ -65,7 +65,7 @@ pub fn v16DrainBucketsEnabled() bool {
 /// hits so they never trigger 11.7-14.1 ms `cuGraphInstantiateWithFlags` stalls.
 pub fn isDrainCanonicalBucket(rows: u32, lanes: u32) bool {
     for (v16_drain_row_buckets) |b| if (rows == b) return true;
-    return lanes == 2 or lanes == 4 or lanes == 8 or lanes == 16 or lanes == 24 or lanes == 32 or lanes == 48 or lanes == 64;
+    return lanes == 2 or lanes == 4 or lanes == 8 or lanes == 16 or lanes == 24 or lanes == 32 or lanes == 48 or lanes == 64 or lanes == 96 or lanes == 128;
 }
 
 pub fn sharedCaptureAfter(rows: u32, lanes: u32, v16_drain_on: bool) u8 {
@@ -303,10 +303,19 @@ pub const HeadKey = struct {
     moving: u64,
 
     pub fn init(d: anytype, rows: usize, last: bool, scores: bool, input: u64, s: *const parts.Scratch, score_rows: u64) HeadKey {
+        return initDirect(d, rows, last, scores, input, s, score_rows, false);
+    }
+
+    pub fn initDirect(d: anytype, rows: usize, last: bool, scores: bool, input: u64, s: *const parts.Scratch, score_rows: u64, direct_head1b: bool) HeadKey {
         var h: Hash = .{};
         h.fixed(@intFromBool(s.part_zero));
+        if (direct_head1b) h.fixed(1);
         h.geometry(.at(d.len + rows, d.cap));
         h.values(&[_]u64{ d.gen, d.cap, d.kc.ptr, input, d.out.ptr, d.dlogits.ptr, s.h, s.cap, score_rows });
+        if (direct_head1b) {
+            const DT = if (@typeInfo(@TypeOf(d)) == .pointer) @typeInfo(@TypeOf(d)).pointer.child else @TypeOf(d);
+            if (comptime @hasField(DT, "best")) h.values(&[_]u64{ d.best.ptr });
+        }
         return .{ .rows = @intCast(rows), .last = last, .scores = scores, .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
@@ -635,13 +644,13 @@ pub const Graphs = struct {
     shared_post: Cache(SharedKey) = .{},
     head_many: Cache(HeadManyKey) = .{},
     /// V18: Fixed-size ring of `seq.gen` values observed in multi-lane `SharedKey` passes (zero allocs).
-    shared_gens: [128]u64 = @splat(0),
+    shared_gens: [256]u64 = @splat(0),
     shared_gens_next: u8 = 0,
 
     pub fn noteSharedGen(g: *Graphs, gen: u64) void {
         if (gen == 0) return;
         for (g.shared_gens) |x| if (x == gen) return;
-        g.shared_gens[g.shared_gens_next & 127] = gen;
+        g.shared_gens[g.shared_gens_next] = gen;
         g.shared_gens_next +%= 1;
     }
 

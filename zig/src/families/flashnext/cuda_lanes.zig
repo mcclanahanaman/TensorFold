@@ -17,7 +17,7 @@ const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
 const be = lanes.backend;
 const ring = 1024;
-const round_streams = 64; // Streams a round takes at most (a round with more live streams takes them in turns).
+const round_streams = 128; // Streams a round takes at most (V20 C128 single-round lift).
 
 /// V15-C1 / V16.1 / V16.2 / V16.3: Batched multi-lane prompt intake (`prefill_many`, gated by V15/V16.1/V16.2/V16.3 env flags, default OFF).
 pub const prefill_many_env = "TF_THOR_V15_PREFILL_MANY";
@@ -98,6 +98,39 @@ pub fn prefillManyActiveV163For(v15_v: ?[]const u8, v161_v: ?[]const u8, v162_v:
 /// via `featuresManyFn`, lifting V16.1's `rows_i <= d.rows_cap` (32) rejection under `--drafter` (`wants_hc4`).
 pub fn requireInlineHc4For(taps_on: bool, wants_hc4: bool, v162_many: bool) bool {
     return taps_on and wants_hc4 and !v162_many;
+}
+
+/// V20: Skip Layer-39 2,048-row HC4 stream extraction & 5-layer tap capture on dead prefill chunks
+/// (`max_new <= 1` with lazy DSpark16 prefill, or non-final chunks strictly before the final 2,048 SWA tokens).
+/// Default ON; disable with `TF_THOR_V20_SKIP_DEAD_DRAFT_FEATS=0`.
+pub const v20_skip_dead_draft_feats_env = "TF_THOR_V20_SKIP_DEAD_DRAFT_FEATS";
+
+pub fn v20SkipDeadDraftFeatsEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return true;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0) return true;
+    return !(std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off"));
+}
+
+pub fn v20SkipDeadDraftFeatsEnabled() bool {
+    const raw = if (std.c.getenv(v20_skip_dead_draft_feats_env)) |v| std.mem.span(v) else null;
+    return v20SkipDeadDraftFeatsEnabledFor(raw);
+}
+
+/// Pure host-testable gate for whether a prefill chunk `[at, stop)` needs L39 HC4 streams & tap capture.
+pub fn chunkNeedsDraftFeatures(
+    enabled: bool,
+    taps_on: bool,
+    wants_hc4: bool,
+    lazy_prefill: bool,
+    prompt_len: usize,
+    stop: usize,
+    max_new: u32,
+) bool {
+    if (!enabled or !taps_on or !wants_hc4) return true;
+    if (max_new <= 1 and lazy_prefill) return false;
+    if (prompt_len > 2048 and stop <= prompt_len - 2048) return false;
+    return true;
 }
 
 /// Contiguous post-L39 HC4 slice carved from `head.prefill_streams` during `prefillManyFn` when `rows_i > d.rows_cap`.
@@ -386,6 +419,8 @@ pub fn Namespace(comptime Tri: type) type {
             part_seq: ?cuda.DeviceBuffer = null,
             part_draft: ?cuda.DeviceBuffer = null,
             prepared: [prompt.batch.max_marks]?*snap.Snap = .{ null, null }, // kept states filled on the way
+            deferred_snaps: [8]?*snap.Snap = @splat(null), // V20: in-pass snaps finished in postFirst after Token 0
+            deferred_snaps_n: usize = 0,
             taps: ?cuda.DeviceBuffer = null, // an external drafter's tap ring (cuda_lanes_taps.zig)
             shared_hc4: SharedHc4 = .{}, // V16.2: transient slice into head.prefill_streams for batched drafter absorb
             prefill_best: ?u32 = null, // V18: GPU-computed exact greedy first token from prefillManyFn
@@ -489,6 +524,7 @@ pub fn Namespace(comptime Tri: type) type {
                     .prepare_features = lane_taps.prepare,
                     .features = lane_taps.features,
                     .prefill_features = lane_taps.prefill,
+                    .post_first = postFirstFn,
                 };
                 const scoring_many_table = comptime blk: {
                     var t = scoring_table;
@@ -598,7 +634,7 @@ pub fn Namespace(comptime Tri: type) type {
                             dropLane(self, l);
                             self.lanes.removeByPtr(gop.key_ptr);
                         }
-                        try attachTap(self, l);
+                        attachTap(self, l) catch |err| return oomAsLaneMemory(self.lanes.count() > 1, err);
                         s.cached = 0;
                         try snaps.resumeKept(self, s, l, ids.len);
                         if (s.images.len != 0) {
@@ -633,23 +669,24 @@ pub fn Namespace(comptime Tri: type) type {
                             break :blk retry catch |err2| {
                                 if (part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
                                 self.lanes.removeByPtr(gop.key_ptr);
-                                return err2;
+                                return oomAsLaneMemory(self.lanes.count() > 0, err2);
                             };
                         }
                         if (part_seq) |b| Parts.give(&self.parts.seqs, self.gpa, b);
                         self.lanes.removeByPtr(gop.key_ptr);
-                        return err;
+                        return oomAsLaneMemory(self.lanes.count() > 0, err);
                     };
                 };
                 gop.value_ptr.* = .{ .seq = seq_new, .alloc_cap = cap, .from = from, .part_seq = part_seq };
                 self.kv.opened(from);
                 const l = gop.value_ptr;
-                l.seq.untaught = s.untaught;
-                try attachTap(self, l);
+                // V21 Strike 4A: arm errdefer BEFORE attachTap so OOM in attachTap never leaks a half-opened lane in self.lanes!
                 errdefer {
                     dropLane(self, l);
                     self.lanes.removeByPtr(gop.key_ptr);
                 }
+                l.seq.untaught = s.untaught;
+                attachTap(self, l) catch |err| return oomAsLaneMemory(self.lanes.count() > 1, err);
                 if (drafting and from != .pool and l.part_seq != null) {
                     l.part_draft = Parts.take(&self.parts.drafts, self.engine.driver, mtp.Draft.partsBytes(self.head.?.ids.len, mtp.bufferRows(), self.engine.heads)) catch |err| blk: {
                         if (pool_on and (self.contig_pool.items.len > 0 or self.taps_pool.items.len > 0)) {
@@ -708,21 +745,53 @@ pub fn Namespace(comptime Tri: type) type {
                     return error.Cancelled;
                 }
                 const raw_rows = @import("cuda_chunk.zig").passRows(&self.lanes, s, if (s.yield_check == null) self.engine.chunk else self.engine.busy_chunk, self.engine.busy_chunk);
-                const rows = if (@import("cuda_batch_taps.zig").on()) @min(raw_rows, @import("cuda_lanes_taps.zig").maxPrefillRows()) else raw_rows;
+                const rows = @import("cuda_lanes_taps.zig").clampPrefillToRing(
+                    raw_rows,
+                    @import("cuda_batch_taps.zig").plan.ring_rows,
+                    @import("cuda_batch_taps.zig").on(),
+                    @import("cuda_lanes_taps.zig").wants_hc4,
+                    @import("cuda_lanes_taps.zig").v21C128SafeEnabled(),
+                    @import("cuda_dspark16.zig").v19Dspark24Enabled(),
+                );
                 var marks: [prompt.batch.max_marks]prompt.batch.Mark = .{ .{}, .{} };
                 defer snaps.dropPrepared(self, l);
                 const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
                 const last = cut.stop == ids.len;
                 var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
                 defer ahead.join();
+                const taps_mod = @import("cuda_batch_taps.zig");
+                const lt_mod = @import("cuda_lanes_taps.zig");
+                const dspark_mod = @import("cuda_dspark16.zig");
+                const need_feats = chunkNeedsDraftFeatures(
+                    v20SkipDeadDraftFeatsEnabled(),
+                    taps_mod.on(),
+                    lt_mod.wants_hc4,
+                    dspark_mod.v18DsparkLazyPrefillEnabled(),
+                    ids.len,
+                    cut.stop,
+                    s.max_new,
+                );
                 if (l.draft) |*d| {
-                    try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                    try self.ops().prefillChunkWith(&l.seq, d, ids, at, cut.stop, marks, need_feats);
                 } else if (self.ranks) |r| {
                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
                 l.filled = if (last) null else cut.stop;
-                if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
-                if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
+                var kept_stop = false;
+                for (marks[0..cut.kept]) |m| if (m.at == cut.stop) {
+                    kept_stop = true;
+                };
+                if (cut.kept > 0) {
+                    const can_defer = @import("cuda_lanes_snap.zig").deferFinishEnabled() and
+                        self.ranks == null and s.max_new > 0 and s.yield_check == null and
+                        l.deferred_snaps_n + cut.kept <= l.deferred_snaps.len;
+                    if (can_defer) {
+                        snaps.deferPrepared(l, cut.kept);
+                    } else {
+                        try snaps.handOver(self, s, l, marks[0..cut.kept]);
+                    }
+                }
+                if (!last and !kept_stop and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
                 return last;
             }
         };
@@ -796,6 +865,13 @@ pub fn Namespace(comptime Tri: type) type {
             self.taps_pool.clearRetainingCapacity();
         }
 
+        fn oomAsLaneMemory(has_other_live: bool, err: anyerror) anyerror {
+            if (err == error.OutOfDeviceMemory and @import("cuda_lanes_taps.zig").v21C128SafeEnabled() and has_other_live) {
+                return error.LaneMemory;
+            }
+            return err;
+        }
+
         fn attachTap(self: *Cuda, l: *Lane) !void {
             const taps = @import("cuda_batch_taps.zig");
             if (!taps.on()) return;
@@ -813,7 +889,13 @@ pub fn Namespace(comptime Tri: type) type {
                     drop_b.free();
                 }
             }
-            return lane_taps.attach(self, l);
+            return lane_taps.attach(self, l) catch |err| {
+                if (err == error.OutOfDeviceMemory and (self.contig_pool.items.len > 0 or self.taps_pool.items.len > 0)) {
+                    flushPoolsForOom(self);
+                    return lane_taps.attach(self, l);
+                }
+                return err;
+            };
         }
 
         fn takePooledContig(self: *Cuda, cap: usize, drafting: bool) ?PooledContig {
@@ -871,6 +953,7 @@ pub fn Namespace(comptime Tri: type) type {
 
         fn canFastPoolDrop(self: *const Cuda, l: *const Lane) bool {
             if ((!kvl.v151C64ZeroGap() and !v164DraftPoolEnabled()) or l.from != .pool or self.ranks != null or l.seq.media != null or l.part_draft != null or l.part_seq != null) return false;
+            if (l.deferred_snaps_n != 0) return false;
             for (l.prepared) |p| if (p != null) return false;
             return true;
         }
@@ -880,6 +963,7 @@ pub fn Namespace(comptime Tri: type) type {
             const backing_cap = if (l.alloc_cap > 0) l.alloc_cap else l.seq.cap;
             if (backing_cap == 0 or backing_cap > max_pooled_contig_cap) return false;
             if (self.contig_pool.items.len >= round_streams) return false;
+            if (l.deferred_snaps_n != 0) return false;
             for (l.prepared) |p| if (p != null) return false;
             return true;
         }
@@ -909,6 +993,7 @@ pub fn Namespace(comptime Tri: type) type {
             const fast_drop = canFastPoolDrop(self, l);
             if (!fast_drop) cuda.completion.drain(self.engine.driver, self.stream, "flashnext: a failed or closed lane did not drain");
             snaps.dropPrepared(self, l);
+            snaps.dropDeferred(self, l);
             if ((zero_gap or pool_on) and self.taps_pool.items.len < round_streams) lane_taps.detachPooled(self, l) else lane_taps.detach(l);
             if (l.draft) |*d| {
                 if (fast_drop) d.deinitNoDrain() else d.deinit();
@@ -1005,9 +1090,18 @@ pub fn Namespace(comptime Tri: type) type {
             // Open all lanes atomically (each `self.open(s)` restores `s.reuse.saved` prefix state into `l.seq` & `l.draft`
             // via `snaps.resumeKept`, setting `l.filled = kept.at` and `s.cached = kept.at`); any error rolls back cleanly.
             var opened: usize = 0;
-            errdefer for (ss[0..opened]) |rs| releaseFn(ptr, rs);
+            var oom_hit = false;
+            errdefer {
+                for (ss[0..opened]) |rs| releaseFn(ptr, rs);
+                if (oom_hit and (self.contig_pool.items.len > 0 or self.taps_pool.items.len > 0)) {
+                    flushPoolsForOom(self);
+                }
+            }
             for (ss) |s| {
-                _ = try self.open(s);
+                _ = self.open(s) catch |err| {
+                    if (err == error.OutOfDeviceMemory or err == error.LaneMemory) oom_hit = true;
+                    return err;
+                };
                 opened += 1;
             }
 
@@ -1390,8 +1484,24 @@ pub fn Namespace(comptime Tri: type) type {
             return true;
         }
 
+        fn postFirstFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
+            const self = of(ptr);
+            const l = self.lanes.getPtr(s) orelse return;
+            if (l.deferred_snaps_n == 0) return;
+            if (s.isCancelled() or l.filled != null) {
+                snaps.dropDeferred(self, l);
+                return;
+            }
+            try snaps.flushDeferred(self, s, l);
+        }
+
         fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
             const self = of(ptr);
+            if (self.lanes.getPtr(s)) |lp| {
+                if (lp.deferred_snaps_n > 0 and !s.isCancelled() and lp.filled == null) {
+                    snaps.flushDeferred(self, s, lp) catch {};
+                }
+            }
             if (self.lanes.fetchRemove(s)) |kv| {
                 lanes.proposer.slot_sam.setActiveStreams(self.lanes.count());
                 var l = kv.value;
@@ -1668,6 +1778,7 @@ pub fn Namespace(comptime Tri: type) type {
             l_big.seq.cap = max_pooled_contig_cap + 1;
             l_big.alloc_cap = max_pooled_contig_cap + 1;
             l_big.prepared = .{ null, null };
+            l_big.deferred_snaps_n = 0;
             try t.expect(!canFastContigRecycle(&self, &l_big));
 
             // Closing l2 recycles again (0 syncs), and flushContigPool frees 100% of device + host allocations (0 leaks).
@@ -1679,6 +1790,25 @@ pub fn Namespace(comptime Tri: type) type {
             try t.expectEqual(allocs_1, Mock.frees);
             try t.expectEqual(Mock.host_allocs, Mock.host_frees);
             try t.expectEqual(@as(usize, 0), self.contig_pool.items.len);
+        }
+
+        test "V20 chunkNeedsDraftFeatures skips dead L39 HC4 & taps on max_new<=1 and pre-SWA chunks" {
+            const t = std.testing;
+            try t.expect(v20SkipDeadDraftFeatsEnabledFor(null));
+            try t.expect(v20SkipDeadDraftFeatsEnabledFor("1"));
+            try t.expect(!v20SkipDeadDraftFeatsEnabledFor("0"));
+            try t.expect(!v20SkipDeadDraftFeatsEnabledFor("off"));
+
+            // max_new == 1 with lazy DSpark16 prefill -> skip dead L39 2048-row compute & 5-layer taps!
+            try t.expect(!chunkNeedsDraftFeatures(true, true, true, true, 32955, 32768, 1));
+            try t.expect(!chunkNeedsDraftFeatures(true, true, true, true, 32955, 32955, 1));
+            // max_new > 1 on 64K: Chunk 1 [0..32768) is strictly before 65821-2048 -> skip; final chunk -> KEEP!
+            try t.expect(!chunkNeedsDraftFeatures(true, true, true, true, 65821, 32768, 128));
+            try t.expect(chunkNeedsDraftFeatures(true, true, true, true, 65821, 65536, 128));
+            try t.expect(chunkNeedsDraftFeatures(true, true, true, true, 65821, 65821, 128));
+            // Built-in MTP (taps_on=false) or disabled flag -> always true (100% invariant)
+            try t.expect(chunkNeedsDraftFeatures(false, true, true, true, 32955, 32955, 1));
+            try t.expect(chunkNeedsDraftFeatures(true, false, false, true, 32955, 32955, 1));
         }
 
         test "V16.3 prefillManyPrecheck & planPrefillMany admit short prompts with reuse.marks and mixed resumed offsets" {

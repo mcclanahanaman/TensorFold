@@ -137,7 +137,7 @@ constexpr int DV = 128;
 constexpr int TAPS = 4;
 constexpr int C_DIM = 2 * NK * DK + NV * DV;       // 8192 bf16 (1024 uint4)
 constexpr int PW_DIM = C_DIM + NV * DV + 2 * NV;   // 12352 bf16 (1544 uint4)
-constexpr int MAX_LANES = 64;
+constexpr int MAX_LANES = 128;
 
 __device__ __forceinline__ float bf_rn(float x) {
     return __bfloat162float(__float2bfloat16_rn(x));
@@ -2638,9 +2638,9 @@ extern "C" __global__ void __launch_bounds__(256)
     conv4[2 * C_U4 + c4] = h2;
 }
 
-// 4. Batched u32 ctl update for up to 64 lanes in ONE launch (replaces C x cuMemsetD32Async in verifyMany).
-// Grid: (1), Block: (64).
-extern "C" __global__ void __launch_bounds__(64)
+// 4. Batched u32 ctl update for up to 128 lanes in ONE launch (replaces C x cuMemsetD32Async in verifyMany).
+// Grid: (1), Block: (128).
+extern "C" __global__ void __launch_bounds__(128)
     tf_thor_batch_u32_set(const thor_gdn_rec::U32SetBatch b) {
     const int i = threadIdx.x;
     if (i < b.n) {
@@ -2750,7 +2750,7 @@ extern "C" __global__ void __launch_bounds__(256)
     }
 }
 
-extern "C" __global__ void __launch_bounds__(64)
+extern "C" __global__ void __launch_bounds__(128)
     tf_thor_batch_u32_set_dev(const thor_gdn_rec::U32SetBatch* __restrict__ b) {
     const int i = threadIdx.x;
     if (i < b->n) {

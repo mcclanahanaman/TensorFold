@@ -5,8 +5,8 @@
 
 namespace thor_attn64 {
 
-constexpr int MAX_LANES = 64;
-constexpr int MAX_ROWS = 256;
+constexpr int MAX_LANES = 128;
+constexpr int MAX_ROWS = 512;
 
 using LaneMeta = thor_kv4::LaneMeta64;
 
@@ -550,6 +550,447 @@ extern "C" __global__ void __launch_bounds__(128)
         nkr[r] = top * ratio + tail;
         spr[r] = 1;
     }
+}
+
+// 4b. V21 Strike 4D (`TF_THOR_V21_QSA_TOP512=1`): Single-Kernel Register-Cached Warp-Aggregated Multi-Lane QSA Top-512.
+// Eliminates 4x DRAM score re-reads on 12K-64K context + collapses 32-way SMEM atomics via `__match_any_sync`
+// + vectorized float4 loads + coalesced int4 burst stores (credit: ALDRISE V8.2 @robertjala & @Blackwellboy, Apache-2.0).
+namespace thor_sel64_v21 {
+
+using thor_sel64::B0;
+using thor_sel64::Digit;
+using thor_sel64::FULL;
+__device__ __forceinline__ uint32_t key_of(float v) {
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+constexpr uint32_t ZERO_KEY = 0x80000000u;
+
+__device__ __forceinline__ void warp_hist_add(int* hist, uint32_t bin, bool active, int lane) {
+    const unsigned am = __ballot_sync(FULL, active);
+    if (!am) return;
+    if (active) {
+        const unsigned peers = __match_any_sync(am, bin);
+        if (lane == (__ffs(static_cast<int>(peers)) - 1)) {
+            atomicAdd(&hist[bin], __popc(peers));
+        }
+    }
+}
+
+template <int THREADS, int BINS>
+__device__ __forceinline__ void clear_hist(int* hist) {
+    constexpr int N4 = BINS / 4;
+    for (int i = threadIdx.x; i < N4; i += THREADS) {
+        *reinterpret_cast<int4*>(hist + 4 * i) = make_int4(0, 0, 0, 0);
+    }
+}
+
+template <int KPT>
+__device__ __forceinline__ bool load_tile_f4(uint32_t (&key)[KPT], const float* __restrict__ row, int base,
+                                             int complete, int lane, bool aligned16) {
+    static_assert((KPT & 3) == 0, "KPT must be multiple of 4");
+    uint32_t sign_and = 0x80000000u;
+#pragma unroll
+    for (int i4 = 0; i4 < KPT / 4; ++i4) {
+        const int b0 = base + 128 * i4 + 4 * lane;
+        if (aligned16 && b0 + 3 < complete) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(row + b0));
+            const uint32_t k0 = key_of(v.x), k1 = key_of(v.y), k2 = key_of(v.z), k3 = key_of(v.w);
+            key[4 * i4 + 0] = k0;
+            key[4 * i4 + 1] = k1;
+            key[4 * i4 + 2] = k2;
+            key[4 * i4 + 3] = k3;
+            sign_and &= (k0 & k1 & k2 & k3);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int b = b0 + j;
+                if (b < complete) {
+                    const uint32_t k = key_of(__ldg(row + b));
+                    key[4 * i4 + j] = k;
+                    sign_and &= k;
+                } else {
+                    key[4 * i4 + j] = 0u;
+                }
+            }
+        }
+    }
+    return (sign_and & 0x80000000u) == 0u;
+}
+
+template <int THREADS, int BINS>
+__device__ __forceinline__ void find(const int* hist, int* wsum, int* found, int need, int w, int lane) {
+    constexpr int NW = THREADS / 32, BPT = BINS >= THREADS ? BINS / THREADS : 1;
+    const int t = static_cast<int>(threadIdx.x);
+    const bool has = t * BPT < BINS;
+    int s = 0;
+    if (has) {
+#pragma unroll
+        for (int j = 0; j < BPT; ++j) s += hist[t * BPT + j];
+    }
+    int x = s;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_down_sync(FULL, x, o);
+        if (lane + o < 32) x += y;
+    }
+    if (lane == 0) wsum[w] = x;
+    __syncthreads();
+    int after = 0;
+#pragma unroll 1
+    for (int v = w + 1; v < NW; ++v) after += wsum[v];
+    const int incl = x + after, excl = incl - s;
+    if (has && excl < need && need <= incl) {
+        int run = excl;
+        for (int j = BPT - 1; j >= 0; --j) {
+            const int c = hist[t * BPT + j];
+            if (run + c >= need) {
+                found[0] = t * BPT + j;
+                found[1] = need - run;
+                found[3] = c;
+                break;
+            }
+            run += c;
+        }
+    }
+    __syncthreads();
+}
+
+template <int P, int THREADS, int KPT>
+__device__ __forceinline__ void step_generic(int* hist, int* wsum, int* found, uint32_t (&key)[KPT],
+                                             const float* row, int complete, int tiles, uint32_t& prefix, int& need,
+                                             int w, int lane, bool aligned16) {
+    using D = Digit<P>;
+    constexpr int TILE = THREADS * KPT, BINS = 1 << D::BITS, SH = D::SHIFT, MASK = BINS - 1, HI = SH + D::BITS;
+    constexpr int ZERO_BIN = (ZERO_KEY >> SH) & MASK;
+    clear_hist<THREADS, BINS>(hist);
+    __syncthreads();
+    int zc = 0;
+    for (int t = 0; t < tiles; ++t) {
+        const int base = t * TILE + w * 32 * KPT;
+        if (tiles > 1) (void)load_tile_f4<KPT>(key, row, base, complete, lane, aligned16);
+#pragma unroll
+        for (int i4 = 0; i4 < KPT / 4; ++i4) {
+            const int b0 = base + 128 * i4 + 4 * lane;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool ok = (b0 + j) < complete;
+                const uint32_t k = key[4 * i4 + j];
+                bool emit = false;
+                uint32_t bin = 0u;
+                if (ok) {
+                    if constexpr (P == 0) {
+                        if (k == ZERO_KEY) ++zc;
+                        else { emit = true; bin = (k >> SH) & MASK; }
+                    } else if ((k >> HI) == (prefix >> HI)) {
+                        if (k == ZERO_KEY) ++zc;
+                        else { emit = true; bin = (k >> SH) & MASK; }
+                    }
+                }
+                warp_hist_add(hist, bin, emit, lane);
+            }
+        }
+    }
+    if (__any_sync(FULL, zc != 0)) {
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) zc += __shfl_xor_sync(FULL, zc, o);
+        if (lane == 0) atomicAdd(&hist[ZERO_BIN], zc);
+    }
+    __syncthreads();
+    find<THREADS, BINS>(hist, wsum, found, need, w, lane);
+    prefix |= static_cast<uint32_t>(found[0]) << SH;
+    need = found[1];
+}
+
+template <int THREADS, int KPT>
+__device__ __forceinline__ void select_lanes64_v21_impl(const float* __restrict__ sc,
+                                                        const thor_attn64::LaneMeta* __restrict__ META,
+                                                        const int* __restrict__ RLANE, int* __restrict__ ids,
+                                                        int* __restrict__ nkr, int* __restrict__ spr, int nb, int idw,
+                                                        int top, int ratio) {
+    constexpr int NW = THREADS / 32, SEG = 32 * KPT, TILE = THREADS * KPT;
+    __shared__ int hist[1 << B0];
+    __shared__ int wsum[NW], wa[NW], we[NW];
+    __shared__ int found[6];
+
+    const int r = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x) & 31,
+              w = static_cast<int>(threadIdx.x) >> 5;
+    const int l = __ldg(RLANE + r);
+    const int end = META[l].shift + r + 1;
+    const int complete = end / ratio;
+    if (complete <= top) {
+        if (threadIdx.x == 0) {
+            nkr[r] = end;
+            spr[r] = 0;
+        }
+        return;
+    }
+
+    const float* const row = sc + static_cast<long long>(r) * nb;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+    const int tiles = (complete + TILE - 1) / TILE;
+    if (threadIdx.x == 0) found[4] = 0;
+
+    uint32_t key[KPT];
+    if (tiles == 1) {
+        const bool any_neg = load_tile_f4<KPT>(key, row, w * SEG, complete, lane, aligned16);
+        clear_hist<THREADS, (1 << B0)>(hist);
+        if (__any_sync(FULL, any_neg)) {
+            if (lane == 0) atomicOr(&found[4], 1);
+        }
+    }
+    __syncthreads();
+
+    uint32_t cut = 0u;
+    int need = top;
+    const bool all_nonneg = (tiles == 1) && (found[4] == 0);
+
+    if (all_nonneg) {
+        int zc = 0;
+#pragma unroll
+        for (int i = 0; i < KPT; ++i) {
+            const uint32_t k = key[i];
+            if (k == ZERO_KEY) ++zc;
+            warp_hist_add(hist, (k >> 20) & 0x7FFu, k > ZERO_KEY, lane);
+        }
+        if (__any_sync(FULL, zc != 0)) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) zc += __shfl_xor_sync(FULL, zc, o);
+            if (lane == 0) atomicAdd(&hist[0], zc);
+        }
+        __syncthreads();
+        find<THREADS, (1 << B0)>(hist, wsum, found, need, w, lane);
+        cut = ZERO_KEY | (static_cast<uint32_t>(found[0]) << 20);
+        need = found[1];
+        const int cand0 = found[3];
+
+        if (cut == ZERO_KEY) {
+            // exact +0.0f tie boundary
+        } else if (cand0 == 1) {
+            uint32_t hit = 0u;
+            const uint32_t p0 = cut >> 20;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) if ((key[i] >> 20) == p0) hit = key[i];
+            if (__any_sync(FULL, hit != 0u)) {
+                const uint32_t wh = __reduce_max_sync(FULL, hit);
+                if (lane == 0) found[5] = static_cast<int>(wh);
+            }
+            __syncthreads();
+            cut = static_cast<uint32_t>(found[5]);
+            need = 1;
+        } else if (cand0 == need) {
+            if (threadIdx.x == 0) found[5] = static_cast<int>(0xFFFFFFFFu);
+            __syncthreads();
+            uint32_t mn = 0xFFFFFFFFu;
+            const uint32_t p0 = cut >> 20;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) if ((key[i] >> 20) == p0 && key[i] < mn) mn = key[i];
+            if (__any_sync(FULL, mn != 0xFFFFFFFFu)) {
+                const uint32_t wm = __reduce_min_sync(FULL, mn);
+                if (lane == 0) atomicMin(reinterpret_cast<unsigned*>(&found[5]), wm);
+            }
+            __syncthreads();
+            cut = static_cast<uint32_t>(found[5]);
+            need = cand0;
+        } else {
+            clear_hist<THREADS, 1024>(hist);
+            __syncthreads();
+            const uint32_t p0 = cut >> 20;
+            bool has_cand = false;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) {
+                const uint32_t k = key[i];
+                const bool m = ((k >> 20) == p0);
+                if (m) has_cand = true;
+                warp_hist_add(hist, (k >> 10) & 0x3FFu, m, lane);
+            }
+            __syncthreads();
+            find<THREADS, 1024>(hist, wsum, found, need, w, lane);
+            cut |= static_cast<uint32_t>(found[0]) << 10;
+            need = found[1];
+            const int cand1 = found[3];
+
+            if (cand1 == 1) {
+                uint32_t hit = 0u;
+                const uint32_t p1 = cut >> 10;
+                if (has_cand) {
+#pragma unroll
+                    for (int i = 0; i < KPT; ++i) if ((key[i] >> 10) == p1) hit = key[i];
+                }
+                if (__any_sync(FULL, hit != 0u)) {
+                    const uint32_t wh = __reduce_max_sync(FULL, hit);
+                    if (lane == 0) found[5] = static_cast<int>(wh);
+                }
+                __syncthreads();
+                cut = static_cast<uint32_t>(found[5]);
+                need = 1;
+            } else if (cand1 == need) {
+                if (threadIdx.x == 0) found[5] = static_cast<int>(0xFFFFFFFFu);
+                __syncthreads();
+                uint32_t mn = 0xFFFFFFFFu;
+                const uint32_t p1 = cut >> 10;
+                if (has_cand) {
+#pragma unroll
+                    for (int i = 0; i < KPT; ++i) if ((key[i] >> 10) == p1 && key[i] < mn) mn = key[i];
+                }
+                if (__any_sync(FULL, mn != 0xFFFFFFFFu)) {
+                    const uint32_t wm = __reduce_min_sync(FULL, mn);
+                    if (lane == 0) atomicMin(reinterpret_cast<unsigned*>(&found[5]), wm);
+                }
+                __syncthreads();
+                cut = static_cast<uint32_t>(found[5]);
+                need = cand1;
+            } else {
+                clear_hist<THREADS, 1024>(hist);
+                __syncthreads();
+                const uint32_t p1 = cut >> 10;
+                if (__any_sync(FULL, has_cand)) {
+#pragma unroll
+                    for (int i = 0; i < KPT; ++i) {
+                        const uint32_t k = key[i];
+                        warp_hist_add(hist, k & 0x3FFu, (k >> 10) == p1, lane);
+                    }
+                }
+                __syncthreads();
+                find<THREADS, 1024>(hist, wsum, found, need, w, lane);
+                cut |= static_cast<uint32_t>(found[0]);
+                need = found[1];
+            }
+        }
+    } else {
+        uint32_t prefix = 0u;
+        step_generic<0, THREADS, KPT>(hist, wsum, found, key, row, complete, tiles, prefix, need, w, lane, aligned16);
+        step_generic<1, THREADS, KPT>(hist, wsum, found, key, row, complete, tiles, prefix, need, w, lane, aligned16);
+        step_generic<2, THREADS, KPT>(hist, wsum, found, key, row, complete, tiles, prefix, need, w, lane, aligned16);
+        cut = prefix;
+    }
+
+    const bool stage_smem = (top <= (1 << B0));
+    int* const out = ids + static_cast<long long>(r) * idw;
+    int eq_carry = 0, placed = 0;
+    for (int t = 0; t < tiles && placed < top; ++t) {
+        const int base = t * TILE + w * SEG;
+        if (tiles > 1) (void)load_tile_f4<KPT>(key, row, base, complete, lane, aligned16);
+        int na = 0, ne = 0;
+        uint32_t ab_bits = 0u, eq_bits = 0u;
+#pragma unroll
+        for (int i4 = 0; i4 < KPT / 4; ++i4) {
+            const int b0 = base + 128 * i4 + 4 * lane;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = 4 * i4 + j;
+                const uint32_t k = key[idx];
+                const bool ok = all_nonneg ? true : ((b0 + j) < complete);
+                if (ok && k > cut) { ab_bits |= (1u << idx); ++na; }
+                else if (ok && k == cut) { eq_bits |= (1u << idx); ++ne; }
+            }
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            na += __shfl_xor_sync(FULL, na, o);
+            ne += __shfl_xor_sync(FULL, ne, o);
+        }
+        if (lane == 0) { wa[w] = na; we[w] = ne; }
+        __syncthreads();
+        int eq_tile = 0, chosen_tile = 0, eq_before = 0, at = 0, mine = 0;
+#pragma unroll 1
+        for (int v = 0; v < NW; ++v) {
+            const int e = we[v];
+            const int c = wa[v] + min(max(need - (eq_carry + eq_tile), 0), e);
+            if (v == w) { eq_before = eq_carry + eq_tile; at = placed + chosen_tile; mine = c; }
+            eq_tile += e;
+            chosen_tile += c;
+        }
+        __syncthreads();
+        eq_carry += eq_tile;
+        placed += chosen_tile;
+        if (mine > 0) {
+            int eq_seen = eq_before, pos = at;
+            for (int i4 = 0; i4 < KPT / 4; ++i4) {
+                const uint32_t ab4 = (ab_bits >> (4 * i4)) & 0xFu;
+                const uint32_t eq4 = (eq_bits >> (4 * i4)) & 0xFu;
+                if (__any_sync(FULL, ab4 | eq4)) {
+                    int eq_excl = eq_seen;
+                    if (__any_sync(FULL, eq4)) {
+                        int e_inc = __popc(eq4), e_mine = e_inc;
+#pragma unroll
+                        for (int o = 1; o < 32; o <<= 1) {
+                            const int y = __shfl_up_sync(FULL, e_inc, o);
+                            if (lane >= o) e_inc += y;
+                        }
+                        eq_excl = eq_seen + e_inc - e_mine;
+                        eq_seen += __shfl_sync(FULL, e_inc, 31);
+                    }
+                    uint32_t ch4 = 0u;
+                    int eq_r = eq_excl;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const bool ab = (ab4 >> j) & 1u;
+                        const bool eq = (eq4 >> j) & 1u;
+                        if (eq) ++eq_r;
+                        if (ab || (eq && eq_r <= need)) ch4 |= (1u << j);
+                    }
+                    int c_inc = __popc(ch4), c_mine = c_inc;
+#pragma unroll
+                    for (int o = 1; o < 32; o <<= 1) {
+                        const int y = __shfl_up_sync(FULL, c_inc, o);
+                        if (lane >= o) c_inc += y;
+                    }
+                    int p = pos + c_inc - c_mine;
+                    pos += __shfl_sync(FULL, c_inc, 31);
+                    if (ch4 != 0u) {
+                        const int b0 = base + 128 * i4 + 4 * lane;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            if ((ch4 >> j) & 1u) {
+                                if (stage_smem) hist[p] = b0 + j;
+                                else for (int k = 0; k < ratio; ++k) out[p * ratio + k] = (b0 + j) * ratio + k;
+                                ++p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (stage_smem) {
+        __syncthreads();
+        if (ratio == 4 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
+            for (int p = threadIdx.x; p < top; p += THREADS) {
+                const int b4 = hist[p] * 4;
+                *reinterpret_cast<int4*>(out + 4 * p) = make_int4(b4, b4 + 1, b4 + 2, b4 + 3);
+            }
+        } else {
+            for (int p = threadIdx.x; p < top; p += THREADS) {
+                const int b = hist[p];
+                for (int k = 0; k < ratio; ++k) out[p * ratio + k] = b * ratio + k;
+            }
+        }
+    }
+
+    const int tail = end - ratio * complete;
+    if (threadIdx.x < tail) out[top * ratio + threadIdx.x] = ratio * complete + threadIdx.x;
+    if (threadIdx.x == 0) {
+        nkr[r] = top * ratio + tail;
+        spr[r] = 1;
+    }
+}
+
+}  // namespace thor_sel64_v21
+
+extern "C" __global__ void __launch_bounds__(256, 4)
+    tf_thor_qsa_select_lanes64_v21(const float* __restrict__ sc, const thor_attn64::LaneMeta* __restrict__ META,
+                                   const int* __restrict__ RLANE, int* __restrict__ ids, int* __restrict__ nkr,
+                                   int* __restrict__ spr, int nb, int idw, int top, int ratio) {
+    thor_sel64_v21::select_lanes64_v21_impl<256, 16>(sc, META, RLANE, ids, nkr, spr, nb, idw, top, ratio);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1)
+    tf_thor_qsa_select_lanes64_v21_64k(const float* __restrict__ sc, const thor_attn64::LaneMeta* __restrict__ META,
+                                       const int* __restrict__ RLANE, int* __restrict__ ids, int* __restrict__ nkr,
+                                       int* __restrict__ spr, int nb, int idw, int top, int ratio) {
+    thor_sel64_v21::select_lanes64_v21_impl<512, 32>(sc, META, RLANE, ids, nkr, spr, nb, idw, top, ratio);
 }
 
 // 5. 64-lane mixed contiguous + paged NVFP4 split-KV attention chunks (Grid: (R, HK, chunks), Block: 128).

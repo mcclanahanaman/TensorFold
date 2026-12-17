@@ -144,6 +144,30 @@ pub const Thor = struct {
     v18_s2_discard: bool = true,
     /// V18 S2 L2-hot `evict_last` Y_sum handoff mode (`TF_THOR_V18_MOE_S2_L2HOT_LAST`: 0=off, 1=last band, 2=all).
     v18_s2_l2hot_mode: u8 = 0,
+    /// V20 Wave-2 opt-in MoE UP mode (`TF_THOR_V20_MOE_UP`: 0=off/Wave-1 v17, 1=v20 bar_ticks, 2=v20 nobt).
+    v20_moe_up_mode: u8 = 0,
+    /// V20 Wave-2 opt-in smart auto-CG for S2 DET (`TF_THOR_V20_MOE_S2_AUTO_CG`: 0=off, 1|8=CG=8 for 12288<n<=24576, 6=CG=6 for 12288<n<=16384).
+    v20_s2_auto_cg: u8 = 0,
+    /// V20 Wave-2 opt-in 32K bands=2 lossless FP32 S2 DET (`TF_THOR_V20_MOE_S2_BANDS2`: 0=off, 1=CG=6 bands=2 24MiB, 2=CG=8 bands=2 16MiB).
+    v20_s2_bands2: u8 = 0,
+    /// V20 Wave-2 opt-in MoE S2 DOWN+Fold kernels (`TF_THOR_V20_MOE_S2_OPT`: 0=off/Wave-1 v18, 1=v20 bar_ticks+act_pin+fold_v20, 2=v20 nobt+act_pin+fold_v20).
+    v20_s2_opt_mode: u8 = 0,
+    /// V20 Wave-2 opt-in S2 act_sf/act_q L2 pin budget (`TF_THOR_V20_MOE_S2_ACT_PIN_MB`: 0=auto 26MiB-tile, -1|off=disabled, 1..16=explicit MiB).
+    v20_s2_act_pin_mb: i32 = 0,
+    /// V20 Wave-2 opt-in standalone 128-bit vectorized fold (`TF_THOR_V20_MOE_FOLD_OPT=1`, auto-on when S2_OPT>0).
+    v20_fold_opt: bool = false,
+    /// V21 Strike 3B opt-in ALDRISE V8.2-inspired Ordered Fixed-Pair 4-Rank BF16 S2 reduction + Shared-Gate Fold
+    /// (`TF_THOR_V21_MOE_ORDERED_PF`: 0=off, 1|2=ordered 4-pair BF16 deterministic S2 + fold).
+    v21_ordered_pf: u8 = 0,
+    /// Optional explicit bands override for `TF_THOR_V21_MOE_ORDERED_PF` (`TF_THOR_V21_MOE_ORDERED_BANDS`, 0=auto).
+    v21_ordered_bands: usize = 0,
+    /// Optional explicit CG override for `TF_THOR_V21_MOE_ORDERED_PF` (`TF_THOR_V21_MOE_ORDERED_CG`, 0=auto).
+    v21_ordered_cg: usize = 0,
+    /// V21 Strike 3C opt-in ALDRISE V8.2-inspired Singleton Expert native warp-dot matvec for decode/verify
+    /// (`TF_THOR_V21_MOE_SINGLETON`: 0=off, 1=all 1<=M<=32, 2=verify-only 2<=M<=32).
+    v21_singleton_mode: u8 = 0,
+    singleton_v21: ?SingletonV21 = null,
+    singleton_buf: ?memory.DeviceBuffer = null,
 
     pub const Exp = struct { up: Function, down: Function, down16: Function };
     pub const B36 = struct { up: Function, down: Function, down16: Function };
@@ -190,6 +214,13 @@ pub const Thor = struct {
         down_v18_det_v4f16: ?Function = null,
         fold_v18_det_v4f32: ?Function = null,
         fold_v18_det_v4f16: ?Function = null,
+        up_v20: ?Function = null,
+        up_v20_nobt: ?Function = null,
+        down_v20_det_v4f32: ?Function = null,
+        down_v20_det_v4f32_nobt: ?Function = null,
+        fold_v20_det_v4f32: ?Function = null,
+        down_v21_ordered_pf2: ?Function = null,
+        fold_v21_ordered_pf2: ?Function = null,
     };
     pub const NativeDecode = struct {
         up16: Function,
@@ -201,6 +232,12 @@ pub const Thor = struct {
         up64: Function,
         down64: Function,
         down64_16: Function,
+    };
+    pub const SingletonV21 = struct {
+        split: Function,
+        up: Function,
+        down: Function,
+        down16: Function,
     };
     const cu_stream_attr_access_policy_window: c_int = 1;
     const cu_access_property_normal: c_int = 0;
@@ -310,6 +347,7 @@ pub const Thor = struct {
         v18_l2hot_mode: u8 = 0,
         ext_hash0: u64 = 0,
         ext_hash1: u64 = 0,
+        v20_flags: u32 = 0,
     };
 
     pub const V18DetMode = enum(u8) {
@@ -506,6 +544,19 @@ pub const Thor = struct {
     pub const v18_moe_s2_graph_env = "TF_THOR_V18_MOE_S2_GRAPH";
     pub const v18_moe_s2_discard_env = "TF_THOR_V18_MOE_S2_DISCARD";
     pub const v18_moe_s2_l2hot_env = "TF_THOR_V18_MOE_S2_L2HOT_LAST";
+    pub const v20_moe_up_env = "TF_THOR_V20_MOE_UP";
+    pub const v20_moe_s2_auto_cg_env = "TF_THOR_V20_MOE_S2_AUTO_CG";
+    pub const v20_moe_s2_bands2_env = "TF_THOR_V20_MOE_S2_BANDS2";
+    pub const v20_moe_s2_opt_env = "TF_THOR_V20_MOE_S2_OPT";
+    pub const v20_moe_s2_act_pin_mb_env = "TF_THOR_V20_MOE_S2_ACT_PIN_MB";
+    pub const v20_moe_fold_opt_env = "TF_THOR_V20_MOE_FOLD_OPT";
+    pub const v21_moe_ordered_pf_env = "TF_THOR_V21_MOE_ORDERED_PF";
+    pub const v21_moe_ordered_bands_env = "TF_THOR_V21_MOE_ORDERED_BANDS";
+    pub const v21_moe_ordered_cg_env = "TF_THOR_V21_MOE_ORDERED_CG";
+    pub const v21_moe_singleton_env = "TF_THOR_V21_MOE_SINGLETON";
+    pub const v21_singleton_max_items: usize = 512;
+    pub const v21_singleton_tile32_max_items: usize = 270;
+    pub const v21_singleton_buf_bytes: usize = 16 * 1024;
     pub const v18_s2_default_tile_mb: usize = 24;
     pub const v13_l2_pin_bytes: usize = 24 << 20; // 24 MiB persisting L2 window for X_q during UP-v13
     pub const v16_default_up_l2_pin_bytes: usize = 16 << 20; // 16 MiB X_q pin leaving 16 MiB normal L2 for 11.25 MiB W_up + 4 MiB XSF
@@ -1135,6 +1186,169 @@ pub const Thor = struct {
         };
     }
 
+    pub fn v20MoeUpModeFrom(v: ?[]const u8) u8 {
+        const s = v orelse return 0;
+        if (std.mem.eql(u8, s, "2") or std.ascii.eqlIgnoreCase(s, "nobt")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+        return 0;
+    }
+
+    pub fn v20S2AutoCgFrom(v: ?[]const u8) u8 {
+        const s = v orelse return 0;
+        if (std.mem.eql(u8, s, "6")) return 6;
+        if (std.mem.eql(u8, s, "8") or std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 8;
+        return 0;
+    }
+
+    pub fn v21OrderedPfModeFrom(v: ?[]const u8) u8 {
+        const s = v orelse return 0;
+        if (std.mem.eql(u8, s, "2") or std.ascii.eqlIgnoreCase(s, "pf2")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 2;
+        return 0;
+    }
+
+    pub fn v21SingletonModeFrom(v: ?[]const u8) u8 {
+        const s = v orelse return 0;
+        if (std.mem.eql(u8, s, "2") or std.ascii.eqlIgnoreCase(s, "verify") or std.ascii.eqlIgnoreCase(s, "verify_only")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+        return 0;
+    }
+
+    /// True iff Strike 3C singleton warp-dot dispatch applies to this `(mode, tile, items, kg)` call.
+    /// - `mode == 1`: covers M=1 (`items <= 12`, zero split/zero nat16 launch) AND verify `2 <= M <= 32`.
+    /// - `mode == 2`: strictly verify `2 <= M <= 32` (`items > 12`), keeping M=1 on `nat16`.
+    pub fn v21SingletonEligible(mode: u8, tile: usize, items: usize, kg: usize) bool {
+        if (mode == 0 or items == 0 or items > v21_singleton_max_items) return false;
+        if (kg == 0 or (kg & 7) != 0 or kg * 64 > 16384) return false;
+        if (mode == 2 and items <= 12) return false;
+        return tile == 16 or (tile == 32 and items <= v21_singleton_tile32_max_items);
+    }
+
+    /// Computes auto-scaled `(bands, num_cgs, tpu, max_band_rows, tile_bytes)` for V21 Strike 3B ALDRISE V8.2-inspired
+    /// Ordered Fixed-Pair 4-Rank BF16 S2 (`elem_bytes = 8`: 4 fixed pairs x 2 B BF16).
+    /// - `n <= 8192` (8K macro-chunks): defaults `CG = 8 (tpu=2, 256 cols)` -> `bands = 1, 16.0 MiB` (`1.00x W_down`!).
+    /// - `n > 16384` with `BANDS2 > 0`: defaults `CG = 16 (tpu=1, 128 cols)` -> `bands = 2, 16.0 MiB` (`2.00x W_down`!).
+    /// - `n > 16384` default: `CG = 8 (tpu=2, 256 cols)` -> `bands = 3, 21.3 MiB` (L2-safe).
+    /// Always strictly bounded by `avail_2nd_half` (0 extra VRAM, 0 OOB) and `tpu <= v18_dn_max_tpu (4)` W-resident.
+    pub fn orderedPfV21Plan(n: usize, dims: usize, tile_mb: usize, req_bands: usize, req_cg: usize, bands2_v20: u8) L2SumPlan {
+        const tiles = @max(@as(usize, 1), dims / 128);
+        const min_cg_wres = (tiles + v18_dn_max_tpu - 1) / v18_dn_max_tpu;
+        const auto_cg: usize = if (n <= 8192) 8 else if (n > 16384 and bands2_v20 > 0) 16 else 8;
+        const eff_cg = if (req_cg > 0) req_cg else auto_cg;
+        const cg_clamped = @max(min_cg_wres, @min(tiles, eff_cg));
+        const tpu: usize = @max(@as(usize, 1), @min(v18_dn_max_tpu, (tiles + cg_clamped - 1) / cg_clamped));
+        const num_cgs = (tiles + tpu - 1) / tpu;
+        const cg_cols = tpu * 128;
+        const row_bytes = cg_cols * 8; // 4 fixed rank pairs x 2 B BF16
+        const explicit_pair = req_bands > 0 and req_cg > 0;
+        const cap_mb: usize = if (explicit_pair) @max(@as(usize, 32), tile_mb) else @max(@as(usize, 8), @min(@as(usize, 32), tile_mb));
+        const l2_cap: usize = cap_mb << 20;
+        const avail_2nd_half: usize = if (n == 0) l2_cap else (n * dims * 4) -| align256(n * dims * 2);
+        const scratch_cap = @min(l2_cap, avail_2nd_half);
+        const cap_bytes: usize = @max(row_bytes, scratch_cap);
+        const max_rows_l2 = @max(@as(usize, 1), cap_bytes / row_bytes);
+        const min_bands_l2 = if (n == 0) @as(usize, 1) else (n + max_rows_l2 - 1) / max_rows_l2;
+        const base_bands = @max(@as(usize, 1), @max(req_bands, min_bands_l2));
+        const bands = if (n == 0) @as(usize, 1) else @min(@as(usize, 16), @min(n, base_bands));
+        const max_band_rows = if (n == 0) @as(usize, 0) else (n + bands - 1) / bands;
+        const tile_bytes = max_band_rows * row_bytes;
+        return .{
+            .bands = bands,
+            .num_cgs = num_cgs,
+            .tpu = tpu,
+            .cg_cols = cg_cols,
+            .max_band_rows = max_band_rows,
+            .tile_bytes = tile_bytes,
+            .fits_l2 = tile_bytes <= l2_cap,
+        };
+    }
+
+    pub fn v20S2Bands2From(v: ?[]const u8) u8 {
+        const s = v orelse return 0;
+        if (std.mem.eql(u8, s, "2") or std.mem.eql(u8, s, "8")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "6") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+        return 0;
+    }
+
+    pub fn v20S2OptModeFrom(v: ?[]const u8) u8 {
+        const s = v orelse return 0;
+        if (std.mem.eql(u8, s, "2") or std.ascii.eqlIgnoreCase(s, "nobt")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+        return 0;
+    }
+
+    pub fn v20S2ActPinMbFrom(v: ?[]const u8) i32 {
+        const s = v orelse return 0;
+        if (std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false") or std.mem.eql(u8, s, "-1")) return -1;
+        const parsed = std.fmt.parseInt(i32, s, 10) catch return 0;
+        if (parsed < 0) return -1;
+        return @min(@as(i32, 16), parsed);
+    }
+
+    /// Resolves effective column-group count for V20 opt-in smart auto-CG and 32K bands=2 lossless FP32 plans.
+    /// Strict Step-0 invariant: when `auto_cg == 0 and bands2 == 0`, returns `req_cg` unchanged.
+    pub fn v20EffectiveCg(n: usize, dims: usize, mode: V18DetMode, tile_mb: usize, req_cg: usize, auto_cg: u8, bands2: u8) usize {
+        if (req_cg > 0 or mode != .v4f32) return req_cg;
+        const base = s2DetV18Plan(n, dims, mode, tile_mb, 0, 0);
+        // 1. High-row solo chunk (e.g. 32K where default CG=4 needs bands>=3): opt-in bands=2 via CG=6 (24 MiB) or CG=8 (16 MiB).
+        if (bands2 > 0 and base.bands >= 3) {
+            const want_cg: usize = if (bands2 == 2) 8 else 6;
+            const cand = s2DetV18Plan(n, dims, mode, tile_mb, 0, want_cg);
+            if (cand.bands <= 2 and cand.fits_l2) return want_cg;
+        }
+        // 2. Mid-row chunks (e.g. 16K where CG=4 needs bands=2, while CG=6/CG=8 fits in bands=1):
+        if (auto_cg > 0 and base.bands == 2) {
+            if (auto_cg == 6) {
+                const c6 = s2DetV18Plan(n, dims, mode, tile_mb, 0, 6);
+                if (c6.bands == 1 and c6.fits_l2) return 6;
+            }
+            const c8 = s2DetV18Plan(n, dims, mode, tile_mb, 0, 8);
+            if (c8.bands == 1 and c8.fits_l2) return 8;
+        }
+        return req_cg;
+    }
+
+    /// Computes `(pin_act_sf | (pin_experts << 1))` for V20 L2-budgeted `act_sf` + partial `act_q` `evict_last` pinning.
+    /// Keeps `tile_bytes + pinned_act <= 26 MiB` (6 MiB safety margin below Thor's 32 MiB L2 so scratch never spills).
+    pub fn v20ActPinFlags(
+        band_rows: usize,
+        slots: usize,
+        width: usize,
+        num_experts: usize,
+        tile_bytes: usize,
+        num_cgs: usize,
+        cg_outer: bool,
+        req_pin_mb: i32,
+    ) i32 {
+        if (req_pin_mb < 0 or cg_outer or num_cgs <= 1 or band_rows == 0 or slots == 0 or width == 0 or num_experts == 0) return 0;
+        const l2_safe_cap: usize = 26 << 20;
+        const budget_bytes: usize = if (req_pin_mb > 0)
+            @as(usize, @intCast(req_pin_mb)) << 20
+        else if (tile_bytes < l2_safe_cap)
+            (l2_safe_cap - tile_bytes)
+        else
+            0;
+        if (budget_bytes == 0) return 0;
+        // Routed pairs per band (exclude shared slot if slots > 8, e.g. 9 -> 8 routed).
+        const routed_slots: usize = if (slots > 8) 8 else slots;
+        const band_pairs = band_rows * routed_slots;
+        const sf_bytes = band_pairs * (width / 16);
+        const q_bytes = band_pairs * (width / 2);
+        var rem = budget_bytes;
+        var pin_sf: i32 = 0;
+        if (sf_bytes > 0 and sf_bytes <= rem) {
+            pin_sf = 1;
+            rem -= sf_bytes;
+        } else if (req_pin_mb == 0) {
+            return 0;
+        }
+        var pin_e: usize = 0;
+        if (q_bytes > 0 and rem > 0) {
+            pin_e = @min(num_experts, @min(@as(usize, 1023), (rem * num_experts) / q_bytes));
+        }
+        return pin_sf | (@as(i32, @intCast(pin_e)) << 1);
+    }
+
     pub fn moeV13Wanted() bool {
         const spec = if (std.c.getenv(v13_moe2cta_env)) |v| std.mem.span(v) else null;
         if (spec != null) return moeV13WantedFor(spec, null);
@@ -1375,6 +1589,16 @@ pub const Thor = struct {
                                         t.v18_s2_graph = v162L2SumGraphWantedFor(if (std.c.getenv(v18_moe_s2_graph_env)) |lx| std.mem.span(lx) else null);
                                         t.v18_s2_discard = v162L2SumGraphWantedFor(if (std.c.getenv(v18_moe_s2_discard_env)) |lx| std.mem.span(lx) else null);
                                         t.v18_s2_l2hot_mode = v18S2L2HotModeFrom(if (std.c.getenv(v18_moe_s2_l2hot_env)) |lx| std.mem.span(lx) else null);
+                                        t.v20_moe_up_mode = v20MoeUpModeFrom(if (std.c.getenv(v20_moe_up_env)) |lx| std.mem.span(lx) else null);
+                                        t.v20_s2_auto_cg = v20S2AutoCgFrom(if (std.c.getenv(v20_moe_s2_auto_cg_env)) |lx| std.mem.span(lx) else null);
+                                        t.v20_s2_bands2 = v20S2Bands2From(if (std.c.getenv(v20_moe_s2_bands2_env)) |lx| std.mem.span(lx) else null);
+                                        t.v20_s2_opt_mode = v20S2OptModeFrom(if (std.c.getenv(v20_moe_s2_opt_env)) |lx| std.mem.span(lx) else null);
+                                        t.v20_s2_act_pin_mb = v20S2ActPinMbFrom(if (std.c.getenv(v20_moe_s2_act_pin_mb_env)) |lx| std.mem.span(lx) else null);
+                                        t.v20_fold_opt = moeV151OptInFor(if (std.c.getenv(v20_moe_fold_opt_env)) |lx| std.mem.span(lx) else null);
+                                        t.v21_ordered_pf = v21OrderedPfModeFrom(if (std.c.getenv(v21_moe_ordered_pf_env)) |lx| std.mem.span(lx) else null);
+                                        t.v21_ordered_bands = v17L2MoeBandsFrom(if (std.c.getenv(v21_moe_ordered_bands_env)) |lx| std.mem.span(lx) else null);
+                                        t.v21_ordered_cg = v17L2MoeCgFrom(if (std.c.getenv(v21_moe_ordered_cg_env)) |lx| std.mem.span(lx) else null);
+                                        t.v21_singleton_mode = v21SingletonModeFrom(if (std.c.getenv(v21_moe_singleton_env)) |lx| std.mem.span(lx) else null);
                                         if (moeV13Wanted()) {
                                             if (t.mod.function("tf_thor_up_w4a4_v13")) |up13| {
                                                 if (t.mod.function("tf_thor_down_w4a4_y16_v13")) |dy16_13| {
@@ -1450,6 +1674,33 @@ pub const Thor = struct {
                                                     } else |_| {}
                                                     const f18_v4f32: ?Function = t.mod.function("tf_thor_fold_v18_det_v4f32") catch null;
                                                     const f18_v4f16: ?Function = t.mod.function("tf_thor_fold_v18_det_v4f16") catch null;
+                                                    var up20: ?Function = null;
+                                                    if (t.mod.function("tf_thor_up_w4a4_v20")) |f| {
+                                                        try f.allowDynamicShared(w4_up16_smem);
+                                                        up20 = f;
+                                                    } else |_| {}
+                                                    var up20_nobt: ?Function = null;
+                                                    if (t.mod.function("tf_thor_up_w4a4_v20_nobt")) |f| {
+                                                        try f.allowDynamicShared(w4_up16_smem);
+                                                        up20_nobt = f;
+                                                    } else |_| {}
+                                                    var d20_v4f32: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_v20_det_v4f32")) |f| {
+                                                        try f.allowDynamicShared(w4_dn18_smem);
+                                                        d20_v4f32 = f;
+                                                    } else |_| {}
+                                                    var d20_v4f32_nobt: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_v20_det_v4f32_nobt")) |f| {
+                                                        try f.allowDynamicShared(w4_dn18_smem);
+                                                        d20_v4f32_nobt = f;
+                                                    } else |_| {}
+                                                    const f20_v4f32: ?Function = t.mod.function("tf_thor_fold_v20_det_v4f32") catch null;
+                                                    var d21_ord_pf2: ?Function = null;
+                                                    if (t.mod.function("tf_thor_down_w4a4_v21_ordered_pf2")) |f| {
+                                                        try f.allowDynamicShared(w4_dn18_smem);
+                                                        d21_ord_pf2 = f;
+                                                    } else |_| {}
+                                                    const f21_ord_pf2: ?Function = t.mod.function("tf_thor_fold_v21_ordered_pf2") catch null;
                                                     t.w4_v13 = .{
                                                         .up_v13 = up13,
                                                         .down_y16_v13 = dy16_13,
@@ -1475,6 +1726,13 @@ pub const Thor = struct {
                                                         .down_v18_det_v4f16 = d18_v4f16,
                                                         .fold_v18_det_v4f32 = f18_v4f32,
                                                         .fold_v18_det_v4f16 = f18_v4f16,
+                                                        .up_v20 = up20,
+                                                        .up_v20_nobt = up20_nobt,
+                                                        .down_v20_det_v4f32 = d20_v4f32,
+                                                        .down_v20_det_v4f32_nobt = d20_v4f32_nobt,
+                                                        .fold_v20_det_v4f32 = f20_v4f32,
+                                                        .down_v21_ordered_pf2 = d21_ord_pf2,
+                                                        .fold_v21_ordered_pf2 = f21_ord_pf2,
                                                     };
                                                     var lib = d.lib;
                                                     t.stream_set_attr = lib.lookup(StreamSetAttr, "cuStreamSetAttribute");
@@ -1512,6 +1770,22 @@ pub const Thor = struct {
                                                             .down64_16 = n64.down16,
                                                         };
                                                     }
+                                                        if (t.v21_singleton_mode > 0) {
+                                                            if (t.mod.function("tf_thor_v21_split_singleton_items")) |f_sp| {
+                                                                if (t.mod.function("tf_thor_up_singleton_v21")) |f_up| {
+                                                                    if (t.mod.function("tf_thor_down_singleton_v21")) |f_dn| {
+                                                                        if (t.mod.function("tf_thor_down_singleton_16_v21")) |f_dn16| {
+                                                                            t.singleton_v21 = .{
+                                                                                .split = f_sp,
+                                                                                .up = f_up,
+                                                                                .down = f_dn,
+                                                                                .down16 = f_dn16,
+                                                                            };
+                                                                        } else |_| {}
+                                                                    } else |_| {}
+                                                                } else |_| {}
+                                                            } else |_| {}
+                                                        }
                                                 }
                                             }
                                         }
@@ -1550,6 +1824,12 @@ pub const Thor = struct {
                 try ctr.fill8(0, null);
                 t.dyn_ctr = ctr;
             }
+            if (t.singleton_v21 != null) {
+                var sb = try memory.DeviceBuffer.alloc(d, v21_singleton_buf_bytes);
+                errdefer sb.free();
+                try sb.fill8(0, null);
+                t.singleton_buf = sb;
+            }
         }
         return t;
     }
@@ -1585,6 +1865,7 @@ pub const Thor = struct {
         }
         if (t.band_buf) |*b| b.free();
         if (t.dyn_ctr) |*c| c.free();
+        if (t.singleton_buf) |*sb| sb.free();
         t.mod.unload();
     }
 
@@ -1679,6 +1960,16 @@ pub const Thor = struct {
         };
     }
 
+    /// Unified V17/V20 MoE UP kernel selector (returns V20 opt-in kernel when enabled & loaded, else Wave-1 V17).
+    pub fn pickUpV17OrV20Fn(t: *const Thor, v13: W4V13) Function {
+        if (t.v20_moe_up_mode == 1) {
+            if (v13.up_v20) |f| return f;
+        } else if (t.v20_moe_up_mode == 2) {
+            if (v13.up_v20_nobt) |f| return f;
+        }
+        return v13.up_v17.?;
+    }
+
     pub fn hasW4A4S2DetV18(t: *const Thor) bool {
         if (!t.hasW4A4V13()) return false;
         const v13 = t.w4_v13.?;
@@ -1700,8 +1991,9 @@ pub const Thor = struct {
         l2hot_out: bool,
     ) !void {
         const v13 = t.w4_v13 orelse return error.OptionNotBuilt;
+        const use_fold_v20 = desc.mode == .v4f32 and (t.v20_s2_opt_mode > 0 or t.v20_fold_opt) and v13.fold_v20_det_v4f32 != null;
         const fold_k: Function = switch (desc.mode) {
-            .v4f32 => v13.fold_v18_det_v4f32 orelse return error.OptionNotBuilt,
+            .v4f32 => if (use_fold_v20) v13.fold_v20_det_v4f32.? else (v13.fold_v18_det_v4f32 orelse return error.OptionNotBuilt),
             .v4f16 => v13.fold_v18_det_v4f16 orelse return error.OptionNotBuilt,
         };
         const eff_shift: u5 = if (desc.q_shift > 0) desc.q_shift else desc.mode.defaultShift();
@@ -1721,6 +2013,40 @@ pub const Thor = struct {
         fa.add(@as(i32, if (do_discard) 1 else 0));
         fa.add(@as(i32, if (l2hot_out) 1 else 0));
         fa.add(inv_q_scale);
+        const fblocks: u32 = @intCast(@min(@max(@as(usize, 1), (desc.band_rows + 7) / 8), t.sms * 8));
+        try launch_.launch(fold_k, .{
+            .grid = .{ .x = fblocks, .y = 1, .z = 1 },
+            .block = .{ .x = 256, .y = 1, .z = 1 },
+        }, desc.stream, &fa);
+    }
+
+    /// V21 Strike 3B ALDRISE V8.2-inspired Ordered Fixed-Pair 4-Rank BF16 Fold + Shared-Gate Fold launcher.
+    pub fn launchV21OrderedPf2FoldEpoch(
+        t: *const Thor,
+        desc: V18BandReadyDesc,
+        wts: u64,
+        slots: usize,
+        do_zero: bool,
+        do_discard: bool,
+        l2hot_out: bool,
+    ) !void {
+        const v13 = t.w4_v13 orelse return error.OptionNotBuilt;
+        const fold_k = v13.fold_v21_ordered_pf2 orelse return error.OptionNotBuilt;
+        var fa: launch_.Args = .{};
+        fa.add(desc.scratch_ptr);
+        fa.add(desc.out_sum_bf16);
+        fa.add(desc.shared_bf16);
+        fa.add(wts);
+        fa.add(@as(i32, @intCast(slots)));
+        fa.add(@as(i32, @intCast(desc.row_lo)));
+        fa.add(@as(i32, @intCast(desc.band_rows)));
+        fa.add(@as(i32, @intCast(desc.col_lo)));
+        fa.add(@as(i32, @intCast(desc.tile_cols)));
+        fa.add(@as(i32, @intCast(desc.dims)));
+        fa.add(@as(i32, if (do_zero) 1 else 0));
+        fa.add(@as(i32, if (do_discard) 1 else 0));
+        fa.add(@as(i32, if (l2hot_out) 1 else 0));
+        fa.add(@as(f32, 1.0));
         const fblocks: u32 = @intCast(@min(@max(@as(usize, 1), (desc.band_rows + 7) / 8), t.sms * 8));
         try launch_.launch(fold_k, .{
             .grid = .{ .x = fblocks, .y = 1, .z = 1 },
@@ -2047,7 +2373,7 @@ pub const Thor = struct {
                     ua.add(xq_keep_rows);
                 }
                 const ugrid = clusterGridX(units, t.sms);
-                const up_fn = if (use_up17) t.w4_v13.?.up_v17.? else if (use_up16) t.w4_v13.?.up_v16.? else t.w4_v13.?.up_v13;
+                const up_fn = if (use_up17) t.pickUpV17OrV20Fn(t.w4_v13.?) else if (use_up16) t.w4_v13.?.up_v16.? else t.w4_v13.?.up_v13;
                 const up_smem: u32 = if (use_up17 or use_up16) w4_up16_smem else w4_up13_smem;
                 try launch_.launch(up_fn, .{
                     .grid = .{ .x = ugrid, .y = 1, .z = 1 },
@@ -2267,7 +2593,7 @@ pub const Thor = struct {
                     ua.add(xq_keep_rows);
                 }
                 const ugrid = clusterGridX(units, t.sms);
-                const up_fn = if (use_up17) v13.up_v17.? else if (use_up16) v13.up_v16.? else v13.up_v13;
+                const up_fn = if (use_up17) t.pickUpV17OrV20Fn(v13) else if (use_up16) v13.up_v16.? else v13.up_v13;
                 const up_smem: u32 = if (use_up17 or use_up16) w4_up16_smem else w4_up13_smem;
                 try launch_.launch(up_fn, .{
                     .grid = .{ .x = ugrid, .y = 1, .z = 1 },
@@ -2578,7 +2904,7 @@ pub const Thor = struct {
                 }
                 if (use_v15_sum) {
                     const ugrid = clusterGridX(units, t.sms);
-                    const up_fn = if (use_up17) t.w4_v13.?.up_v17.? else if (use_up16) t.w4_v13.?.up_v16.? else t.w4_v13.?.up_v13;
+                    const up_fn = if (use_up17) t.pickUpV17OrV20Fn(t.w4_v13.?) else if (use_up16) t.w4_v13.?.up_v16.? else t.w4_v13.?.up_v13;
                     const up_smem: u32 = if (use_up17 or use_up16) w4_up16_smem else w4_up13_smem;
                     try launch_.launch(up_fn, .{
                         .grid = .{ .x = ugrid, .y = 1, .z = 1 },
@@ -3298,12 +3624,29 @@ pub const Thor = struct {
         const bbuf = t.band_buf orelse return error.OptionNotBuilt;
         const pairs = n * slots;
         const mode = t.v18_s2_mode;
-        const dn_fn: Function = switch (mode) {
+        const use_v21_ordered = (comptime on_tile_ready == null) and bands_override == 0 and
+            t.v21_ordered_pf > 0 and slots <= 9 and
+            v13.down_v21_ordered_pf2 != null and v13.fold_v21_ordered_pf2 != null;
+        const v20_dn_opt: ?Function = if (use_v21_ordered) v13.down_v21_ordered_pf2 else if (mode == .v4f32) switch (t.v20_s2_opt_mode) {
+            1 => v13.down_v20_det_v4f32,
+            2 => v13.down_v20_det_v4f32_nobt,
+            else => null,
+        } else null;
+        const use_v20_dn = v20_dn_opt != null;
+        const dn_fn: Function = if (v20_dn_opt) |f20| f20 else switch (mode) {
             .v4f32 => v13.down_v18_det_v4f32 orelse return error.OptionNotBuilt,
             .v4f16 => v13.down_v18_det_v4f16 orelse return error.OptionNotBuilt,
         };
         const req_b = if (bands_override > 0) bands_override else t.v18_s2_bands;
-        const plan18 = s2DetV18Plan(n, l.dims, mode, t.v18_s2_tile_mb, req_b, t.v18_s2_cg);
+        const eff_req_cg = if (bands_override > 0) t.v18_s2_cg else v20EffectiveCg(n, l.dims, mode, t.v18_s2_tile_mb, t.v18_s2_cg, t.v20_s2_auto_cg, t.v20_s2_bands2);
+        const plan18 = if (use_v21_ordered)
+            orderedPfV21Plan(n, l.dims, t.v18_s2_tile_mb, t.v21_ordered_bands, t.v21_ordered_cg, t.v20_s2_bands2)
+        else
+            s2DetV18Plan(n, l.dims, mode, t.v18_s2_tile_mb, req_b, eff_req_cg);
+        const act_pin_flags: i32 = if (use_v20_dn)
+            v20ActPinFlags(plan18.max_band_rows, slots, l.width, l.experts, plan18.tile_bytes, plan18.num_cgs, t.v18_s2_cg_outer, t.v20_s2_act_pin_mb)
+        else
+            0;
         const band_tile: i32 = t.dn_band_tile;
         const band_offs_ptr = bbuf.ptr;
         const band_items_ptr = bbuf.ptr + 256;
@@ -3328,6 +3671,9 @@ pub const Thor = struct {
                 mode_in: V18DetMode,
                 q_shift_in: u5,
                 q_scale_in: f32,
+                use_v20_dn_in: bool,
+                use_v21_ordered_in: bool,
+                act_pin_in: i32,
                 cg_outer: bool,
                 do_disc: bool,
                 l2hot_mode: u8,
@@ -3422,6 +3768,7 @@ pub const Thor = struct {
                         da.add(act_q_stride);
                         da.add(discard_act);
                         da.add(q_scale_in);
+                        if (use_v20_dn_in) da.add(act_pin_in);
                         try launch_.launch(dn_k, .{
                             .grid = .{ .x = dgrid_in, .y = 1, .z = 1 },
                             .block = .{ .x = w4_dn13_threads, .y = 1, .z = 1 },
@@ -3454,7 +3801,11 @@ pub const Thor = struct {
                     if (!consumed) {
                         const do_zero = ep + 1 < total_epochs;
                         const l2hot_out = (l2hot_mode >= 2) or (l2hot_mode == 1 and b + 1 == plan_p.bands);
-                        try th.launchV18DetFoldEpoch(desc, wts_p, slots_in, do_zero, do_disc, l2hot_out);
+                        if (use_v21_ordered_in) {
+                            try th.launchV21OrderedPf2FoldEpoch(desc, wts_p, slots_in, do_zero, do_disc, l2hot_out);
+                        } else {
+                            try th.launchV18DetFoldEpoch(desc, wts_p, slots_in, do_zero, do_disc, l2hot_out);
+                        }
                     }
                 }
             }
@@ -3495,6 +3846,10 @@ pub const Thor = struct {
                         .v18_l2hot_mode = t.v18_s2_l2hot_mode,
                         .ext_hash0 = ext_hash0,
                         .ext_hash1 = ext_hash1,
+                        .v20_flags = (@as(u32, @intFromBool(use_v21_ordered)) << 28) |
+                            (@as(u32, t.v20_s2_opt_mode) << 24) |
+                            (@as(u32, @intFromBool(t.v20_fold_opt)) << 20) |
+                            (@as(u32, @bitCast(act_pin_flags)) & 0xFFFFF),
                     };
                     if (gcache.map.get(gkey)) |exec| {
                         try exec.launchOn(s);
@@ -3502,7 +3857,7 @@ pub const Thor = struct {
                     }
                     if (gcache.map.count() >= gcache.max_graphs) gcache.clear(s);
                     if (graph_.beginCapture(s, .thread_local)) |_| {
-                        const emit_ok = if (emitBody(t, s, v12, v13, dn_fn, plan18, mode, eff_shift, q_scale, t.v18_s2_cg_outer, t.v18_s2_discard, t.v18_s2_l2hot_mode, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid, ctx)) true else |_| false;
+                        const emit_ok = if (emitBody(t, s, v12, v13, dn_fn, plan18, mode, eff_shift, q_scale, use_v20_dn, use_v21_ordered, act_pin_flags, t.v18_s2_cg_outer, t.v18_s2_discard, t.v18_s2_l2hot_mode, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid, ctx)) true else |_| false;
                         if (graph_.endCapture(s)) |captured| {
                             var g = captured;
                             defer g.deinit();
@@ -3520,7 +3875,7 @@ pub const Thor = struct {
                 }
             };
         }
-        try emitBody(t, s, v12, v13, dn_fn, plan18, mode, eff_shift, q_scale, t.v18_s2_cg_outer, t.v18_s2_discard, t.v18_s2_l2hot_mode, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid, ctx);
+        try emitBody(t, s, v12, v13, dn_fn, plan18, mode, eff_shift, q_scale, use_v20_dn, use_v21_ordered, act_pin_flags, t.v18_s2_cg_outer, t.v18_s2_discard, t.v18_s2_l2hot_mode, p, l, nat, sc, wts, out_sum, shared_bf16, scratch_ptr, band_items_ptr, band_offs_ptr, ctr.ptr, tmx_act, n, slots, items, skip, band_tile, kg, nb, tiles, tpu_i, dgrid, ctx);
     }
 
     pub fn runW4A4Y16V13(t: *const Thor, s: Stream, x_bf16: u64, l: experts.Layer, p: grouped.Plan, moe_act_scratch: u64, out_y: u64, n: usize, slots: usize, items: usize, skip: i32, prequantized: bool) !void {
@@ -3559,7 +3914,7 @@ pub const Thor = struct {
             if (units > 0) {
                 const use_up17 = t.v17_up_v2_on and v13.up_v17 != null;
                 const use_up16 = !use_up17 and t.v16_up_bankfix_on and v13.up_v16 != null;
-                const up_fn = if (use_up17) v13.up_v17.? else if (use_up16) v13.up_v16.? else v13.up_v13;
+                const up_fn = if (use_up17) t.pickUpV17OrV20Fn(v13) else if (use_up16) v13.up_v16.? else v13.up_v13;
                 const up_smem: u32 = if (use_up17 or use_up16) w4_up16_smem else w4_up13_smem;
                 const l2_cap: usize = if (use_up17) (t.v17_up_xq_keep_mb << 20) else if (use_up16) t.v16_up_l2_pin_bytes else v13_l2_pin_bytes;
                 // Scoped persisting L2 pin strictly for X_q[0..l2_cap] (cleared via defer before any cuBLASLt!),
@@ -4462,4 +4817,141 @@ test "V18 deterministic W-res 128-bit S2: default-OFF invariance, SMEM & OOB bou
     try t.expectEqual(@as(?usize, 1), Thor.moeFoldHcBands(3156, 2048, 2048, 2, 0, 1));
     try t.expectEqual(@as(?usize, 4), Thor.moeFoldHcBands(32768, 2048, 512, 4, 0, 3));
     try t.expectEqual(@as(?usize, null), Thor.moeFoldHcBands(32768, 2048, 2048, 2, 6, 1));
+}
+
+
+test "V20 Wave-2 MoE UP/S2/Fold opt-in gating, auto-CG, 32K bands=2 lossless FP32 & L2 act-pin budgets" {
+    const t = std.testing;
+    // Default-OFF strict invariance
+    try t.expectEqual(@as(u8, 0), Thor.v20MoeUpModeFrom(null));
+    try t.expectEqual(@as(u8, 0), Thor.v20MoeUpModeFrom("0"));
+    try t.expectEqual(@as(u8, 1), Thor.v20MoeUpModeFrom("1"));
+    try t.expectEqual(@as(u8, 2), Thor.v20MoeUpModeFrom("2"));
+    try t.expectEqual(@as(u8, 0), Thor.v20S2AutoCgFrom(null));
+    try t.expectEqual(@as(u8, 8), Thor.v20S2AutoCgFrom("1"));
+    try t.expectEqual(@as(u8, 6), Thor.v20S2AutoCgFrom("6"));
+    try t.expectEqual(@as(u8, 0), Thor.v20S2Bands2From(null));
+    try t.expectEqual(@as(u8, 1), Thor.v20S2Bands2From("1"));
+    try t.expectEqual(@as(u8, 2), Thor.v20S2Bands2From("2"));
+    try t.expectEqual(@as(u8, 0), Thor.v20S2OptModeFrom(null));
+    try t.expectEqual(@as(u8, 1), Thor.v20S2OptModeFrom("1"));
+    try t.expectEqual(@as(u8, 2), Thor.v20S2OptModeFrom("nobt"));
+    try t.expectEqual(@as(i32, 0), Thor.v20S2ActPinMbFrom(null));
+    try t.expectEqual(@as(i32, -1), Thor.v20S2ActPinMbFrom("off"));
+    try t.expectEqual(@as(i32, 10), Thor.v20S2ActPinMbFrom("10"));
+
+    // Step-0 invariance: auto_cg=0, bands2=0 preserves req_cg unchanged across all n
+    for ([_]usize{ 4096, 12288, 16384, 32768 }) |rows| {
+        try t.expectEqual(@as(usize, 0), Thor.v20EffectiveCg(rows, 2048, .v4f32, 24, 0, 0, 0));
+    }
+
+    // Smart Auto-CG=1 (CG=8): keeps CG=4 on n<=12288 (already bands=1), promotes n=16384 to CG=8 (bands=1, 16 MiB), keeps CG=4 at 32K
+    try t.expectEqual(@as(usize, 0), Thor.v20EffectiveCg(12288, 2048, .v4f32, 24, 0, 8, 0));
+    try t.expectEqual(@as(usize, 8), Thor.v20EffectiveCg(16384, 2048, .v4f32, 24, 0, 8, 0));
+    try t.expectEqual(@as(usize, 0), Thor.v20EffectiveCg(32768, 2048, .v4f32, 24, 0, 8, 0));
+
+    // Smart Auto-CG=6: promotes n=16384 to CG=6 (tpu=3, bands=1, epochs=6, 24.0 MiB exact, -5.9 GB DRAM/39L!)
+    const cg16_6 = Thor.v20EffectiveCg(16384, 2048, .v4f32, 24, 0, 6, 0);
+    try t.expectEqual(@as(usize, 6), cg16_6);
+    const pl16_6 = Thor.s2DetV18Plan(16384, 2048, .v4f32, 24, 0, cg16_6);
+    try t.expectEqual(@as(usize, 1), pl16_6.bands);
+    try t.expectEqual(@as(usize, 6), pl16_6.num_cgs);
+    try t.expectEqual(@as(usize, 3), pl16_6.tpu);
+    try t.expectEqual(@as(usize, 24 << 20), pl16_6.tile_bytes);
+    try t.expect(pl16_6.fits_l2);
+
+    // 32K BANDS2=1 (CG=6, bands=2, 24 MiB lossless FP32) and BANDS2=2 (CG=8, bands=2, 16 MiB lossless FP32)
+    const cg32_b2_1 = Thor.v20EffectiveCg(32768, 2048, .v4f32, 24, 0, 0, 1);
+    try t.expectEqual(@as(usize, 6), cg32_b2_1);
+    const pl32_b2_1 = Thor.s2DetV18Plan(32768, 2048, .v4f32, 24, 0, cg32_b2_1);
+    try t.expectEqual(@as(usize, 2), pl32_b2_1.bands);
+    try t.expectEqual(@as(usize, 6), pl32_b2_1.num_cgs);
+    try t.expectEqual(@as(usize, 24 << 20), pl32_b2_1.tile_bytes);
+    try t.expect(pl32_b2_1.fits_l2);
+
+    const cg32_b2_2 = Thor.v20EffectiveCg(32768, 2048, .v4f32, 24, 0, 0, 2);
+    try t.expectEqual(@as(usize, 8), cg32_b2_2);
+    const pl32_b2_2 = Thor.s2DetV18Plan(32768, 2048, .v4f32, 24, 0, cg32_b2_2);
+    try t.expectEqual(@as(usize, 2), pl32_b2_2.bands);
+    try t.expectEqual(@as(usize, 8), pl32_b2_2.num_cgs);
+    try t.expectEqual(@as(usize, 16 << 20), pl32_b2_2.tile_bytes);
+    try t.expect(pl32_b2_2.fits_l2);
+
+    // L2-budgeted act_sf + partial act_q pinning bounds (<= 26 MiB total L2 evict_last)
+    const pin16_c8 = Thor.v20ActPinFlags(16384, 9, 512, 256, 16 << 20, 8, false, 0);
+    try t.expectEqual(@as(i32, 1), pin16_c8 & 1); // 4 MiB act_sf pinned
+    try t.expectEqual(@as(i32, 48), pin16_c8 >> 1); // 6 MiB / 32 MiB * 256 = 48 experts pinned
+    const pin16_c6 = Thor.v20ActPinFlags(16384, 9, 512, 256, 24 << 20, 6, false, 0);
+    try t.expectEqual(@as(i32, 0), pin16_c6); // 24 MiB tile -> 0 auto pin (no scratch spill!)
+    const pin_off = Thor.v20ActPinFlags(16384, 9, 512, 256, 16 << 20, 8, false, -1);
+    try t.expectEqual(@as(i32, 0), pin_off);
+}
+
+
+test "V21 Strike 3B TF_THOR_V21_MOE_ORDERED_PF=2 default-OFF invariance and 8K/32K L2 scratch plans" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 0), Thor.v21OrderedPfModeFrom(null));
+    try t.expectEqual(@as(u8, 0), Thor.v21OrderedPfModeFrom("0"));
+    try t.expectEqual(@as(u8, 0), Thor.v21OrderedPfModeFrom("off"));
+    try t.expectEqual(@as(u8, 2), Thor.v21OrderedPfModeFrom("1"));
+    try t.expectEqual(@as(u8, 2), Thor.v21OrderedPfModeFrom("2"));
+    try t.expectEqual(@as(u8, 2), Thor.v21OrderedPfModeFrom("pf2"));
+
+    // 8K macro-chunk: bands=1, CG=8 (tpu=2, 256 cols) -> exact 16.0 MiB scratch (1.00x W_down, 16 MiB L2 free!)
+    const p8k = Thor.orderedPfV21Plan(8192, 2048, 24, 0, 0, 1);
+    try t.expectEqual(@as(usize, 1), p8k.bands);
+    try t.expectEqual(@as(usize, 8), p8k.num_cgs);
+    try t.expectEqual(@as(usize, 2), p8k.tpu);
+    try t.expectEqual(@as(usize, 16 << 20), p8k.tile_bytes);
+    try t.expect(p8k.fits_l2);
+
+    // 8K macro-chunk explicit CG=6 (tpu=3, 384 cols) -> bands=1, exact 24.0 MiB scratch (only 6 epochs!)
+    const p8k_c6 = Thor.orderedPfV21Plan(8192, 2048, 24, 0, 6, 0);
+    try t.expectEqual(@as(usize, 1), p8k_c6.bands);
+    try t.expectEqual(@as(usize, 6), p8k_c6.num_cgs);
+    try t.expectEqual(@as(usize, 3), p8k_c6.tpu);
+    try t.expectEqual(@as(usize, 24 << 20), p8k_c6.tile_bytes);
+
+    // 32K with BANDS2=1: bands=2, CG=16 (tpu=1, 128 cols) -> exact 16.0 MiB scratch (2.00x W_down!)
+    const p32k_b2 = Thor.orderedPfV21Plan(32768, 2048, 24, 0, 0, 1);
+    try t.expectEqual(@as(usize, 2), p32k_b2.bands);
+    try t.expectEqual(@as(usize, 16), p32k_b2.num_cgs);
+    try t.expectEqual(@as(usize, 1), p32k_b2.tpu);
+    try t.expectEqual(@as(usize, 16 << 20), p32k_b2.tile_bytes);
+
+    // 32K default (BANDS2=0): bands=3, CG=8 (tpu=2, 256 cols) -> 21.33 MiB scratch
+    const p32k_b3 = Thor.orderedPfV21Plan(32768, 2048, 24, 0, 0, 0);
+    try t.expectEqual(@as(usize, 3), p32k_b3.bands);
+    try t.expectEqual(@as(usize, 8), p32k_b3.num_cgs);
+    try t.expectEqual(@as(usize, 2), p32k_b3.tpu);
+    try t.expect(p32k_b3.tile_bytes <= (24 << 20));
+}
+
+
+test "V21 Strike 3C TF_THOR_V21_MOE_SINGLETON default-OFF invariance, M=1..32 gating, and buffer layout" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 0), Thor.v21SingletonModeFrom(null));
+    try t.expectEqual(@as(u8, 0), Thor.v21SingletonModeFrom("0"));
+    try t.expectEqual(@as(u8, 0), Thor.v21SingletonModeFrom("off"));
+    try t.expectEqual(@as(u8, 1), Thor.v21SingletonModeFrom("1"));
+    try t.expectEqual(@as(u8, 1), Thor.v21SingletonModeFrom("true"));
+    try t.expectEqual(@as(u8, 2), Thor.v21SingletonModeFrom("2"));
+    try t.expectEqual(@as(u8, 2), Thor.v21SingletonModeFrom("verify_only"));
+
+    // Mode 0 (default OFF): never eligible.
+    try t.expect(!Thor.v21SingletonEligible(0, 16, 9, 64));
+    try t.expect(!Thor.v21SingletonEligible(0, 16, 45, 16));
+    // Mode 1: eligible for M=1 (items=9, tile=16), M=2..31 (tile=16), M=32 (tile=32, items=266); NOT M=64 (items=275).
+    try t.expect(Thor.v21SingletonEligible(1, 16, 9, 64));
+    try t.expect(Thor.v21SingletonEligible(1, 16, 45, 16));
+    try t.expect(Thor.v21SingletonEligible(1, 16, 274, 64));
+    try t.expect(Thor.v21SingletonEligible(1, 32, 266, 64));
+    try t.expect(!Thor.v21SingletonEligible(1, 32, 275, 64));
+    try t.expect(!Thor.v21SingletonEligible(1, 64, 266, 64));
+    // Mode 2 (verify_only): skips M=1 (items <= 12), active on 2 <= M <= 32.
+    try t.expect(!Thor.v21SingletonEligible(2, 16, 9, 64));
+    try t.expect(Thor.v21SingletonEligible(2, 16, 19, 64));
+    try t.expect(Thor.v21SingletonEligible(2, 32, 266, 16));
+    // Buffer capacity invariant: 2 * 512 * 12 + 128 = 12,416 B <= 16,384 B.
+    try t.expect(Thor.v21_singleton_max_items * 24 + 128 <= Thor.v21_singleton_buf_bytes);
 }
