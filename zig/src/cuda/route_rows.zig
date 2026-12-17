@@ -63,6 +63,17 @@ pub fn v21RouteFusedModeFrom(v: ?[]const u8) u8 {
 pub fn v21RouteXqKeepRows(rows: usize) usize {
     return if (rows <= 16384) rows else 14336;
 }
+/// V22 Strike M3 opt-in 100% bit-exact Coalesced-WTS + 8x-Pipelined-LDG fused Route+TopK+Quant+Plan
+/// (`TF_THOR_V22_ROUTE_OPT`: 0=off, 1=exact coalesced WTS + 8x LDG, 2=mode 1 + LPT descending items for UP).
+pub const v22_route_opt_env = "TF_THOR_V22_ROUTE_OPT";
+pub const v22_route_shared: u32 = 3 * (128 * 64 * 2 + 256 * 64 * 2) + 18 * 8 + 48; // 147,648 B (144.19 KiB)
+
+pub fn v22RouteOptModeFrom(v: ?[]const u8) u8 {
+    const s = v orelse return 0;
+    if (std.mem.eql(u8, s, "2") or std.ascii.eqlIgnoreCase(s, "lpt")) return 2;
+    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "exact")) return 1;
+    return 0;
+}
 /// V16.3-L2a: minimum row count for 1-2 CTA `route_topk_tc` and `wide`/`wide288` router tiles (default 64 = exact V16.2).
 /// Setting e.g. `TF_THOR_V163_ROUTE_MIN_M=512` routes `[64, 512)` to 20-SM `tf_route_logits` (`many_fn`, `grid=((M+15)/16, 9)`) + `tf_route_topk_w32`.
 pub const v163_route_min_m_env = "TF_THOR_V163_ROUTE_MIN_M";
@@ -170,6 +181,9 @@ pub const RouteRows = struct {
     plan_offsets_v21_fn: ?Function = null,
     plan_scatter_v21_fn: ?Function = null,
     v21_route_fused: u8 = 0,
+    route_quant_plan_v22_fn: ?Function = null,
+    plan_offsets_v22_fn: ?Function = null,
+    v22_route_opt: u8 = 0,
     tma_encode: ?Encode = null,
     sms: usize = 20,
     route_min_m: u32 = default_route_min_m,
@@ -192,6 +206,9 @@ pub const RouteRows = struct {
         var plan_offsets_v21_fn: ?Function = null;
         var plan_scatter_v21_fn: ?Function = null;
         const v21_route_fused = v21RouteFusedModeFrom(if (std.c.getenv(v21_route_fused_env)) |v| std.mem.span(v) else null);
+        var route_quant_plan_v22_fn: ?Function = null;
+        var plan_offsets_v22_fn: ?Function = null;
+        const v22_route_opt = v22RouteOptModeFrom(if (std.c.getenv(v22_route_opt_env)) |v| std.mem.span(v) else null);
         var tma_encode: ?Encode = null;
         var sms: usize = 20;
         if (tcWanted(if (std.c.getenv(tc_env)) |v| std.mem.span(v) else null)) {
@@ -255,6 +272,20 @@ pub const RouteRows = struct {
                                             } else |_| {}
                                         } else |_| {}
                                     }
+                                    if (v22_route_opt > 0) {
+                                        if (mod.function("tf_thor_route_quant_plan_v22_exact")) |fp22| {
+                                            if (fp22.allowDynamicShared(v22_route_shared)) |_| {
+                                                const fo21_ok = plan_offsets_v21_fn orelse (mod.function("tf_thor_plan_offsets_v21") catch null);
+                                                const fs21_ok = plan_scatter_v21_fn orelse (mod.function("tf_thor_plan_scatter_v21") catch null);
+                                                if (fo21_ok != null and fs21_ok != null) {
+                                                    route_quant_plan_v22_fn = fp22;
+                                                    plan_offsets_v21_fn = fo21_ok;
+                                                    plan_scatter_v21_fn = fs21_ok;
+                                                    plan_offsets_v22_fn = mod.function("tf_thor_plan_offsets_v22") catch null;
+                                                }
+                                            } else |_| {}
+                                        } else |_| {}
+                                    }
                                 } else |_| {}
                             } else |_| {}
                         } else |_| {}
@@ -301,6 +332,9 @@ pub const RouteRows = struct {
             .plan_offsets_v21_fn = plan_offsets_v21_fn,
             .plan_scatter_v21_fn = plan_scatter_v21_fn,
             .v21_route_fused = v21_route_fused,
+            .route_quant_plan_v22_fn = route_quant_plan_v22_fn,
+            .plan_offsets_v22_fn = plan_offsets_v22_fn,
+            .v22_route_opt = v22_route_opt,
             .tma_encode = tma_encode,
             .sms = sms,
             .route_min_m = routeMinMFromV164(if (std.c.getenv(v163_route_min_m_env)) |v| std.mem.span(v) else null, v164_wide),
@@ -375,6 +409,53 @@ pub const RouteRows = struct {
                 plan.rank != 0 and plan.hist != 0 and plan.items != 0 and plan.counts != 0 and plan.members != 0)
             {
                 const grid_x = @min(ntiles, g.sms);
+                const use_v22 = g.v22_route_opt > 0 and d == 2048 and plan_e <= 260 and (!shared or plan_e > experts) and g.route_quant_plan_v22_fn != null and g.plan_offsets_v21_fn != null and g.plan_scatter_v21_fn != null;
+                if (use_v22) {
+                    const xq_keep_rows = v21RouteXqKeepRows(rows);
+                    var a22: launch_.Args = .{};
+                    a22.add(x);
+                    a22.add(@as(i32, @intCast(x_ld)));
+                    a22.add(w);
+                    a22.add(picks);
+                    a22.add(wts);
+                    a22.add(x_q);
+                    a22.add(x_sf);
+                    a22.add(x_invgs);
+                    a22.add(plan.rank);
+                    a22.add(plan.hist);
+                    for ([_]usize{ plan_e, rows, d, experts, top_k, slots, @intFromBool(shared), xq_keep_rows }) |v| a22.add(@as(i32, @intCast(v)));
+                    a22.add(try bf16Box64x128Map(enc, x, x_ld, d, rows));
+                    a22.add(try bf16Box64x128Map(enc, w, d, d, experts));
+                    try launch_.launch(g.route_quant_plan_v22_fn.?, .{
+                        .grid = .{ .x = @intCast(grid_x), .y = 1, .z = 1 },
+                        .block = .{ .x = v21_route_exact_threads },
+                        .shared = v22_route_shared,
+                    }, s, &a22);
+
+                    const offsets_fn = if (g.v22_route_opt >= 2 and g.plan_offsets_v22_fn != null)
+                        g.plan_offsets_v22_fn.?
+                    else
+                        g.plan_offsets_v21_fn.?;
+                    var b22: launch_.Args = .{};
+                    for ([_]usize{ ntiles, plan_e, plan_tile }) |v| b22.add(@as(i32, @intCast(v)));
+                    for ([_]u64{ plan.hist, plan.items, plan.counts }) |v| b22.add(v);
+                    try launch_.launch(offsets_fn, .{
+                        .grid = .{ .x = 1, .y = 1, .z = 1 },
+                        .block = .{ .x = 1024 },
+                    }, s, &b22);
+
+                    var c22: launch_.Args = .{};
+                    c22.add(picks);
+                    for ([_]usize{ pairs, plan_e, 128 * slots }) |v| c22.add(@as(i32, @intCast(v)));
+                    for ([_]u64{ plan.rank, plan.hist, plan.members }) |v| c22.add(v);
+                    c22.add(@as(i32, if (rows <= 16384) 1 else 0));
+                    const scat_grid22: u32 = @intCast((((pairs + 3) / 4) + 255) / 256);
+                    try launch_.launch(g.plan_scatter_v21_fn.?, .{
+                        .grid = .{ .x = scat_grid22, .y = 1, .z = 1 },
+                        .block = .{ .x = 256 },
+                    }, s, &c22);
+                    return .{ .prequantized = true, .planned = true };
+                }
                 const use_v21 = g.v21_route_fused > 0 and d == 2048 and plan_e <= 260 and (!shared or plan_e > experts) and g.route_quant_plan_v21_fn != null and g.plan_offsets_v21_fn != null and g.plan_scatter_v21_fn != null;
                 if (use_v21) {
                     const xq_keep_rows = v21RouteXqKeepRows(rows);
@@ -752,4 +833,19 @@ test "V21 Strike 3A TF_THOR_V21_MOE_ROUTE_FUSED gating, 8K/32K L2 retention, and
     try t.expect(v21_route_shared + 14400 + 1024 <= 227 * 1024);
     try t.expectEqual(@as(u32, 640), v21_route_exact_threads);
     try t.expectEqual(@as(u32, 576), v21_route_fusedsh_threads);
+}
+
+
+test "V22 Strike M3 TF_THOR_V22_ROUTE_OPT default-OFF invariance, mode parsing, and SMEM budget" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 0), v22RouteOptModeFrom(null));
+    try t.expectEqual(@as(u8, 0), v22RouteOptModeFrom("0"));
+    try t.expectEqual(@as(u8, 0), v22RouteOptModeFrom("off"));
+    try t.expectEqual(@as(u8, 1), v22RouteOptModeFrom("1"));
+    try t.expectEqual(@as(u8, 1), v22RouteOptModeFrom("exact"));
+    try t.expectEqual(@as(u8, 2), v22RouteOptModeFrom("2"));
+    try t.expectEqual(@as(u8, 2), v22RouteOptModeFrom("lpt"));
+    // Dynamic (147,648 B) + static (~27,648 B) = ~175.3 KiB <= 227 KiB Thor SMEM.
+    try t.expectEqual(@as(u32, 147648), v22_route_shared);
+    try t.expect(v22_route_shared + 27648 + 1024 <= 227 * 1024);
 }

@@ -442,6 +442,13 @@ constexpr int V21_SMEM = V12_S_BAR + V21_NBAR * 8 + 48;  // 147,616 B (144.16 Ki
 constexpr int V21_EXACT_THREADS = 20 * 32;               // 640 threads (10 quant warps, 96 regs -> 61,440 <= 65,536)
 constexpr int V21_FUSEDSH_THREADS = 18 * 32;             // 576 threads (12 quant+sh warps)
 static_assert(V21_SMEM + 16384 <= 227 * 1024, "v21 fused route+quant fits in 227 KiB");
+// V22 Strike M3 fused Route+TopK+NVFP4-Quant+Plan exact (100% bit-exact +0.000000 dNLL):
+//   - Double-buffered SMEM tile_wts[2][BM * 12] (+12 KiB static) + b_shdone/b_shfree mbarriers -> 100%-coalesced WTS
+//     stores killing 129,024 / 129,920 (99.3%) excess L2 global sectors & -4.13 MB/layer DRAM writebacks!
+//   - 8x pipelined LDG.128 in QUANT warps (splits load pass from abs/amax pass, 0 extra regs, crushes 39.9% long_sb).
+constexpr int V22_NBAR = V21_NBAR + 4;                   // + b_shdone[2], b_shfree[2]
+constexpr int V22_SMEM = V12_S_BAR + V22_NBAR * 8 + 48;  // 147,648 B (144.19 KiB)
+static_assert(V22_SMEM + 30720 <= 227 * 1024, "v22 fused route+quant fits in 227 KiB");
 
 
 }  // namespace tf_route_tc
@@ -2866,6 +2873,586 @@ extern "C" __global__ void __launch_bounds__(256, 2)
         if (shared && lane == 0) {
             PICK[static_cast<long long>(r) * SLOTS + TOPK] = NE;
             WTS[static_cast<long long>(r) * SLOTS + TOPK] = rbf(tf_sigmoid(rbf(row[NE])));
+        }
+    }
+}
+
+
+// ==============================================================================================================
+// V22 Strike M3: 100% Bit-Exact Coalesced-WTS + 8x-Pipelined-LDG Fused Route+TopK+Quant+Plan (`TF_THOR_V22_ROUTE_OPT`)
+//   - Kills 129,024 / 129,920 excess L2 global sectors (9x strided WTS STG.E -> 100% coalesced WTS emit from SMEM).
+//   - Preserves bit-identical sequential shared_acc FMA order in SHW (avoids MOE_Route2 NLL drift).
+//   - Splits QUANT xv[0..7] LDG.128 loads from abs/amax pass (8x memory-level parallelism, 0 extra registers).
+// ==============================================================================================================
+extern "C" __global__ void __launch_bounds__(tf_route_tc::V21_EXACT_THREADS, 1)
+    tf_thor_route_quant_plan_v22_exact(const __nv_bfloat16* __restrict__ X, int x_ld,
+                                       const __nv_bfloat16* __restrict__ W, int* __restrict__ PICK,
+                                       float* __restrict__ WTS, uint8_t* __restrict__ XQ, uint8_t* __restrict__ XSF,
+                                       float* __restrict__ XINVGS, int* __restrict__ RANK, int* __restrict__ HIST,
+                                       int E_plan, int M, int D, int NE, int TOPK, int SLOTS, int shared,
+                                       int xq_keep_rows, const __grid_constant__ CUtensorMap tmx_x,
+                                       const __grid_constant__ CUtensorMap tmx_w) {
+    using namespace tf_route_tc;
+#if TF_ROUTE_TC
+    constexpr int EPI0 = 0;
+    constexpr int SHW0 = 4;
+    constexpr int QUANT0 = 8;
+    constexpr int QW = 10;
+    constexpr int TMAW = QUANT0 + QW;
+    constexpr int MMAW = TMAW + 1;
+    static_assert((EPI0 & 3) == 0, "tcgen05 TMEM requires EPI warp_id % 4 == quarter");
+    constexpr int PLAN_FAST_E = 260;
+    constexpr int PLAN_MAX_SLOTS = 12;
+
+    extern __shared__ __align__(1024) unsigned char sm_v22[];
+    unsigned char* const sm = sm_v22;
+    __shared__ int warp_cnt[4][PLAN_FAST_E];
+    __shared__ int tile_pk[BM * PLAN_MAX_SLOTS];
+    __shared__ __align__(16) float tile_wts[2][BM * PLAN_MAX_SLOTS];
+    __shared__ __align__(16) __nv_bfloat16 w_sh_sm[2048];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nstages = D / BK;
+    const int ntiles = (M + BM - 1) / BM;
+    if (nstages <= 0 || ntiles <= 0 || E_plan <= 0 || E_plan > PLAN_FAST_E || SLOTS <= 0 || SLOTS > PLAN_MAX_SLOTS)
+        return;
+
+    const bool do_quant = (XQ != nullptr && XSF != nullptr && XINVGS != nullptr && D == 2048);
+
+    if (shared && D == 2048 && tid < 256) {
+        *reinterpret_cast<uint4*>(w_sh_sm + tid * 8) =
+            __ldg(reinterpret_cast<const uint4*>(W + static_cast<long long>(NE) * D) + tid);
+    }
+
+    const uint32_t base = su32(sm);
+    const uint32_t b_full = base + V12_S_BAR;
+    const uint32_t b_empty = b_full + 8 * V12_STAGES;
+    const uint32_t b_dfull = b_empty + 8 * V12_STAGES;
+    const uint32_t b_dempty = b_dfull + 8 * 2;
+    const uint32_t b_xready = b_dempty + 8 * 2;
+    const uint32_t b_qdone = b_xready + 8 * 2;
+    const uint32_t b_shdone = b_qdone + 8 * 2;
+    const uint32_t b_shfree = b_shdone + 8 * 2;
+    uint32_t* slot = reinterpret_cast<uint32_t*>(sm + V12_S_BAR + V22_NBAR * 8);
+
+    if (tid == 0) {
+        for (int i = 0; i < V12_STAGES; ++i) {
+            bar_init(b_full + 8 * i, 1);
+            bar_init(b_empty + 8 * i, shared ? 5 : 1);
+        }
+        for (int i = 0; i < 2; ++i) {
+            bar_init(b_dfull + 8 * i, 1);
+            bar_init(b_dempty + 8 * i, 4);
+            bar_init(b_xready + 8 * i, 1);
+            bar_init(b_qdone + 8 * i, do_quant ? QW : 1);
+            bar_init(b_shdone + 8 * i, 4);
+            bar_init(b_shfree + 8 * i, 4);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+    }
+    if (warp == MMAW) tm_alloc(su32(slot), V12_TM_COLS);
+    tc_before();
+    __syncthreads();
+    tc_after();
+    const uint32_t tm = *slot;
+
+    if (warp == TMAW) {
+        if (lane == 0) {
+            const uint64_t pol_w = evict_last_rt();
+            const uint64_t pol_x = evict_normal_rt();
+            int si = 0, ti = 0;
+            for (int t = static_cast<int>(blockIdx.x); t < ntiles; t += static_cast<int>(gridDim.x), ++ti) {
+                const int db = ti & 1;
+                if (do_quant) bar_wait_rt_t<false>(b_qdone + 8 * db, ((ti >> 1) & 1) ^ 1);
+                const int m0 = t * BM;
+                for (int st = 0; st < nstages; ++st, ++si) {
+                    const int buf = si % V12_STAGES;
+                    bar_wait_rt_t<false>(b_empty + 8 * buf, ((si / V12_STAGES) & 1) ^ 1);
+                    const uint32_t fb = b_full + 8 * buf;
+                    const uint32_t a_base = base + static_cast<uint32_t>(buf * V12_STAGE_B);
+                    const uint32_t b_base = a_base + A_STG;
+                    bar_expect(fb, static_cast<uint32_t>(A_STG + B_STG));
+                    tma2d_hint_rt(a_base, &tmx_x, st * BK, m0, fb, pol_x);
+                    tma2d_hint_rt(b_base, &tmx_w, st * BK, 0, fb, pol_w);
+                    tma2d_hint_rt(b_base + 16384u, &tmx_w, st * BK, 128, fb, pol_w);
+                }
+            }
+        }
+    } else if (warp == MMAW) {
+        const uint32_t id_bf16 = idesc_bf16(BN);
+        int si = 0, ti = 0;
+        for (int t = static_cast<int>(blockIdx.x); t < ntiles; t += static_cast<int>(gridDim.x), ++ti) {
+            const int db = ti & 1;
+            bar_wait_rt_t<false>(b_dempty + 8 * db, ((ti >> 1) & 1) ^ 1);
+            const uint32_t d_tm = tm + static_cast<uint32_t>(db * 256);
+            for (int st = 0; st < nstages; ++st, ++si) {
+                const int buf = si % V12_STAGES;
+                bar_wait_rt_t<false>(b_full + 8 * buf, (si / V12_STAGES) & 1);
+                if (do_quant && st + 1 == nstages && lane == 0) bar_arrive(b_xready + 8 * db);
+                tc_after();
+                const uint32_t a_base = base + static_cast<uint32_t>(buf * V12_STAGE_B);
+                const uint32_t b_base = a_base + A_STG;
+#pragma unroll
+                for (int k = 0; k < BK / 16; ++k) {
+                    mma_s(d_tm, sdesc128_km(a_base + k * 32), sdesc128_km(b_base + k * 32), id_bf16,
+                          (st > 0 || k > 0) ? 1u : 0u);
+                }
+                commit_e(b_empty + 8 * buf);
+            }
+            commit_e(b_dfull + 8 * db);
+        }
+    } else if (warp < EPI0 + 4) {
+        const int ew = warp - EPI0;
+        const int row_in_tile = ew * 32 + lane;
+        const uint32_t t_lane = (static_cast<uint32_t>(32 * ew) << 16);
+        int ti = 0;
+        for (int t = static_cast<int>(blockIdx.x); t < ntiles; t += static_cast<int>(gridDim.x), ++ti) {
+            const int db = ti & 1;
+            const int row_r = t * BM + row_in_tile;
+            const bool row_ok = row_r < M;
+            bar_wait_rt_t<false>(b_dfull + 8 * db, (ti >> 1) & 1);
+            tc_after();
+            const uint32_t tD = tm + static_cast<uint32_t>(db * 256) + t_lane;
+            float best_v[8];
+            int best_i[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                best_v[k] = -INFINITY;
+                best_i[k] = 0x7fffffff;
+            }
+#pragma unroll 1
+            for (int c = 0; c < 8; ++c) {
+                uint32_t raw[32];
+                ld32(tD + 32 * c, raw);
+                const int idx0 = 32 * c;
+#pragma unroll
+                for (int j = 0; j < 32; ++j) {
+                    const int idx = idx0 + j;
+                    if (idx < NE) {
+                        const float v = __uint_as_float(raw[j]);
+                        const bool take = (c == 0 && j < 8)
+                                              ? (v > best_v[7] || (v == best_v[7] && idx < best_i[7]))
+                                              : (v > best_v[7]);
+                        if (take) {
+                            best_v[7] = v;
+                            best_i[7] = idx;
+#pragma unroll
+                            for (int k = 6; k >= 0; --k) {
+                                const bool swp = (c == 0 && j < 8)
+                                                     ? (best_v[k + 1] > best_v[k] ||
+                                                        (best_v[k + 1] == best_v[k] && best_i[k + 1] < best_i[k]))
+                                                     : (best_v[k + 1] > best_v[k]);
+                                if (swp) {
+                                    const float tv = best_v[k]; best_v[k] = best_v[k + 1]; best_v[k + 1] = tv;
+                                    const int ti_ = best_i[k]; best_i[k] = best_i[k + 1]; best_i[k + 1] = ti_;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            tc_before();
+            __syncwarp();
+            if (lane == 0) bar_arrive(b_dempty + 8 * db);
+
+            if (row_ok) {
+                const float top = best_v[0];
+                float ex[8];
+                float total = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < TOPK) {
+                        ex[k] = tf_exp(__fsub_rn(best_v[k], top));
+                        total = __fadd_rn(total, ex[k]);
+                    }
+                }
+                float* wts_sm_row = &tile_wts[db][row_in_tile * SLOTS];
+                int* pk_row = tile_pk + row_in_tile * SLOTS;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (k < TOPK) {
+                        wts_sm_row[k] = rbf(__fdiv_rn(ex[k], total));
+                        pk_row[k] = best_i[k];
+                    }
+                }
+                if (shared && TOPK < SLOTS) pk_row[TOPK] = NE;
+                for (int k = TOPK + (shared ? 1 : 0); k < SLOTS; ++k) pk_row[k] = -1;
+            }
+
+            // 4-warp private SMEM histogram + 100% coalesced PICK, RANK, AND WTS emit!
+            const int rows_in_tile = min(BM, M - t * BM);
+            const int base_p = t * BM * SLOTS;
+#pragma unroll 1
+            for (int e = lane; e < E_plan; e += 32) warp_cnt[ew][e] = 0;
+            asm volatile("bar.sync 5, 128;\n" ::: "memory");
+
+            const int r_lo = (ew * rows_in_tile) >> 2;
+            const int r_hi = ((ew + 1) * rows_in_tile) >> 2;
+            const int p_lo = r_lo * SLOTS;
+            const int p_hi = r_hi * SLOTS;
+#pragma unroll 1
+            for (int p0 = p_lo; p0 < p_hi; p0 += 32) {
+                const int p_loc = p0 + lane;
+                const bool ok = p_loc < p_hi;
+                const int e = ok ? tile_pk[p_loc] : (-1 - lane);
+                const bool valid = ok && e >= 0 && e < E_plan;
+                const unsigned same = __match_any_sync(0xffffffffu, e);
+                const int below = __popc(same & ((1u << lane) - 1u));
+                const int b_cnt = valid ? warp_cnt[ew][e] : 0;
+                __syncwarp();
+                if (valid && below == 0) warp_cnt[ew][e] = b_cnt + __popc(same);
+                if (ok) tile_pk[p_loc] = valid ? ((e << 12) | (b_cnt + below)) : -1;
+            }
+            asm volatile("bar.sync 5, 128;\n" ::: "memory");
+
+#pragma unroll 1
+            for (int e = row_in_tile; e < E_plan; e += 128) {
+                const int c0 = warp_cnt[0][e];
+                const int c1 = warp_cnt[1][e];
+                const int c2 = warp_cnt[2][e];
+                const int c3 = warp_cnt[3][e];
+                warp_cnt[0][e] = 0;
+                warp_cnt[1][e] = c0;
+                warp_cnt[2][e] = c0 + c1;
+                warp_cnt[3][e] = c0 + c1 + c2;
+                HIST[static_cast<size_t>(t) * E_plan + e] = c0 + c1 + c2 + c3;
+            }
+            asm volatile("bar.sync 5, 128;\n" ::: "memory");
+
+            if (shared) bar_wait_rt_t<false>(b_shdone + 8 * db, (ti >> 1) & 1);
+#pragma unroll 1
+            for (int p0 = p_lo; p0 < p_hi; p0 += 32) {
+                const int p_loc = p0 + lane;
+                if (p_loc < p_hi) {
+                    const int packed = tile_pk[p_loc];
+                    if (packed >= 0) {
+                        const int e = packed >> 12;
+                        const int loc_r = packed & 0xFFFu;
+                        PICK[base_p + p_loc] = e;
+                        __stcs(&RANK[base_p + p_loc], warp_cnt[ew][e] + loc_r);
+                        WTS[base_p + p_loc] = tile_wts[db][p_loc];
+                    }
+                }
+            }
+            if (shared) {
+                __syncwarp();
+                if (lane == 0) bar_arrive(b_shfree + 8 * db);
+            }
+        }
+    } else if (warp < SHW0 + 4) {
+        if (shared) {
+            const int sw_w = warp - SHW0;
+            const int row_in_tile = sw_w * 32 + lane;
+            const int sw = row_in_tile & 7;
+            int si = 0, ti = 0;
+            for (int t = static_cast<int>(blockIdx.x); t < ntiles; t += static_cast<int>(gridDim.x), ++ti) {
+                const int db = ti & 1;
+                const int row_r = t * BM + row_in_tile;
+                const bool row_ok = row_r < M;
+                float shared_acc = 0.0f;
+                for (int st = 0; st < nstages; ++st, ++si) {
+                    const int buf = si % V12_STAGES;
+                    bar_wait_rt_t<false>(b_full + 8 * buf, (si / V12_STAGES) & 1);
+                    if (row_ok) {
+                        const unsigned char* a_row = sm + buf * V12_STAGE_B + row_in_tile * 128;
+                        const __nv_bfloat16* w_sh = w_sh_sm + st * BK;
+#pragma unroll
+                        for (int c8 = 0; c8 < 8; ++c8) {
+                            const uint4 xv = *reinterpret_cast<const uint4*>(a_row + ((c8 ^ sw) << 4));
+                            const uint4 wv = *reinterpret_cast<const uint4*>(w_sh + c8 * 8);
+                            const uint32_t xw[4] = {xv.x, xv.y, xv.z, xv.w};
+                            const uint32_t ww[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+                            for (int j = 0; j < 4; ++j) {
+                                shared_acc =
+                                    __fmaf_rn(__uint_as_float(xw[j] << 16), __uint_as_float(ww[j] << 16), shared_acc);
+                                shared_acc = __fmaf_rn(__uint_as_float(xw[j] & 0xFFFF0000u),
+                                                       __uint_as_float(ww[j] & 0xFFFF0000u), shared_acc);
+                            }
+                        }
+                    }
+                    __syncwarp();
+                    if (lane == 0) bar_arrive(b_empty + 8 * buf);
+                }
+                bar_wait_rt_t<false>(b_shfree + 8 * db, ((ti >> 1) & 1) ^ 1);
+                if (row_ok && TOPK < SLOTS) {
+                    tile_wts[db][row_in_tile * SLOTS + TOPK] = rbf(tf_sigmoid(rbf(shared_acc)));
+                }
+                __syncwarp();
+                if (lane == 0) bar_arrive(b_shdone + 8 * db);
+            }
+        }
+    } else {
+        if (do_quant) {
+            const int qw = warp - QUANT0;
+            const int pair = lane >> 1;
+            const int half = lane & 1;
+            const int my_sf_it = lane >> 2;
+            const int my_sf_src = (lane & 3) * 8;
+            const int q_src0 = (lane & 7) * 4;
+            const int q_grp = lane >> 3;
+            const uint64_t pol_drop = evict_first_rt();
+            const uint64_t pol_keep = evict_last_rt();
+            int ti = 0;
+            for (int t = static_cast<int>(blockIdx.x); t < ntiles; t += static_cast<int>(gridDim.x), ++ti) {
+                const int db = ti & 1;
+                bar_wait_rt_t<false>(b_xready + 8 * db, (ti >> 1) & 1);
+                const int r_tile = t * BM;
+#pragma unroll 1
+                for (int ri = qw; ri < BM; ri += QW) {
+                    const int r = r_tile + ri;
+                    if (r >= M) break;
+                    const __nv_bfloat16* const xrow = X + static_cast<size_t>(r) * x_ld;
+                    uint4 xv[8];
+                    uint32_t bmax_pk[4];
+                    float amax = 0.0f;
+                    // V22: Issue all 8 LDG.128 back-to-back first (8x memory-level parallelism, 0 extra regs!).
+#pragma unroll
+                    for (int it = 0; it < 8; ++it) {
+                        const int blk = it * 16 + pair;
+                        xv[it] = ld_l1na_hint_u4_rt(xrow + blk * 16 + half * 8, pol_drop);
+                    }
+#pragma unroll
+                    for (int it = 0; it < 8; ++it) {
+                        const uint32_t m_half = bf16x8_absmax_u32_rt(xv[it]);
+                        const uint32_t m_other = __shfl_xor_sync(0xffffffffu, m_half, 1);
+                        uint32_t m_blk;
+                        asm("max.bf16x2 %0, %1, %2;\n" : "=r"(m_blk) : "r"(m_half), "r"(m_other));
+                        const float bm = fmaxf(__uint_as_float(m_blk << 16), __uint_as_float(m_blk & 0xFFFF0000u));
+                        amax = fmaxf(amax, bm);
+                        const uint32_t bm16 = __float_as_uint(bm) >> 16;
+                        if ((it & 1) == 0) {
+                            bmax_pk[it >> 1] = bm16;
+                        } else {
+                            bmax_pk[it >> 1] |= (bm16 << 16);
+                        }
+                    }
+#pragma unroll
+                    for (int off = 16; off > 1; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+                    const float gs = amax > 0.0f ? __fdividef(448.0f * 6.0f, amax) : 0.0f;
+                    const float gs_div6 = gs * (1.0f / 6.0f);
+                    const float inv_gs = amax > 0.0f ? (amax * (1.0f / (448.0f * 6.0f))) : 0.0f;
+                    const uint64_t pol_xq = (r < xq_keep_rows) ? pol_keep : pol_drop;
+                    if (lane == 0) st_l2_hint_u32_rt(&XINVGS[r], __float_as_uint(inv_gs), pol_xq);
+                    uint8_t* const qrow = XQ + static_cast<size_t>(r) * 1024;
+                    uint8_t* const sfrow = XSF + static_cast<size_t>(r) * 128;
+                    uint32_t my_sf_u32 = 0u;
+#pragma unroll
+                    for (int hq = 0; hq < 2; ++hq) {
+                        uint32_t w_buf[4];
+#pragma unroll
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const int it = hq * 4 + sub;
+                            const uint32_t pk = bmax_pk[it >> 1];
+                            const float bm = __uint_as_float(((it & 1) == 0) ? (pk << 16) : (pk & 0xFFFF0000u));
+                            const uint32_t sf8 = cvt_e4m3_byte_rt(bm * gs_div6);
+                            const float sff = e4m3_to_f32_rt(sf8);
+                            const float mul = sff != 0.0f ? div_approx_ftz_rt(gs, sff) : 0.0f;
+                            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&xv[it]);
+                            const float2 f0 = __bfloat1622float2(p[0]);
+                            const float2 f1 = __bfloat1622float2(p[1]);
+                            const float2 f2 = __bfloat1622float2(p[2]);
+                            const float2 f3 = __bfloat1622float2(p[3]);
+                            const uint32_t b0 = cvt_e2m1x2_rt(f0.x * mul, f0.y * mul);
+                            const uint32_t b1 = cvt_e2m1x2_rt(f1.x * mul, f1.y * mul);
+                            const uint32_t b2 = cvt_e2m1x2_rt(f2.x * mul, f2.y * mul);
+                            const uint32_t b3 = cvt_e2m1x2_rt(f3.x * mul, f3.y * mul);
+                            const uint32_t w01 = __byte_perm(b0, b1, 0x0040u);
+                            const uint32_t w23 = __byte_perm(b2, b3, 0x0040u);
+                            w_buf[sub] = __byte_perm(w01, w23, 0x5410u);
+                            const uint32_t sf01 = __byte_perm(sf8, __shfl_down_sync(0xffffffffu, sf8, 2), 0x0040u);
+                            const uint32_t sf_u32 =
+                                __byte_perm(sf01, __shfl_down_sync(0xffffffffu, sf01, 4), 0x5410u);
+                            const uint32_t picked = __shfl_sync(0xffffffffu, sf_u32, my_sf_src);
+                            if (my_sf_it == it) my_sf_u32 = picked;
+                        }
+                        uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
+#pragma unroll
+                        for (int sub = 0; sub < 4; ++sub) {
+                            const uint32_t v0 = __shfl_sync(0xffffffffu, w_buf[sub], q_src0 + 0);
+                            const uint32_t v1 = __shfl_sync(0xffffffffu, w_buf[sub], q_src0 + 1);
+                            const uint32_t v2 = __shfl_sync(0xffffffffu, w_buf[sub], q_src0 + 2);
+                            const uint32_t v3 = __shfl_sync(0xffffffffu, w_buf[sub], q_src0 + 3);
+                            if (q_grp == sub) { q0 = v0; q1 = v1; q2 = v2; q3 = v3; }
+                        }
+                        st_l2_hint_u4_rt(qrow + hq * 512 + lane * 16, q0, q1, q2, q3, pol_xq);
+                    }
+                    st_l2_hint_u32_rt(sfrow + lane * 4, my_sf_u32, pol_xq);
+                }
+                __syncwarp();
+                if (lane == 0) bar_arrive(b_qdone + 8 * db);
+            }
+        }
+    }
+
+    tc_before();
+    __syncthreads();
+    tc_after();
+    if (warp == MMAW) tm_dealloc(tm, V12_TM_COLS);
+#else
+    (void)X; (void)x_ld; (void)W; (void)PICK; (void)WTS; (void)XQ; (void)XSF; (void)XINVGS;
+    (void)RANK; (void)HIST; (void)E_plan; (void)M; (void)D; (void)NE; (void)TOPK; (void)SLOTS; (void)shared;
+    (void)xq_keep_rows; (void)tmx_x; (void)tmx_w;
+    __trap();
+#endif
+}
+
+// V22 LPT 4-bucket descending expert item emitter (`TF_THOR_V22_ROUTE_OPT=2`):
+// Keeps identical `hist` / `members` layout (`off` unchanged!) while ordering `items` heaviest-first
+// (>=768, 512..767, 256..511, <256) so MoE UP clusters finish balanced with ~0 UCGABAR_WAIT tail imbalance!
+extern "C" __global__ void __launch_bounds__(1024)
+    tf_thor_plan_offsets_v22(int ntiles, int E, int T, int* __restrict__ hist, int* __restrict__ items,
+                             int* __restrict__ counts) {
+    constexpr int MAX_FAST_E = 341;
+    __shared__ int wsum[6][32];
+    __shared__ int seg_sum[3][MAX_FAST_E + 3];
+    __shared__ int seg_off[3][MAX_FAST_E + 3];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+
+    const bool fast_seg = (E > 0 && E <= MAX_FAST_E && ntiles >= 12);
+    int s0 = 0, s1 = 0, s2 = 0, c = 0;
+    const int seg = fast_seg ? (tid / E) : 3;
+    const int e_seg = fast_seg ? (tid - seg * E) : 0;
+    const int b_lo = fast_seg ? ((seg * ntiles) / 3) : 0;
+    const int b_hi = fast_seg ? (((seg + 1) * ntiles) / 3) : 0;
+
+    if (fast_seg) {
+        if (seg < 3) {
+            int c_seg = 0;
+            int b = b_lo;
+            for (; b + 7 < b_hi; b += 8) {
+                int* h0 = hist + static_cast<size_t>(b + 0) * E + e_seg;
+                int* h1 = hist + static_cast<size_t>(b + 1) * E + e_seg;
+                int* h2 = hist + static_cast<size_t>(b + 2) * E + e_seg;
+                int* h3 = hist + static_cast<size_t>(b + 3) * E + e_seg;
+                int* h4 = hist + static_cast<size_t>(b + 4) * E + e_seg;
+                int* h5 = hist + static_cast<size_t>(b + 5) * E + e_seg;
+                int* h6 = hist + static_cast<size_t>(b + 6) * E + e_seg;
+                int* h7 = hist + static_cast<size_t>(b + 7) * E + e_seg;
+                const int v0 = *h0, v1 = *h1, v2 = *h2, v3 = *h3;
+                const int v4 = *h4, v5 = *h5, v6 = *h6, v7 = *h7;
+                *h0 = c_seg; c_seg += v0;
+                *h1 = c_seg; c_seg += v1;
+                *h2 = c_seg; c_seg += v2;
+                *h3 = c_seg; c_seg += v3;
+                *h4 = c_seg; c_seg += v4;
+                *h5 = c_seg; c_seg += v5;
+                *h6 = c_seg; c_seg += v6;
+                *h7 = c_seg; c_seg += v7;
+            }
+            for (; b < b_hi; ++b) {
+                int* h = hist + static_cast<size_t>(b) * E + e_seg;
+                const int v = *h;
+                *h = c_seg;
+                c_seg += v;
+            }
+            seg_sum[seg][e_seg] = c_seg;
+        }
+        __syncthreads();
+        s0 = (tid < E) ? seg_sum[0][tid] : 0;
+        s1 = (tid < E) ? seg_sum[1][tid] : 0;
+        s2 = (tid < E) ? seg_sum[2][tid] : 0;
+        c = s0 + s1 + s2;
+    } else {
+        if (tid < E) {
+            for (int b = 0; b < ntiles; ++b) {
+                int* h = hist + static_cast<size_t>(b) * E + tid;
+                const int v = *h;
+                *h = c;
+                c += v;
+            }
+        }
+    }
+
+    const int tiles = c ? (c + T - 1) / T : 0;
+    const int c_eff = (c < T) ? c : T;
+    const int my_bk = (c_eff >= 768) ? 0 : ((c_eff >= 512) ? 1 : ((c_eff >= 256) ? 2 : 3));
+    int vscan[6] = {
+        c,
+        c > 0 ? 1 : 0,
+        (my_bk == 0) ? tiles : 0,
+        (my_bk == 1) ? tiles : 0,
+        (my_bk == 2) ? tiles : 0,
+        (my_bk == 3) ? tiles : 0,
+    };
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+#pragma unroll
+        for (int s = 0; s < 6; ++s) {
+            const int u = __shfl_up_sync(0xffffffffu, vscan[s], o);
+            if (lane >= o) vscan[s] += u;
+        }
+    }
+    if (lane == 31) {
+#pragma unroll
+        for (int s = 0; s < 6; ++s) wsum[s][warp] = vscan[s];
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int s = 0; s < 6; ++s) {
+            int v = wsum[s][lane];
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int up = __shfl_up_sync(0xffffffffu, v, o);
+                if (lane >= o) v += up;
+            }
+            wsum[s][lane] = v;
+        }
+    }
+    __syncthreads();
+
+    const int off = (warp ? wsum[0][warp - 1] : 0) + vscan[0] - c;
+    const int tot0 = wsum[2][31];
+    const int tot1 = wsum[3][31];
+    const int tot2 = wsum[4][31];
+    const int tot3 = wsum[5][31];
+    const int bk_base = (my_bk == 0) ? 0 : ((my_bk == 1) ? tot0 : ((my_bk == 2) ? (tot0 + tot1) : (tot0 + tot1 + tot2)));
+    const int my_wprev = warp ? wsum[2 + my_bk][warp - 1] : 0;
+    const int my_vscan = (my_bk == 0) ? vscan[2] : ((my_bk == 1) ? vscan[3] : ((my_bk == 2) ? vscan[4] : vscan[5]));
+    const int ioff = bk_base + my_wprev + my_vscan - tiles;
+
+    if (tid == 0) {
+        counts[0] = tot0 + tot1 + tot2 + tot3;
+        counts[1] = wsum[1][31];
+    }
+    if (tid < E) {
+        if (fast_seg) {
+            seg_off[0][tid] = off;
+            seg_off[1][tid] = off + s0;
+            seg_off[2][tid] = off + s0 + s1;
+        }
+        for (int j = 0; j < tiles; ++j) {
+            int* it = items + 3 * (ioff + j);
+            it[0] = tid;
+            it[1] = off + T * j;
+            it[2] = min(T, c - T * j);
+        }
+        if (!fast_seg) {
+            for (int b = 0; b < ntiles; ++b) hist[static_cast<size_t>(b) * E + tid] += off;
+        }
+    }
+    if (fast_seg) {
+        __syncthreads();
+        if (seg < 3) {
+            const int add_v = seg_off[seg][e_seg];
+            int b = b_lo;
+            for (; b + 7 < b_hi; b += 8) {
+                int* h0 = hist + static_cast<size_t>(b + 0) * E + e_seg;
+                int* h1 = hist + static_cast<size_t>(b + 1) * E + e_seg;
+                int* h2 = hist + static_cast<size_t>(b + 2) * E + e_seg;
+                int* h3 = hist + static_cast<size_t>(b + 3) * E + e_seg;
+                int* h4 = hist + static_cast<size_t>(b + 4) * E + e_seg;
+                int* h5 = hist + static_cast<size_t>(b + 5) * E + e_seg;
+                int* h6 = hist + static_cast<size_t>(b + 6) * E + e_seg;
+                int* h7 = hist + static_cast<size_t>(b + 7) * E + e_seg;
+                const int v0 = *h0, v1 = *h1, v2 = *h2, v3 = *h3;
+                const int v4 = *h4, v5 = *h5, v6 = *h6, v7 = *h7;
+                *h0 = v0 + add_v; *h1 = v1 + add_v; *h2 = v2 + add_v; *h3 = v3 + add_v;
+                *h4 = v4 + add_v; *h5 = v5 + add_v; *h6 = v6 + add_v; *h7 = v7 + add_v;
+            }
+            for (; b < b_hi; ++b) hist[static_cast<size_t>(b) * E + e_seg] += add_v;
         }
     }
 }

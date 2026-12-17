@@ -85,7 +85,13 @@ pub const v21_gdn_macro_chunk_env = "TF_THOR_V21_GDN_MACRO_CHUNK";
 ///   0 = OFF (default, 100% V19.1 bit-exact)
 ///   1 = interior GDN `in_proj` (12352x2048) ONLY (ALDRISE V8.2 `Q4_PF_NVFP4_MASK=1` equivalent)
 ///   2 = interior GDN `in_proj` + interior `shared_expert` (gate/up/stitched/down) + interior `hc_down`
+///   3 = mask 2 + interior `out_proj` (2048x4096) on interior layers at `m >= MIN`
 pub const v21_pf_nvfp4_mask_env = "TF_THOR_V21_PF_NVFP4_MASK";
+/// V22 Strike G3: opt-in Hybrid Prefill-MXFP8 / Decode-NVFP4 policy (default OFF = 0).
+/// When `TF_THOR_DENSE_RHT4=1 TF_THOR_HC_RHT4=1` are active for full Arm A decode (`m < 512`),
+/// forces MXFP8 on prefill (`m >= 512`) EXCEPT interior weights opted into `TF_THOR_V21_PF_NVFP4_MASK` at `m >= MIN`.
+pub const v22_hybrid_pf_mx8_env = "TF_THOR_V22_HYBRID_PF_MX8";
+pub const v22_hybrid_pf_mx8_min_m: usize = 512;
 pub const v21_pf_nvfp4_min_env = "TF_THOR_V21_PF_NVFP4_MIN";
 pub const v21_pf_nvfp4_skip_first_env = "TF_THOR_V21_PF_NVFP4_SKIP_FIRST";
 pub const v21_pf_nvfp4_skip_last_env = "TF_THOR_V21_PF_NVFP4_SKIP_LAST";
@@ -122,7 +128,13 @@ pub fn v21PfNvfp4MaskFrom(v: ?[]const u8) u8 {
     const s = v orelse return 0;
     if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
     if (std.mem.eql(u8, s, "2")) return 2;
+    if (std.mem.eql(u8, s, "3")) return 3;
     return 0;
+}
+
+pub fn v22HybridPfMx8Wanted(v: ?[]const u8) bool {
+    const s = v orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
 }
 
 pub fn v21PfNvfp4MinFrom(v: ?[]const u8) usize {
@@ -853,6 +865,7 @@ pub const Thor = struct {
     v21_pf_nvfp4_min: usize = v21_pf_nvfp4_default_min,
     v21_pf_nvfp4_skip_first: usize = v21_pf_nvfp4_default_skip_first,
     v21_pf_nvfp4_skip_last: usize = v21_pf_nvfp4_default_skip_last,
+    v22_hybrid_pf_mx8: bool = false,
     l2_pin_on: bool = true,
     stream_set_attr: ?StreamSetAttr = null,
     stream_is_capturing: ?StreamIsCapturing = null,
@@ -865,6 +878,7 @@ pub const Thor = struct {
     hc_up_prepared: usize = 0,
     out_proj_main_prepared: usize = 0,
     out_proj_main_all_mx8: bool = true,
+    out_proj_pf_all_mx8: bool = true,
     main_model_sealed: bool = false,
     max_cache_bytes: usize = default_cache_mb << 20,
     cache_bytes: usize = 0,
@@ -937,6 +951,7 @@ pub const Thor = struct {
         const v21_pf_nvfp4_min = v21PfNvfp4MinFrom(if (std.c.getenv(v21_pf_nvfp4_min_env)) |v| std.mem.span(v) else null);
         const v21_pf_nvfp4_skip_first = v21PfNvfp4SkipFrom(if (std.c.getenv(v21_pf_nvfp4_skip_first_env)) |v| std.mem.span(v) else null, v21_pf_nvfp4_default_skip_first);
         const v21_pf_nvfp4_skip_last = v21PfNvfp4SkipFrom(if (std.c.getenv(v21_pf_nvfp4_skip_last_env)) |v| std.mem.span(v) else null, v21_pf_nvfp4_default_skip_last);
+        const v22_hybrid_pf_mx8_req = v22HybridPfMx8Wanted(if (std.c.getenv(v22_hybrid_pf_mx8_env)) |v| std.mem.span(v) else null);
         const mx8_wanted = enabled(if (std.c.getenv(mx8_gemm_env)) |v| std.mem.span(v) else null);
         const mx8_min_n = mx8MinNFrom(if (std.c.getenv(mx8_min_n_env)) |v| std.mem.span(v) else null);
         const mx8_min_k = mx8MinKFromV161(if (std.c.getenv(mx8_min_k_env)) |v| std.mem.span(v) else null, v161_c64_tcgen05_on);
@@ -997,6 +1012,7 @@ pub const Thor = struct {
         const rht4_nvfp4_on = rht4_nvfp4_wanted and max_cache_bytes > 0 and layout_create_raw != null and repack_rht4_nvfp4 != null and quant_rht4_nvfp4 != null;
         const mx8_nvfp4_on = mx8_nvfp4_wanted and max_cache_bytes > 0 and layout_create_raw != null and quant_rht4_nvfp4 != null;
         const v21_pf_nvfp4_mask: u8 = if (v21_pf_nvfp4_mask_req != 0 and max_cache_bytes > 0 and layout_create_raw != null and quant_rht4_nvfp4 != null) v21_pf_nvfp4_mask_req else 0;
+        const v22_hybrid_pf_mx8 = v22_hybrid_pf_mx8_req and mx8_on and repack_rht4 != null;
         var l2_max_win: usize = 0;
         var lib = d.lib;
         const set_attr = if (l2_pin_on) lib.lookup(StreamSetAttr, "cuStreamSetAttribute") else null;
@@ -1072,6 +1088,7 @@ pub const Thor = struct {
             .v21_pf_nvfp4_min = v21_pf_nvfp4_min,
             .v21_pf_nvfp4_skip_first = v21_pf_nvfp4_skip_first,
             .v21_pf_nvfp4_skip_last = v21_pf_nvfp4_skip_last,
+            .v22_hybrid_pf_mx8 = v22_hybrid_pf_mx8,
             .l2_pin_on = l2_pin_on,
             .stream_set_attr = if (l2_max_win > 0) set_attr else null,
             .stream_is_capturing = stream_is_capturing,
@@ -1111,6 +1128,14 @@ pub const Thor = struct {
                 v21_pf_nvfp4_min,
                 v21_pf_nvfp4_skip_first,
                 v21_pf_nvfp4_skip_last,
+            });
+        }
+        if (v22_hybrid_pf_mx8) {
+            std.log.info("thor lane v22 hybrid prefill-MXFP8/decode-NVFP4 active: RHT4 stays NVFP4 for m < {d}, MXFP8 for m >= {d} (except PF_NVFP4_MASK={d} interior @ m >= {d})", .{
+                v22_hybrid_pf_mx8_min_m,
+                v22_hybrid_pf_mx8_min_m,
+                v21_pf_nvfp4_mask,
+                v21_pf_nvfp4_min,
             });
         }
         return t;
@@ -1261,7 +1286,28 @@ pub const Thor = struct {
             t.act_cache.valid = false;
             t.prequant.clearAll();
         }
-        if (w.mode == .mxfp8 and t.v21_pf_nvfp4_mask != 0 and t.isV21PfNvfp4Weight(w.codes)) {
+        if (t.v22_hybrid_pf_mx8 and w.mode == .rht4) {
+            // V22 Strike G3: pre-cache MXFP8 (via repack_rht4_mx8) + bucket 0 plans for prefill (m >= 512)
+            // alongside decode NVFP4 (`cached_nvfp4`) so runtime prefill & GDN 2D split hit zero alloc/repack!
+            if (t.useMx8(default_min_rows, w)) {
+                if ((t.getOrCacheMx8(s, w) catch null) != null) {
+                    if (w.n % 8 == 0) _ = t.planMx8Bucket(s, default_min_rows, w.n, k, .bf16, 0) catch {};
+                    _ = t.planMx8Bucket(s, default_min_rows, w.n, k, .f32, 0) catch {};
+                }
+            } else if (t.v161_c64_tcgen05_on and t.useMx8Padded(default_min_rows, w)) {
+                const n_eff = paddedN(w);
+                if ((t.getOrCacheMx8WithN(s, w, n_eff) catch null) != null) {
+                    _ = t.planMx8Bucket(s, default_min_rows, n_eff, k, .f32, 0) catch {};
+                }
+            }
+            t.act_cache.valid = false;
+            t.prequant.clearAll();
+        }
+        if (w.n == 2048 and w.k == 4096) {
+            const is_pf_mx8 = !t.useNvfp4(16384, w) and t.useMx8(v22_hybrid_pf_mx8_min_m, w) and t.cached_mx8.contains(w.codes);
+            if (!is_pf_mx8) t.out_proj_pf_all_mx8 = false;
+        }
+        if ((w.mode == .mxfp8 or (t.v22_hybrid_pf_mx8 and w.mode == .rht4)) and t.v21_pf_nvfp4_mask != 0 and t.isV21PfNvfp4Weight(w.codes)) {
             // V21 Strike 1B: pre-cache RHT-64 NVFP4 alongside MXFP8 for interior layer at `m >= v21_pf_nvfp4_min`.
             if (t.useNvfp4(t.v21_pf_nvfp4_min, w)) {
                 if ((t.getOrCacheNvfp4(s, w) catch null) != null) {
@@ -1373,10 +1419,18 @@ pub const Thor = struct {
             m >= t.v21_pf_nvfp4_min and t.v21_pf_nvfp4_weights.contains(codes);
     }
 
+    /// V22 Strike G3: when `TF_THOR_V22_HYBRID_PF_MX8=1`, `.rht4` weights keep native NVFP4/RHT4 on decode (`m < 512`)
+    /// and on interior `PF_NVFP4_MASK` layers at `m >= v21_pf_nvfp4_min`, switching to MXFP8 on all other prefill (`m >= 512`).
+    pub fn v22Rht4AllowsNvfp4(t: *const Thor, m: usize, codes: u64) bool {
+        if (!t.v22_hybrid_pf_mx8) return true;
+        if (m < v22_hybrid_pf_mx8_min_m) return true;
+        return t.v21PfNvfp4Matches(m, codes);
+    }
+
     pub fn useNvfp4Padded(t: *const Thor, m: usize, w: qmmf.Weight) bool {
         if (!t.v161_c64_tcgen05_on) return false;
         const ok_fp4 = w.mode == .fp4 and t.fp4_nvfp4;
-        const ok_rht4 = w.mode == .rht4 and t.rht4_nvfp4 and w.row_scales != 0;
+        const ok_rht4 = w.mode == .rht4 and t.rht4_nvfp4 and w.row_scales != 0 and t.v22Rht4AllowsNvfp4(m, w.codes);
         const ok_mx8 = w.mode == .mxfp8 and (t.mx8_nvfp4 or t.v21PfNvfp4Matches(m, w.codes));
         if (!ok_fp4 and !ok_rht4 and !ok_mx8) return false;
         const n_eff = paddedN(w);
@@ -1563,7 +1617,7 @@ pub const Thor = struct {
     /// Whether this call can use native Blackwell block-scaled NVFP4 VEC16_UE4M3 cuBLASLt (1,035 TF ootst).
     fn useNvfp4(t: *const Thor, m: usize, w: qmmf.Weight) bool {
         const ok_fp4 = w.mode == .fp4 and t.fp4_nvfp4;
-        const ok_rht4 = w.mode == .rht4 and t.rht4_nvfp4 and w.row_scales != 0;
+        const ok_rht4 = w.mode == .rht4 and t.rht4_nvfp4 and w.row_scales != 0 and t.v22Rht4AllowsNvfp4(m, w.codes);
         const ok_mx8 = w.mode == .mxfp8 and (t.mx8_nvfp4 or t.v21PfNvfp4Matches(m, w.codes));
         if (!ok_fp4 and !ok_rht4 and !ok_mx8) return false;
         if (w.n < t.nvfp4_min_n or w.k < t.nvfp4_min_k or w.n % 16 != 0 or w.k % 128 != 0) return false;
@@ -3094,7 +3148,8 @@ pub fn takePendingGdn2dGlobal(s: Stream, y_proj: u64, m: usize) ?PendingGdn2dHan
 pub fn tryAcquireOutProjMxfp8(s: Stream, m: usize, k: usize) ?ScratchSlice {
     if (k != 4096) return null;
     const t = active_thor.load(.acquire) orelse return null;
-    if (!t.f1_epiq_on or t.out_proj_prepared == 0 or !t.out_proj_all_mx8) return null;
+    const ok_mx8 = t.out_proj_all_mx8 or (t.v22_hybrid_pf_mx8 and m >= v22_hybrid_pf_mx8_min_m and t.out_proj_pf_all_mx8);
+    if (!t.f1_epiq_on or t.out_proj_prepared == 0 or !ok_mx8) return null;
     return t.tryAcquireScratch(s, m, k, .mx8);
 }
 
@@ -3208,6 +3263,8 @@ test "TF_THOR_LANE: 1 on, 0 off, unset the default; and the row floor keeps deco
     mock_thor.fp4_nvfp4 = true;
     mock_thor.rht4_nvfp4 = true;
     mock_thor.mx8_nvfp4 = false;
+    mock_thor.v21_pf_nvfp4_mask = 0;
+    mock_thor.v22_hybrid_pf_mx8 = false;
     mock_thor.nvfp4_min_n = default_nvfp4_min_n;
     mock_thor.nvfp4_min_k = default_nvfp4_min_k;
     const dense_shapes = [_][2]u32{
@@ -3607,6 +3664,8 @@ test "V16.1-L4 C64 tcgen05 env gating, mx8_min_k=256 (35B & 80B), padded-N hc_do
     mock.fp4_nvfp4 = true;
     mock.rht4_nvfp4 = true;
     mock.mx8_nvfp4 = false;
+    mock.v21_pf_nvfp4_mask = 0;
+    mock.v22_hybrid_pf_mx8 = false;
     mock.c64_tcgen05_on = true;
     mock.v161_c64_tcgen05_on = true;
     mock.v165_decode_prequant_on = false;
@@ -3735,6 +3794,8 @@ test "V16.3-L2b MIN_M=64 tcgen05 bucket selection, C1/C4/C8 guard (M<=48 unaffec
     mock.fp4_nvfp4 = true;
     mock.rht4_nvfp4 = true;
     mock.mx8_nvfp4 = false;
+    mock.v21_pf_nvfp4_mask = 0;
+    mock.v22_hybrid_pf_mx8 = false;
     mock.c64_tcgen05_on = true;
     mock.v161_c64_tcgen05_on = true;
     mock.v165_decode_prequant_on = false;
@@ -3824,6 +3885,8 @@ test "V16.5 MX8_MIN_M=64 enforces HARD QUALITY LAW (NVFP4 >= 128), PLE0 BF16 cac
     mock.fp4_nvfp4 = true;
     mock.rht4_nvfp4 = true;
     mock.mx8_nvfp4 = false;
+    mock.v21_pf_nvfp4_mask = 0;
+    mock.v22_hybrid_pf_mx8 = false;
     mock.c64_tcgen05_on = true;
     mock.v161_c64_tcgen05_on = true;
     mock.v165_decode_prequant_on = true;
@@ -3967,4 +4030,92 @@ test "V21 >=2% autotune hysteresis and selective interior NVFP4 mask (ALDRISE V8
         try std.testing.expectEqual(expected, v21PfNvfp4AllowsLayer(li, 40, 8, 8));
     }
     try std.testing.expect(!v21PfNvfp4AllowsLayer(0, 40, 20, 20));
+}
+
+
+test "V22 Strike G3: Hybrid Prefill-MXFP8 / Decode-NVFP4 policy & PF_NVFP4_MASK=3" {
+    const t = std.testing;
+    try t.expect(!v22HybridPfMx8Wanted(null));
+    try t.expect(!v22HybridPfMx8Wanted("0"));
+    try t.expect(v22HybridPfMx8Wanted("1"));
+    try t.expect(v22HybridPfMx8Wanted("true"));
+    try t.expectEqual(@as(u8, 3), v21PfNvfp4MaskFrom("3"));
+
+    var mock: Thor = undefined;
+    mock.gpa = t.allocator;
+    mock.min_rows = 128;
+    mock.mx8_min_rows = 128;
+    mock.c64_tcgen05_on = true;
+    mock.v161_c64_tcgen05_on = true;
+    mock.mx8_gemm = true;
+    mock.mx8_min_n = 512;
+    mock.mx8_min_k = 256;
+    mock.nvfp4_min_n = 512;
+    mock.nvfp4_min_k = 256;
+    mock.fp4_nvfp4 = false;
+    mock.rht4_nvfp4 = true;
+    mock.mx8_nvfp4 = false;
+    mock.max_cache_bytes = 1 << 30;
+    mock.repack_rht4 = .{ .d = undefined, .handle = @ptrFromInt(0x10) };
+    mock.quant_rht4_nvfp4 = .{ .d = undefined, .handle = @ptrFromInt(0x20) };
+    mock.v21_pf_nvfp4_mask = 2;
+    mock.v21_pf_nvfp4_min = 8192;
+    mock.v21_pf_nvfp4_weights = .empty;
+    defer mock.v21_pf_nvfp4_weights.deinit(t.allocator);
+    mock.marked = .empty;
+    defer mock.marked.deinit(t.allocator);
+    mock.cached_nvfp4 = .empty;
+    defer mock.cached_nvfp4.deinit(t.allocator);
+    mock.cached_mx8 = .empty;
+    defer mock.cached_mx8.deinit(t.allocator);
+
+    const w_outer: qmmf.Weight = .{ .mode = .rht4, .codes = 0xA01, .scales = 2, .row_scales = 3, .scale = 1.0, .n = 12352, .k = 2048, .npad = 12416 };
+    const w_inner: qmmf.Weight = .{ .mode = .rht4, .codes = 0xA02, .scales = 2, .row_scales = 3, .scale = 1.0, .n = 12352, .k = 2048, .npad = 12416 };
+    const w_hc_outer: qmmf.Weight = .{ .mode = .rht4, .codes = 0xA03, .scales = 2, .row_scales = 3, .scale = 1.0, .n = 260, .k = 8192, .npad = 384 };
+    const w_hc_inner: qmmf.Weight = .{ .mode = .rht4, .codes = 0xA04, .scales = 2, .row_scales = 3, .scale = 1.0, .n = 260, .k = 8192, .npad = 384 };
+    for ([_]qmmf.Weight{ w_outer, w_inner }) |w| {
+        try mock.marked.put(t.allocator, w.codes, {});
+        try mock.cached_nvfp4.put(t.allocator, w.codes, .{ .buf = .{ .d = undefined, .ptr = 1, .len = 1 }, .sf_off = 0, .w_inv_gs = 1.0, .n_eff = w.n });
+        try mock.cached_mx8.put(t.allocator, w.codes, .{ .buf = .{ .d = undefined, .ptr = 2, .len = 1 }, .sf_off = 0, .n_eff = w.n });
+    }
+    for ([_]qmmf.Weight{ w_hc_outer, w_hc_inner }) |w| {
+        try mock.marked.put(t.allocator, w.codes, {});
+        try mock.cached_nvfp4.put(t.allocator, w.codes, .{ .buf = .{ .d = undefined, .ptr = 3, .len = 1 }, .sf_off = 0, .w_inv_gs = 1.0, .n_eff = 272 });
+        try mock.cached_mx8.put(t.allocator, w.codes, .{ .buf = .{ .d = undefined, .ptr = 4, .len = 1 }, .sf_off = 0, .n_eff = 272 });
+    }
+    try mock.registerV21PfNvfp4Weight(w_inner.codes);
+    try mock.registerV21PfNvfp4Weight(w_hc_inner.codes);
+
+    // Default OFF: 100% b707129 invariance (RHT4 stays NVFP4 at all m >= 128).
+    mock.v22_hybrid_pf_mx8 = false;
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(128, w_outer));
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(512, w_outer));
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(16384, w_outer));
+
+    // Hybrid ON: decode (<512) keeps NVFP4/RHT4; prefill (>=512) uses MXFP8 EXCEPT masked interior @ >= 8192!
+    mock.v22_hybrid_pf_mx8 = true;
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(128, w_outer));
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(511, w_outer));
+    try t.expectEqual(@as(?ActKind, .mx8), mock.weightActKind(512, w_outer));
+    try t.expectEqual(@as(?ActKind, .mx8), mock.weightActKind(4096, w_inner));
+    try t.expectEqual(@as(?ActKind, .mx8), mock.weightActKind(16384, w_outer));
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(8192, w_inner));
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(16384, w_inner));
+
+    // Padded-N hc_down follows the exact same rule:
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKindPadded(256, w_hc_outer));
+    try t.expectEqual(@as(?ActKind, .mx8), mock.weightActKindPadded(512, w_hc_inner));
+    try t.expectEqual(@as(?ActKind, .mx8), mock.weightActKindPadded(16384, w_hc_outer));
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKindPadded(16384, w_hc_inner));
+
+    // Mask=3 interior out_proj (2048x4096): NVFP4 at decode (<512) and long prefill (>=8192), MXFP8 at 512..8191.
+    const w_out_inner: qmmf.Weight = .{ .mode = .rht4, .codes = 0xA05, .scales = 2, .row_scales = 3, .scale = 1.0, .n = 2048, .k = 4096, .npad = 2048 };
+    try mock.marked.put(t.allocator, w_out_inner.codes, {});
+    try mock.cached_nvfp4.put(t.allocator, w_out_inner.codes, .{ .buf = .{ .d = undefined, .ptr = 5, .len = 1 }, .sf_off = 0, .w_inv_gs = 1.0, .n_eff = 2048 });
+    try mock.cached_mx8.put(t.allocator, w_out_inner.codes, .{ .buf = .{ .d = undefined, .ptr = 6, .len = 1 }, .sf_off = 0, .n_eff = 2048 });
+    mock.v21_pf_nvfp4_mask = 3;
+    try mock.registerV21PfNvfp4Weight(w_out_inner.codes);
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(128, w_out_inner));
+    try t.expectEqual(@as(?ActKind, .mx8), mock.weightActKind(4096, w_out_inner));
+    try t.expectEqual(@as(?ActKind, .nvfp4_rht4), mock.weightActKind(16384, w_out_inner));
 }

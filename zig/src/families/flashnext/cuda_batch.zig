@@ -347,14 +347,15 @@ pub fn v17L39LiveTailRows(
 /// V20: Keep V19.1 2D G=2 GDN (`tryV19Gdn2dG4`) active across internal prompt-cache marks (`at < pos0 + n`)
 /// by partitioning `[0, n)` on 128-row MXFP8 scale-tile boundaries into bulk 2D segments + <=128-row mark tiles.
 /// Eliminates the ~45 ms (32K) / ~90 ms (64K) silent fallback to V18 unstripped `gdnBlock` on marked chat prompts!
-/// Default ON (active whenever `TF_THOR_V19_GDN_2D_G4=1`); disable with `TF_THOR_V20_GDN_INPASS_MARKS=0`.
+/// V22 Strike D3 fix: default OFF (opt-in via `TF_THOR_V20_GDN_INPASS_MARKS=1`) so internal prompt-cache marks
+/// never diverge from unsplit `runGdn2dG4` (`code_edit` n=738 mark=733 `Plain === Spec` 15/15 + 56 -> 323 tok/s fix).
 pub const v20_gdn_inpass_marks_env = "TF_THOR_V20_GDN_INPASS_MARKS";
 
 pub fn v20GdnInPassMarksEnabledFor(raw: ?[]const u8) bool {
-    const s = raw orelse return true;
+    const s = raw orelse return false;
     const t = std.mem.trim(u8, s, " \t\r\n");
-    if (t.len == 0) return true;
-    return !(std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off"));
+    if (t.len == 0) return false;
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
 }
 
 pub fn v20GdnInPassMarksEnabled() bool {
@@ -501,6 +502,44 @@ fn resolveV21QsaSelect(mod: cuda.Module, tier: usize) ?cuda.Function {
         }
     }
     return v21_qsa_select_cache.fns[tier];
+}
+
+const V22Blk16SelectSpec = struct { name: [:0]const u8, threads: u32 };
+const v22_blk16_select_specs = [_]V22Blk16SelectSpec{
+    .{ .name = "tf_thor_select_v22_blk16_hybrid_128_8", .threads = 128 },
+    .{ .name = "tf_thor_select_v22_blk16_hybrid_128_16", .threads = 128 },
+    .{ .name = "tf_thor_select_v22_blk16_hybrid_256_16", .threads = 256 },
+    .{ .name = "tf_thor_select_v22_blk16_hybrid_256_32", .threads = 256 },
+    .{ .name = "tf_thor_select_v22_blk16_hybrid_512_32", .threads = 512 },
+    .{ .name = "tf_thor_select_v22_blk16_hybrid_512_64", .threads = 512 },
+};
+const V22Blk16SelectCache = struct {
+    mod_handle: u64 = 0,
+    fns: [v22_blk16_select_specs.len]?cuda.Function = @splat(null),
+};
+var v22_blk16_select_cache: V22Blk16SelectCache = .{};
+
+fn resolveV22Blk16Select(mod: cuda.Module, tier: usize) ?cuda.Function {
+    const h: u64 = if (mod.handle) |p| @intFromPtr(p) else 0;
+    if (h == 0) return null;
+    if (v22_blk16_select_cache.mod_handle != h) {
+        v22_blk16_select_cache.mod_handle = h;
+        for (v22_blk16_select_specs, 0..) |sp, i| {
+            v22_blk16_select_cache.fns[i] = mod.function(sp.name) catch null;
+        }
+    }
+    return v22_blk16_select_cache.fns[tier];
+}
+
+/// Exact host twin of `thor_sel::v18_hybrid_exact_r0` so unified V22 select launches zero dummy tail CTAs.
+pub fn v22HybridExactR0(p0_val: usize, rows: usize, exact_from_pos: c_int) usize {
+    const rel: isize = if (exact_from_pos >= 0)
+        @as(isize, exact_from_pos) - @as(isize, @intCast(p0_val))
+    else
+        @as(isize, @intCast(rows)) + @as(isize, exact_from_pos);
+    if (rel <= 0) return 0;
+    if (rel >= @as(isize, @intCast(rows))) return rows;
+    return @as(usize, @intCast(rel)) & ~@as(usize, 15);
 }
 
 const MediaRopeLutCache = struct {
@@ -1328,7 +1367,7 @@ pub fn Pass(comptime Tri: type) type {
             const group: usize = if (!fused) att_rows else if (use_compact) ta.fusedRows() else parts.fused_rows;
             const tail_rem = if (need_attn) (tail_span % group) else 0;
             const all_tc = fused and (tail_rem == 0 or tail_rem >= thor_attn_mod.tc_min_rows) and
-                group <= thor_attn_mod.tc_max_rows and (self.pos0 + n) <= thor_attn_mod.tc_key_reach and
+                group <= ta.maxTcRows() and (self.pos0 + n) <= thor_attn_mod.tc_key_reach and
                 thor_attn_mod.keyLimit(self.pos0 + n, self.seq.cap) <= ta.bf16_kv_max_keys;
 
             // When attention runs (`need_attn`), guarantee fused contig-gate TC path handles 100% of groups so legacy
@@ -1701,52 +1740,113 @@ pub fn Pass(comptime Tri: type) type {
                 const sel_stride: usize = if (cbufs) |cb| cb.idw else idw;
                 const sel_idw_arg: c_int = if (cbufs) |cb| -@as(c_int, @intCast(cb.idw)) else cint(idw);
 
-                var r0 = g0;
-                while (r0 < g0 + gm) : (r0 += att_rows) {
-                    const m = @min(att_rows, g0 + gm - r0);
-                    const ends = self.pos0 + r0 + m;
-                    if (ends > self.seq.cap) return error.UnexpectedTensor;
-                    const pos = at.pos + (r0 / att_rows) * 16;
-                    const iq = at.iq + r0 * index_heads * index_dim * 2;
-                    const sel = r0 - g0; // this block's rows in the selection buffers
-                    var scores_bf16 = false;
-                    if (ends / ratio > top) {
-                        const blocks = @min(nb, cdiv(ends, ratio));
-                        const sc_res = try thor_pass.scores(self, iq, pooled, pos, self.seq.scores, nb, m, blocks, n, h, pg);
-                        if (sc_res == .unhandled) {
-                            try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, blocks, pg);
-                        } else {
-                            scores_bf16 = (sc_res == .bf16);
-                        }
-                    }
-                    var a: cuda.Args = .{};
-                    a.add(self.seq.scores);
-                    a.add(pos);
-                    a.add(base_ids + sel * sel_stride * 4);
-                    a.add(base_nk + sel * 4);
-                    a.add(base_spr + sel * 4);
-                    a.add(cint(nb));
-                    a.add(sel_idw_arg);
-                    a.add(cint(top));
-                    a.add(cint(ratio));
-                    const sel_blocks = @min(nb, ends / ratio);
-                    var v21_sel_done = false;
-                    if (v21QsaTop512Enabled() and !scores_bf16 and sel_blocks > top) {
-                        if (self.k.thor_select) |ts| {
-                            const tier = v21QsaSelectTier(sel_blocks);
-                            if (resolveV21QsaSelect(ts.mod, tier)) |fn_v21| {
-                                try cuda.launch.launch(fn_v21, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = v21_qsa_specs[tier].threads } }, self.stream, &a);
-                                v21_sel_done = true;
+                var v22_scores_sel_done = false;
+                if (fused and g_compact and pg.pt == 0 and h.eql(.full) and self.seq.kv_nvfp4 and
+                    self.lanes.len == 0 and g0 % att_rows == 0 and gm >= 16 and (self.pos0 + g0 + gm) <= self.seq.cap)
+                {
+                    if (self.k.thor_attn) |ta| if (self.k.thor_scores) |ts_sc| if (self.k.thor_select) |ts_sel| {
+                        const thor_scores_mod = @import("cuda_thor_scores.zig");
+                        const d2_sc = ta.v22_kv4_scores_opt == 1 or ta.v22_kv4_scores_opt == 3;
+                        const union_v18_guaranteed = ta.v18_attn_blk16_fast and ta.tc_union_v18_blk16 != null and
+                            ta.tc_fwd_mxf8_hv_v18_blk16 != null and !ta.v15_dsa_gr8 and ta.v17_dsa_2cta_mode != 2 and
+                            !ta.v19_attn_tma_bt128 and ta.effectiveFp8Mode() == .mxf8_hv and
+                            thor_attn_mod.keyLimit(self.pos0 + n, self.seq.cap) <= ta.bf16_kv_max_keys;
+                        if (d2_sc and union_v18_guaranteed and ts_sc.hasBf16() and ts_sel.hasBf16() and
+                            ts_sc.v18_tail_exact > 0 and n >= thor_scores_mod.min_rows and n >= thor_sel_mod.min_rows and
+                            thor_scores_mod.getChunkEnd(self.stream) != null)
+                        {
+                            const exact_from = thor_scores_mod.hybridExactFromPos(self.stream, ts_sc.v18_tail_exact);
+                            if (exact_from >= 0) {
+                                const groups_g = cdiv(gm, 16);
+                                const exact_r0 = v22HybridExactR0(self.pos0 + g0, gm, exact_from);
+                                const exact_rows = gm - exact_r0;
+                                const max_bf16_rows = @min(n, att_rows) * 2;
+                                if (groups_g + exact_rows <= max_bf16_rows) {
+                                    const ends_g = self.pos0 + g0 + gm;
+                                    const p0_g = at.pos + (g0 / att_rows) * 16;
+                                    const iq_g = at.iq + g0 * index_heads * index_dim * 2;
+                                    const sel_blocks_g = @min(nb, ends_g / ratio);
+                                    const tier = thor_sel_mod.pick(sel_blocks_g);
+                                    if (resolveV22Blk16Select(ts_sel.mod, tier)) |fn_sel| {
+                                        var sc_ok = true;
+                                        if (ends_g / ratio > top) {
+                                            const blocks_g = @min(nb, cdiv(ends_g, ratio));
+                                            sc_ok = try ta.runV22ScoresBlk16Hybrid(self.stream, iq_g, pooled, p0_g, self.seq.scores, nb, gm, blocks_g, exact_from);
+                                        }
+                                        if (sc_ok) {
+                                            var ha: cuda.Args = .{};
+                                            ha.add(self.seq.scores);
+                                            ha.add(p0_g);
+                                            ha.add(base_ids);
+                                            ha.add(base_nk);
+                                            ha.add(base_spr);
+                                            ha.add(cint(nb));
+                                            ha.add(sel_idw_arg);
+                                            ha.add(cint(top));
+                                            ha.add(cint(ratio));
+                                            ha.add(cint(gm));
+                                            ha.add(exact_from);
+                                            const sel_grid = groups_g + exact_rows;
+                                            try cuda.launch.launch(fn_sel, .{
+                                                .grid = .{ .x = @intCast(sel_grid) },
+                                                .block = .{ .x = v22_blk16_select_specs[tier].threads },
+                                            }, self.stream, &ha);
+                                            v22_scores_sel_done = true;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
-                    if (!v21_sel_done) {
-                        try thor_pass.select(self, &a, n, m, sel_blocks, scores_bf16);
-                    }
-                    if (!fused) {
-                        const chunks = cdiv(@min(ends, wt.dense_keys), 512);
-                        try thor_pass.attnChunks(self, at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
-                        try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
+                    };
+                }
+                if (!v22_scores_sel_done) {
+                    var r0 = g0;
+                    while (r0 < g0 + gm) : (r0 += att_rows) {
+                        const m = @min(att_rows, g0 + gm - r0);
+                        const ends = self.pos0 + r0 + m;
+                        if (ends > self.seq.cap) return error.UnexpectedTensor;
+                        const pos = at.pos + (r0 / att_rows) * 16;
+                        const iq = at.iq + r0 * index_heads * index_dim * 2;
+                        const sel = r0 - g0; // this block's rows in the selection buffers
+                        var scores_bf16 = false;
+                        if (ends / ratio > top) {
+                            const blocks = @min(nb, cdiv(ends, ratio));
+                            const sc_res = try thor_pass.scores(self, iq, pooled, pos, self.seq.scores, nb, m, blocks, n, h, pg);
+                            if (sc_res == .unhandled) {
+                                try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, blocks, pg);
+                            } else {
+                                scores_bf16 = (sc_res == .bf16);
+                            }
+                        }
+                        var a: cuda.Args = .{};
+                        a.add(self.seq.scores);
+                        a.add(pos);
+                        a.add(base_ids + sel * sel_stride * 4);
+                        a.add(base_nk + sel * 4);
+                        a.add(base_spr + sel * 4);
+                        a.add(cint(nb));
+                        a.add(sel_idw_arg);
+                        a.add(cint(top));
+                        a.add(cint(ratio));
+                        const sel_blocks = @min(nb, ends / ratio);
+                        var v21_sel_done = false;
+                        if (v21QsaTop512Enabled() and !scores_bf16 and sel_blocks > top) {
+                            if (self.k.thor_select) |ts| {
+                                const tier = v21QsaSelectTier(sel_blocks);
+                                if (resolveV21QsaSelect(ts.mod, tier)) |fn_v21| {
+                                    try cuda.launch.launch(fn_v21, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = v21_qsa_specs[tier].threads } }, self.stream, &a);
+                                    v21_sel_done = true;
+                                }
+                            }
+                        }
+                        if (!v21_sel_done) {
+                            try thor_pass.select(self, &a, n, m, sel_blocks, scores_bf16);
+                        }
+                        if (!fused) {
+                            const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                            try thor_pass.attnChunks(self, at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
+                            try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
+                        }
                     }
                 }
                 if (fused) {
@@ -2608,10 +2708,15 @@ test "V16.1 grouped attn64 planner and disjoint lanes_dev RLANE layout across C6
 
 test "V20 planV19GdnMarkSegments partitions marked 32K/64K chunks on 128-row MXFP8 tile boundaries" {
     const t = std.testing;
-    try t.expect(v20GdnInPassMarksEnabledFor(null));
+    // V22 Strike D3: default OFF so code_edit (n=738, internal mark=733) keeps 15/15 Plain === Spec.
+    try t.expect(!v20GdnInPassMarksEnabledFor(null));
     try t.expect(v20GdnInPassMarksEnabledFor("1"));
     try t.expect(!v20GdnInPassMarksEnabledFor("0"));
     try t.expect(!v20GdnInPassMarksEnabledFor("false"));
+    // V22 Strike D2 exact_r0 host/device parity:
+    try t.expectEqual(@as(usize, 2048), v22HybridExactR0(0, 2048, 32704));
+    try t.expectEqual(@as(usize, 1984), v22HybridExactR0(30720, 2048, 32704));
+    try t.expectEqual(@as(usize, 0), v22HybridExactR0(32704, 64, 32704));
 
     // Exp 0.3 chat_32k_stream Chunk 1: n=32768, marks at at=29 (system prompt) and at=32640 (tail_mark).
     // Must isolate [0..128) into 1 mark_tile, keep [128..32640) = 32,512 rows (99.2%) on V19.1 2D G=2, then [32640..32768)!

@@ -44,6 +44,16 @@ pub const v19_kv4_strip_l2_env = "TF_THOR_V19_KV4_STRIP_L2";
 pub const v19_kv4_strip_rows_env = "TF_THOR_V19_KV4_STRIP_ROWS";
 pub const v19_default_kv4_strip_rows: usize = 1280;
 pub const v19_compact_qkv_pw: usize = 5760;
+/// V22 Strike D1 opt-in bit-exact DSA attention + split-merge optimization (default OFF = 0):
+/// 1 = V22 timed-bar + 4-stage prefetch + Snake-HK + smart split (rem<=10, kills rem=16 wound) + coalesced split_merge_v22
+/// 2 = Mode 1 + group=2560 exact 16.0-wave 20-SM chunking
+/// 3 = Pure bit-exact kernel ablation (V22 kernel + coalesced split_merge_v22 + Snake-HK, keeping baseline rem=16 split)
+pub const v22_attn_split_opt_env = "TF_THOR_V22_ATTN_SPLIT_OPT";
+/// V22 Strike D2 opt-in bit-exact KV4 prep + unified gm-row 64-row scores + warp-hist select (default OFF = 0):
+/// 1 = Full D2 (lean v22_kv4_prep_strip_mxf8 + unified 64-row scores_v22 + warp-hist zero-dead-store select_v22)
+/// 2 = Prep-only (lean v22_kv4_prep_strip_mxf8)
+/// 3 = Scores+Select-only (unified 64-row scores_v22 + warp-hist zero-dead-store select_v22)
+pub const v22_kv4_scores_opt_env = "TF_THOR_V22_KV4_SCORES_OPT";
 pub const capability = 110;
 pub const symbol = "tf_thor_attn";
 pub const union_d8_symbol = "tf_thor_union_d8";
@@ -120,6 +130,15 @@ pub const v19_prep_lut_symbol = "tf_thor_v19_kv4_prep_lut";
 pub const v19_prep_lut_paged_symbol = "tf_thor_v19_kv4_prep_lut_paged";
 pub const v19_prep_strip_symbol = "tf_thor_v19_kv4_prep_strip";
 pub const v19_prep_strip_paged_symbol = "tf_thor_v19_kv4_prep_strip_paged";
+pub const tc_d8_mxf8_hv_v22_blk16_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v22_blk16";
+pub const tc_d8_mxf8_hv_v22_blk16_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v22_blk16_split";
+pub const tc_d8_mxf8_hv_v22_blk16_epiq_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v22_blk16_epiq";
+pub const tc_d8_mxf8_hv_v22_blk16_epiq_split_symbol = "tf_thor_attn_tc_d8_mxf8_hv_v22_blk16_epiq_split";
+pub const split_merge_v22_symbol = "tf_thor_attn_split_merge_v22";
+pub const split_merge_mxf8_v22_symbol = "tf_thor_attn_split_merge_mxf8_v22";
+pub const v22_prep_strip_mxf8_symbol = "tf_thor_v22_kv4_prep_strip_mxf8";
+pub const v22_prep_strip_mxf8_paged_symbol = "tf_thor_v22_kv4_prep_strip_mxf8_paged";
+pub const v22_scores_blk16_hybrid_symbol = "tf_thor_scores_v22_blk16_hybrid";
 pub const threads: u32 = 128;
 
 /// thor_attn::smem_bytes: 4 warps' key slots (16 rows of 528 bytes) and value slots (64 rows of 144 bytes), the 16 x 72
@@ -129,6 +148,10 @@ pub const smem: u32 = 4 * (16 * 528 + 64 * 144) + 16 * 72 * 2 + 4 * 64 * 4;
 // Native sm_110a tcgen05 16-row union-paged QSA geometry (G = 8, HD = 256, full 1M = 1,048,576-key context).
 pub const tc_gr: usize = 16;
 pub const tc_max_rows: usize = 2048;
+pub const tc_max_rows_v22: usize = 2560;
+pub const v22_scores_rows_cta: usize = 64;
+pub const v22_scores_threads: u32 = 320;
+pub const v22_scores_smem: u32 = 196720;
 pub const tc_min_rows: usize = 16;
 pub const tc_key_reach: usize = 1048576;
 pub const tc_umax: usize = 8208;
@@ -248,6 +271,88 @@ pub fn splitTailPlan(n_tasks: usize, keys: usize) ?SplitPlan {
     return null;
 }
 
+/// V22 smart tail split policy: modes 1/2 skip splitting `rem > 10` (e.g. `rem=16` on 2048-row chunks where
+/// wave-tail utilization is already 80% and split_merge + dirty PO writeback costs ~+150 us net);
+/// mode 0/3 preserves exact baseline `splitTailPlan`.
+pub fn splitTailPlanV22(n_tasks: usize, keys: usize, mode: u8) ?SplitPlan {
+    if (mode == 1 or mode == 2) {
+        const rem = n_tasks % thor_sms;
+        if (rem == 0 or rem > 10) return null;
+    }
+    return splitTailPlan(n_tasks, keys);
+}
+
+/// Parse `TF_THOR_V22_ATTN_SPLIT_OPT` (`0`=OFF default, `1`=V22 kernel+smart split, `2`=+group2560, `3`=ablation keeping rem=16 split).
+pub fn v22AttnSplitOptFrom(v: ?[]const u8) u8 {
+    const raw = v orelse return 0;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false") or std.ascii.eqlIgnoreCase(trimmed, "off")) return 0;
+    if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true") or std.ascii.eqlIgnoreCase(trimmed, "on")) return 1;
+    if (std.mem.eql(u8, trimmed, "2")) return 2;
+    if (std.mem.eql(u8, trimmed, "3")) return 3;
+    return 0;
+}
+
+/// Parse `TF_THOR_V22_KV4_SCORES_OPT` (`0`=OFF default, `1`=full D2 prep+scores+select, `2`=prep-only, `3`=scores+select-only).
+pub fn v22Kv4ScoresOptFrom(v: ?[]const u8) u8 {
+    const raw = v orelse return 0;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false") or std.ascii.eqlIgnoreCase(trimmed, "off")) return 0;
+    if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true") or std.ascii.eqlIgnoreCase(trimmed, "on")) return 1;
+    if (std.mem.eql(u8, trimmed, "2")) return 2;
+    if (std.mem.eql(u8, trimmed, "3")) return 3;
+    return 0;
+}
+
+/// Wave-aligned block chunk for `tf_thor_scores_v22_blk16_hybrid` (64 rows/CTA, 1 CTA/SM -> 20 CTAs/wave on Thor).
+pub fn v22ScoresChunk(rows: usize, blocks: usize) usize {
+    const gx = @max(@as(usize, 1), (rows + v22_scores_rows_cta - 1) / v22_scores_rows_cta);
+    const steps = @max(@as(usize, 1), (blocks + 127) / 128);
+    var per: usize = 1;
+    if (steps >= 8) {
+        // Prefer >= 4 waves (80 CTAs) exact multiple of 20 SMs to hide causal row imbalance while amortizing Q TMA over >=4 K-steps.
+        var found = false;
+        var waves: usize = 4;
+        while (waves <= 10) : (waves += 1) {
+            const total = waves * thor_sms;
+            if (total % gx == 0) {
+                const cand = total / gx;
+                if (cand >= 1 and steps >= cand * 4) {
+                    per = cand;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found) {
+            waves = 1;
+            while (waves <= 6) : (waves += 1) {
+                const total = waves * thor_sms;
+                if (total % gx == 0) {
+                    const cand = total / gx;
+                    if (cand >= 1 and steps >= cand * 2) {
+                        per = cand;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return @max(@as(usize, 1), (steps + per - 1) / per) * 128;
+}
+
+/// Build a 2D BF16 TMA tensor map (`box = {64, box_rows}`, `SWIZZLE_128B`, `L2_256B`, `OOB_FILL_NONE`) for V22 indexer scores.
+fn scoresRowsMap(enc: Encode, x: u64, n: usize, box: u32) !TensorMap {
+    var m: TensorMap = undefined;
+    const dims = [2]u64{ 128, @max(n, 1) };
+    const strides = [1]u64{256};
+    const boxes = [2]u32{ 64, box };
+    const every = [2]u32{ 1, 1 };
+    // CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 9, INTERLEAVE_NONE 0, SWIZZLE_128B 3, L2_PROMOTION_L2_256B 3, OOB_FILL_NONE 0
+    if (enc(&m, 9, 2, @ptrFromInt(x), &dims, &strides, &boxes, &every, 0, 3, 3, 0) != 0) return error.TensorMapRefused;
+    return m;
+}
+
 /// FP8 attention policy (`TF_THOR_ATTN_FP8`): default `.qk` (Hybrid FP8-QK + exact BF16-PV);
 /// `"off"`/`"0"` -> lossless BF16 `.off`; `"mxf8_hv"`/`"hv"` -> Hadamard-256 per-token V_FP8 + MXFP8 block-32 P `.mxf8_hv`;
 /// `"all_pcv"`/`"pcv"` -> Per-Channel-V FP8 K+V `.all_pcv`.
@@ -272,12 +377,17 @@ pub fn fp8ModeWithV12(fp8_v: ?[]const u8, v12_hv_v: ?[]const u8) Fp8Mode {
     return fp8ModeFrom(fp8_v);
 }
 
+/// Fused prompt-row grouping (`TF_THOR_ATTN_FUSED_ROWS`): default `max_rows` (2048, or 2560 under V22 mode 2).
+pub fn fusedRowsFromWithMax(v: ?[]const u8, max_rows: usize) usize {
+    const s = v orelse return max_rows;
+    const raw = std.fmt.parseInt(usize, s, 10) catch return max_rows;
+    const clamped = @min(max_rows, @max(@as(usize, 512), raw));
+    return (clamped / 512) * 512;
+}
+
 /// Fused prompt-row grouping (`TF_THOR_ATTN_FUSED_ROWS`): default 2048 (kill switch `1024`).
 pub fn fusedRowsFrom(v: ?[]const u8) usize {
-    const s = v orelse return tc_max_rows;
-    const raw = std.fmt.parseInt(usize, s, 10) catch return tc_max_rows;
-    const clamped = @min(tc_max_rows, @max(@as(usize, 512), raw));
-    return (clamped / 512) * 512;
+    return fusedRowsFromWithMax(v, tc_max_rows);
 }
 
 /// On unless `"0"` (kill switch).
@@ -468,6 +578,8 @@ const KvState = struct {
     q_oom: bool = false,
     q_fp8_valid: bool = false,
     q_fp8_kc: u64 = 0,
+    // V22 Snake-HK toggle (flips hk=0->1 / 1->0 between consecutive chunks to reuse ~16 MiB L2-hot KV slice)
+    snake_flip: bool = false,
     q_fp8_pos0: usize = 0,
     q_fp8_rows: usize = 0,
     // V13-F1 direct MXFP8 epilogue handoff into thor_lane scratch (spans all g0 groups of one layer).
@@ -797,6 +909,17 @@ pub const ThorAttn = struct {
     v19_prep_lut_paged_fn: ?cuda.Function = null,
     v19_prep_strip_fn: ?cuda.Function = null,
     v19_prep_strip_paged_fn: ?cuda.Function = null,
+    v22_attn_split_opt: u8 = 0,
+    v22_kv4_scores_opt: u8 = 0,
+    tc_fwd_mxf8_hv_v22_blk16: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v22_blk16_split: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v22_blk16_epiq: ?cuda.Function = null,
+    tc_fwd_mxf8_hv_v22_blk16_epiq_split: ?cuda.Function = null,
+    split_merge_v22: ?cuda.Function = null,
+    split_merge_mxf8_v22: ?cuda.Function = null,
+    v22_prep_strip_mxf8_fn: ?cuda.Function = null,
+    v22_prep_strip_mxf8_paged_fn: ?cuda.Function = null,
+    v22_scores_blk16_hybrid_fn: ?cuda.Function = null,
 
     /// The kernel on compute capability 11.0 unless TF_THOR_ATTN=0; null otherwise.
     pub fn load(d: *const cuda.Driver) !?ThorAttn {
@@ -835,12 +958,34 @@ pub const ThorAttn = struct {
             v19_prep_strip_fn = mod.function(v19_prep_strip_symbol) catch null;
             v19_prep_strip_paged_fn = mod.function(v19_prep_strip_paged_symbol) catch null;
         }
+        const v22_attn_split_opt = v22AttnSplitOptFrom(envSlice(v22_attn_split_opt_env));
+        const v22_kv4_scores_opt = v22Kv4ScoresOptFrom(envSlice(v22_kv4_scores_opt_env));
+        var v22_prep_strip_mxf8_fn: ?cuda.Function = null;
+        var v22_prep_strip_mxf8_paged_fn: ?cuda.Function = null;
+        if (v22_kv4_scores_opt == 1 or v22_kv4_scores_opt == 2) {
+            v22_prep_strip_mxf8_fn = mod.function(v22_prep_strip_mxf8_symbol) catch null;
+            v22_prep_strip_mxf8_paged_fn = mod.function(v22_prep_strip_mxf8_paged_symbol) catch null;
+        }
         const v19_attn_tma_bt128 = thor_scores.v17FusedTopkWanted(envSlice(v19_attn_tma_bt128_env));
         var tma_encode: ?Encode = null;
-        if (v19_attn_tma_bt128) {
+        if (v19_attn_tma_bt128 or v22_kv4_scores_opt == 1 or v22_kv4_scores_opt == 3) {
             var lib = d.lib;
             tma_encode = lib.lookup(Encode, "cuTensorMapEncodeTiled");
         }
+        var v22_scores_blk16_hybrid_fn: ?cuda.Function = null;
+        if ((v22_kv4_scores_opt == 1 or v22_kv4_scores_opt == 3) and tma_encode != null) {
+            if (mod.function(v22_scores_blk16_hybrid_symbol)) |f22s| {
+                f22s.allowDynamicShared(v22_scores_smem) catch {};
+                f22s.setAttribute(.preferred_shared_memory_carveout, 100) catch {};
+                v22_scores_blk16_hybrid_fn = f22s;
+            } else |_| {}
+        }
+        var tc_fwd_mxf8_hv_v22_blk16: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v22_blk16_split: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v22_blk16_epiq: ?cuda.Function = null;
+        var tc_fwd_mxf8_hv_v22_blk16_epiq_split: ?cuda.Function = null;
+        var split_merge_v22: ?cuda.Function = null;
+        var split_merge_mxf8_v22: ?cuda.Function = null;
         var tc_fwd_v19_tma_bt128: ?cuda.Function = null;
         var tc_fwd_v19_tma_bt128_split: ?cuda.Function = null;
         var tc_fwd_v19_tma_bt128_epiq: ?cuda.Function = null;
@@ -916,14 +1061,15 @@ pub const ThorAttn = struct {
         const fp8_mode = fp8ModeWithV12(envSlice(fp8_env), v12_hv_eff);
         const split_tail = wanted(envSlice(split_tail_env));
         const fuse_gate = wanted(envSlice(fuse_gate_env));
-        const fused_rows = fusedRowsFrom(envSlice(fused_rows_env));
+        const max_tc_rows: usize = if (v22_attn_split_opt == 2) tc_max_rows_v22 else tc_max_rows;
+        const fused_rows = fusedRowsFromWithMax(envSlice(fused_rows_env), max_tc_rows);
         const compact_select = wanted(envSlice(select_compact_env));
         const rope_lut = wanted(envSlice(rope_lut_env));
         const v15_dsa_gr8 = f1EpiqEnabled(envSlice(v15_dsa_gr8_env));
         const v15_dsa_fast_pv = f1EpiqEnabled(envSlice(v15_dsa_fast_pv_env));
         const v16_dsa_nobar = f1EpiqEnabled(envSlice(v16_dsa_nobar_env));
         const v17_dsa_2cta_mode: u8 = if (envSlice(v17_dsa_2cta_env)) |sv| (if (std.mem.eql(u8, sv, "2")) @as(u8, 2) else if (f1EpiqEnabled(sv)) @as(u8, 1) else 0) else 0;
-        const tc_lay = TcLayout.of(tc_max_rows);
+        const tc_lay = TcLayout.of(max_tc_rows);
 
         if (wt.q_heads / wt.kv_heads == 8 and wanted(envSlice(tc_env))) {
             if (mod.function(union_d8_symbol)) |uf| {
@@ -1100,6 +1246,26 @@ pub const ThorAttn = struct {
                             f18es.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
                             tc_fwd_mxf8_hv_v18_blk16_epiq_split = f18es;
                         } else |_| {}
+                        if (v22_attn_split_opt != 0) {
+                            if (mod.function(tc_d8_mxf8_hv_v22_blk16_symbol)) |f22| {
+                                f22.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                                tc_fwd_mxf8_hv_v22_blk16 = f22;
+                            } else |_| {}
+                            if (mod.function(tc_d8_mxf8_hv_v22_blk16_split_symbol)) |f22s| {
+                                f22s.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                                tc_fwd_mxf8_hv_v22_blk16_split = f22s;
+                            } else |_| {}
+                            if (mod.function(tc_d8_mxf8_hv_v22_blk16_epiq_symbol)) |f22e| {
+                                f22e.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                                tc_fwd_mxf8_hv_v22_blk16_epiq = f22e;
+                            } else |_| {}
+                            if (mod.function(tc_d8_mxf8_hv_v22_blk16_epiq_split_symbol)) |f22es| {
+                                f22es.allowDynamicShared(tc_fwd_mxf8_hv_smem) catch {};
+                                tc_fwd_mxf8_hv_v22_blk16_epiq_split = f22es;
+                            } else |_| {}
+                            split_merge_v22 = mod.function(split_merge_v22_symbol) catch null;
+                            split_merge_mxf8_v22 = mod.function(split_merge_mxf8_v22_symbol) catch null;
+                        }
                     }
                     if (v19_attn_tma_bt128 and tma_encode != null) {
                         if (mod.function(tc_d8_v19_tma_bt128_symbol)) |f19| {
@@ -1261,6 +1427,17 @@ pub const ThorAttn = struct {
             .v19_prep_lut_paged_fn = v19_prep_lut_paged_fn,
             .v19_prep_strip_fn = v19_prep_strip_fn,
             .v19_prep_strip_paged_fn = v19_prep_strip_paged_fn,
+            .v22_attn_split_opt = v22_attn_split_opt,
+            .v22_kv4_scores_opt = v22_kv4_scores_opt,
+            .tc_fwd_mxf8_hv_v22_blk16 = tc_fwd_mxf8_hv_v22_blk16,
+            .tc_fwd_mxf8_hv_v22_blk16_split = tc_fwd_mxf8_hv_v22_blk16_split,
+            .tc_fwd_mxf8_hv_v22_blk16_epiq = tc_fwd_mxf8_hv_v22_blk16_epiq,
+            .tc_fwd_mxf8_hv_v22_blk16_epiq_split = tc_fwd_mxf8_hv_v22_blk16_epiq_split,
+            .split_merge_v22 = split_merge_v22,
+            .split_merge_mxf8_v22 = split_merge_mxf8_v22,
+            .v22_prep_strip_mxf8_fn = v22_prep_strip_mxf8_fn,
+            .v22_prep_strip_mxf8_paged_fn = v22_prep_strip_mxf8_paged_fn,
+            .v22_scores_blk16_hybrid_fn = v22_scores_blk16_hybrid_fn,
         };
     }
 
@@ -1276,6 +1453,50 @@ pub const ThorAttn = struct {
 
     pub fn fusedRows(t: ThorAttn) usize {
         return t.fused_rows;
+    }
+
+    pub fn maxTcRows(t: ThorAttn) usize {
+        return if (t.v22_attn_split_opt == 2) tc_max_rows_v22 else tc_max_rows;
+    }
+
+    /// V22 Strike D2: Unified 64-row (N=256, 4-stage TMA) BF16 hybrid blk16 indexer scores (`tf_thor_scores_v22_blk16_hybrid`).
+    pub fn runV22ScoresBlk16Hybrid(
+        t: ThorAttn,
+        stream: cuda.Stream,
+        iq: u64,
+        pooled: u64,
+        pos: u64,
+        sc: u64,
+        nb: usize,
+        rows: usize,
+        blocks: usize,
+        exact_from_pos: c_int,
+    ) !bool {
+        const f_sc = t.v22_scores_blk16_hybrid_fn orelse return false;
+        const enc = t.tma_encode orelse return false;
+        if (rows < 16 or blocks == 0) return false;
+        const mq = try scoresRowsMap(enc, iq, rows * wt.index_heads, @intCast(v22_scores_rows_cta * wt.index_heads));
+        const mk = try scoresRowsMap(enc, pooled, blocks, 128);
+        const c = v22ScoresChunk(rows, blocks);
+        var a: cuda.Args = .{};
+        a.add(pos);
+        a.add(sc);
+        a.add(@as(c_int, @intCast(nb)));
+        a.add(@as(c_int, @intCast(rows)));
+        a.add(@as(c_int, @intCast(c)));
+        a.add(exact_from_pos);
+        a.add(mq);
+        a.add(mk);
+        try cuda.launch.launch(f_sc, .{
+            .grid = .{
+                .x = @intCast((rows + v22_scores_rows_cta - 1) / v22_scores_rows_cta),
+                .y = @intCast((blocks + c - 1) / c),
+                .z = 1,
+            },
+            .block = .{ .x = v22_scores_threads },
+            .shared = v22_scores_smem,
+        }, stream, &a);
+        return true;
     }
 
     pub fn useCompactSelect(t: ThorAttn) bool {
@@ -1589,6 +1810,24 @@ pub const ThorAttn = struct {
         if (row_off == 0) thor_scores.setChunkEnd(stream, pos0 + total_rows);
 
         const q_bf16_arg: u64 = if (skip_q_when_fp8 and q_fp8_ptr != 0) 0 else q;
+        if ((t.v22_kv4_scores_opt == 1 or t.v22_kv4_scores_opt == 2) and q_bf16_arg == 0 and q_fp8_ptr != 0 and hk_mode == 4 and proj_pw == v19_compact_qkv_pw) {
+            const f_v22 = if (pg.pt != 0) t.v22_prep_strip_mxf8_paged_fn else t.v22_prep_strip_mxf8_fn;
+            if (f_v22) |fv| {
+                var va: cuda.Args = .{};
+                for ([_]u64{ proj_strip, pos_dev, qw, kw, iw, cos_ptr, sin_ptr, q_fp8_ptr, q_sc_ptr, kc, vc, k_hk_ptr, k_sc_hk_ptr, v_hk_ptr, v_sc_hk_ptr, iq, ikc }) |p| va.add(p);
+                va.add(eps);
+                va.add(@as(c_int, @intCast(strip_rows)));
+                va.add(@as(c_int, @intCast(row_off)));
+                va.add(@as(c_int, @intCast(hk_stride)));
+                va.add(@as(c_int, if (discard_p) 1 else 0));
+                if (pg.pt != 0) va.add(pg);
+                try cuda.launch.launch(fv, .{
+                    .grid = .{ .x = @intCast((strip_rows + 3) / 4), .y = 1, .z = 1 },
+                    .block = .{ .x = 256 },
+                }, stream, &va);
+                return true;
+            }
+        }
         var pa: cuda.Args = .{};
         for ([_]u64{ proj_strip, pos_dev, qw, kw, iw, cos_ptr, sin_ptr, q_bf16_arg, q_fp8_ptr, q_sc_ptr, kc, vc, k_hk_ptr, k_sc_hk_ptr, v_hk_ptr, v_sc_hk_ptr, iq, ikc }) |p| pa.add(p);
         pa.add(eps);
@@ -1700,6 +1939,39 @@ pub const ThorAttn = struct {
 
     fn launchSplitMergeMxf8(t: ThorAttn, stream: cuda.Stream, sp: SplitSpec, x_q: u64, x_sf: u64, row_off: usize, rows: usize, plan: SplitPlan, gate_p: u64, gate_pw: c_int) !void {
         return launchSplitMergeMxf8With(t.split_merge_mxf8.?, 256, stream, sp, x_q, x_sf, row_off, rows, plan, gate_p, gate_pw);
+    }
+
+    fn launchSplitMergeV22With(f: cuda.Function, stream: cuda.Stream, sp: SplitSpec, out: u64, rows: usize, plan: SplitPlan, gate_p: u64, gate_pw: c_int, flip_hk: bool) !void {
+        var ma: cuda.Args = .{};
+        for ([_]u64{ sp.po, sp.pm, sp.pl, out }) |p| ma.add(p);
+        ma.add(@as(c_int, @intCast(plan.rem)));
+        ma.add(@as(c_int, @intCast(rows)));
+        ma.add(@as(c_int, @intCast(wt.q_heads)));
+        ma.add(sp.n_full);
+        ma.add(if (flip_hk) -sp.g_groups else sp.g_groups);
+        ma.add(sp.split_s);
+        ma.add(gate_p);
+        ma.add(gate_pw);
+        const total_half = plan.rem * 256;
+        const grid_x = @min((total_half + 7) / 8, @as(usize, 120));
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(grid_x), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, stream, &ma);
+    }
+
+    fn launchSplitMergeMxf8V22With(f: cuda.Function, stream: cuda.Stream, sp: SplitSpec, x_q: u64, x_sf: u64, row_off: usize, rows: usize, plan: SplitPlan, gate_p: u64, gate_pw: c_int, flip_hk: bool) !void {
+        var ma: cuda.Args = .{};
+        for ([_]u64{ sp.po, sp.pm, sp.pl, x_q, x_sf }) |p| ma.add(p);
+        ma.add(@as(c_int, @intCast(row_off)));
+        ma.add(@as(c_int, @intCast(plan.rem)));
+        ma.add(@as(c_int, @intCast(rows)));
+        ma.add(@as(c_int, @intCast(wt.q_heads)));
+        ma.add(sp.n_full);
+        ma.add(if (flip_hk) -sp.g_groups else sp.g_groups);
+        ma.add(sp.split_s);
+        ma.add(gate_p);
+        ma.add(gate_pw);
+        const total_half = plan.rem * 256;
+        const grid_x = @min((total_half + 7) / 8, @as(usize, 120));
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(grid_x), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, stream, &ma);
     }
 
     /// Resolve incremental range `[t0, t1)` that must still be dequantized from `KC/VC` into `st`'s HK-major buffer.
@@ -1819,7 +2091,7 @@ pub const ThorAttn = struct {
         defer if (keys >= layer_lim) thor_scores.clearChunkEnd(stream);
         if (rows == 0) return if (gate_p != 0 and gated_out != 0) .done_fused_gate else .done_unfused;
         const fwd_kv4_fn = if (pg.pt != 0) t.tc_fwd_kv4_paged else t.tc_fwd_kv4;
-        if (t.tc_union == null or fwd_kv4_fn == null or t.tc_scratch == null or rows < tc_min_rows or rows > tc_max_rows or keys > tc_key_reach or wt.q_heads / kv != 8) {
+        if (t.tc_union == null or fwd_kv4_fn == null or t.tc_scratch == null or rows < tc_min_rows or rows > t.maxTcRows() or keys > tc_key_reach or wt.q_heads / kv != 8) {
             return .not_handled;
         }
         const g = (rows + tc_gr - 1) / tc_gr;
@@ -1967,6 +2239,14 @@ pub const ThorAttn = struct {
                         const use_gr8 = use_gr8_v17 or use_gr8_v15;
                         const use_v19_tma_bt128 = !use_gr8 and t.v19_attn_tma_bt128 and t.tma_encode != null and t.tc_fwd_v19_tma_bt128 != null;
                         const use_v18_blk16_fast = !use_gr8 and !use_v19_tma_bt128 and t.v18_attn_blk16_fast and t.tc_union_v18_blk16 != null and t.tc_fwd_mxf8_hv_v18_blk16 != null;
+                        const use_v22_blk16 = use_v18_blk16_fast and t.v22_attn_split_opt != 0 and t.tc_fwd_mxf8_hv_v22_blk16 != null;
+                        const use_v22_merge = use_v22_blk16 and t.split_merge_v22 != null and t.split_merge_mxf8_v22 != null;
+                        if (q_row_off == 0) st.snake_flip = false;
+                        const flip_hk = use_v22_merge and kv == 2 and st.snake_flip;
+                        defer if (use_v22_merge and kv == 2) {
+                            st.snake_flip = !st.snake_flip;
+                        };
+                        const tok_stride_arg: c_int = if (flip_hk) -@as(c_int, @intCast(tok_stride)) else @as(c_int, @intCast(tok_stride));
                         const use_v17_opt = !use_gr8 and !use_v19_tma_bt128 and !use_v18_blk16_fast and t.v17_dsa_2cta_mode == 1 and t.tc_fwd_mxf8_hv_v17_opt != null;
                         const use_v16_nobar = !use_gr8 and !use_v19_tma_bt128 and !use_v18_blk16_fast and !use_v17_opt and t.v16_dsa_nobar and t.tc_fwd_mxf8_hv_v16_nobar != null;
                         const use_fast = !use_gr8 and !use_v19_tma_bt128 and !use_v18_blk16_fast and !use_v17_opt and !use_v16_nobar and t.v15_dsa_fast_pv and t.tc_fwd_mxf8_hv_fast != null;
@@ -1974,14 +2254,14 @@ pub const ThorAttn = struct {
                         const hv_threads: u32 = if (use_gr8_v17) tc_fwd_mxf8_hv_gr8_v17_threads else if (use_gr8_v15) tc_fwd_mxf8_hv_gr8_threads else if (use_v19_tma_bt128) tc_fwd_v19_bt128_threads else tc_fwd_mxf8_hv_threads;
                         const hv_smem: u32 = if (use_gr8_v17) tc_fwd_mxf8_hv_gr8_v17_smem else if (use_gr8_v15) tc_fwd_mxf8_hv_gr8_smem else if (use_v19_tma_bt128) tc_fwd_v19_bt128_smem else tc_fwd_mxf8_hv_smem;
                         const hv_merge_threads: u32 = if (use_gr8) 128 else 256;
-                        const hv_fwd: cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17.? else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8.? else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128.? else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16.? else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt.? else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar.? else if (use_fast) t.tc_fwd_mxf8_hv_fast.? else t.tc_fwd_mxf8_hv.?;
-                        const hv_fwd_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_split else t.tc_fwd_mxf8_hv_split;
-                        const hv_fwd_epiq: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq else t.tc_fwd_mxf8_hv_epiq;
-                        const hv_fwd_epiq_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq_split else t.tc_fwd_mxf8_hv_epiq_split;
+                        const hv_fwd: cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17.? else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8.? else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128.? else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16.? else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16.? else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt.? else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar.? else if (use_fast) t.tc_fwd_mxf8_hv_fast.? else t.tc_fwd_mxf8_hv.?;
+                        const hv_fwd_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_split else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_split else t.tc_fwd_mxf8_hv_split;
+                        const hv_fwd_epiq: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_epiq else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq else t.tc_fwd_mxf8_hv_epiq;
+                        const hv_fwd_epiq_split: ?cuda.Function = if (use_gr8_v17) t.tc_fwd_mxf8_hv_gr8_v17_epiq_split else if (use_gr8_v15) t.tc_fwd_mxf8_hv_gr8_epiq_split else if (use_v19_tma_bt128) t.tc_fwd_v19_tma_bt128_epiq_split else if (use_v22_blk16) t.tc_fwd_mxf8_hv_v22_blk16_epiq_split else if (use_v18_blk16_fast) t.tc_fwd_mxf8_hv_v18_blk16_epiq_split else if (use_v17_opt) t.tc_fwd_mxf8_hv_v17_opt_epiq_split else if (use_v16_nobar) t.tc_fwd_mxf8_hv_v16_nobar_epiq_split else if (use_fast) t.tc_fwd_mxf8_hv_fast_epiq_split else t.tc_fwd_mxf8_hv_epiq_split;
                         const tmk_opt: ?TensorMap = if (use_v19_tma_bt128) try kvTmaMap(t.tma_encode.?, kf, lim, tok_stride, kv) else null;
                         const tmv_opt: ?TensorMap = if (use_v19_tma_bt128) try kvTmaMap(t.tma_encode.?, vf, lim, tok_stride, kv) else null;
-                        const hv_merge: ?cuda.Function = if (use_gr8) t.split_merge_gr8 else t.split_merge;
-                        const hv_merge_mxf8: ?cuda.Function = if (use_gr8) t.split_merge_gr8_mxf8 else t.split_merge_mxf8;
+                        const hv_merge: ?cuda.Function = if (use_gr8) t.split_merge_gr8 else if (use_v22_merge) t.split_merge_v22 else t.split_merge;
+                        const hv_merge_mxf8: ?cuda.Function = if (use_gr8) t.split_merge_gr8_mxf8 else if (use_v22_merge) t.split_merge_mxf8_v22 else t.split_merge_mxf8;
 
                         // V13-F1 direct MXFP8 epilogue fusion: emit row-major E4M3 + swizzled 128x4 UE8M0 straight into
                         // thor_lane scratch across all g0 groups of this layer, skipping BF16 s.gated + standalone quant.
@@ -2022,10 +2302,11 @@ pub const ThorAttn = struct {
                             try t.launchUnion(stream, ids, nk, sparse, pos, rows, idw_arg, pt, seqk, bits, g, lim);
                         }
 
+                        const split_plan_mode: u8 = if (use_v22_blk16) t.v22_attn_split_opt else 0;
                         if (epiq_this) {
                             const finish_epiq = (q_row_off + rows == st.epiq_total_rows);
                             if (t.split_tail and hv_fwd_epiq_split != null and hv_merge_mxf8 != null) {
-                                if (splitTailPlan(hv_g * kv, lim)) |plan| {
+                                if (splitTailPlanV22(hv_g * kv, lim, split_plan_mode)) |plan| {
                                     if (st.ensureSplit()) |sbuf| {
                                         const slay = SplitLayout.of(max_split_slices);
                                         const sp: SplitSpec = .{
@@ -2046,7 +2327,7 @@ pub const ThorAttn = struct {
                                         fa.add(@as(c_int, @intCast(kv)));
                                         fa.add(@as(f32, 0.0625));
                                         fa.add(@as(c_int, @intCast(lim)));
-                                        fa.add(@as(c_int, @intCast(tok_stride)));
+                                        fa.add(tok_stride_arg);
                                         fa.add(sp);
                                         fa.add(gp_arg);
                                         fa.add(gpw_arg);
@@ -2055,7 +2336,11 @@ pub const ThorAttn = struct {
                                             .block = .{ .x = hv_threads },
                                             .shared = hv_smem,
                                         }, stream, &fa);
-                                        try launchSplitMergeMxf8With(hv_merge_mxf8.?, hv_merge_threads, stream, sp, st.epiq_x_q, st.epiq_x_sf, q_row_off, rows, plan, gp_arg, gpw_arg);
+                                        if (use_v22_merge) {
+                                            try launchSplitMergeMxf8V22With(hv_merge_mxf8.?, stream, sp, st.epiq_x_q, st.epiq_x_sf, q_row_off, rows, plan, gp_arg, gpw_arg, flip_hk);
+                                        } else {
+                                            try launchSplitMergeMxf8With(hv_merge_mxf8.?, hv_merge_threads, stream, sp, st.epiq_x_q, st.epiq_x_sf, q_row_off, rows, plan, gp_arg, gpw_arg);
+                                        }
                                         if (finish_epiq) {
                                             cuda.thor_lane.publishPrequantGlobal(stream, st.epiq_gated_base, 4096, st.epiq_total_rows, 4096, st.epiq_x_q, st.epiq_x_sf, .mx8, 1);
                                             st.epiq_active = false;
@@ -2074,7 +2359,7 @@ pub const ThorAttn = struct {
                             fa.add(@as(c_int, @intCast(kv)));
                             fa.add(@as(f32, 0.0625));
                             fa.add(@as(c_int, @intCast(lim)));
-                            fa.add(@as(c_int, @intCast(tok_stride)));
+                            fa.add(tok_stride_arg);
                             fa.add(gp_arg);
                             fa.add(gpw_arg);
                             try cuda.launch.launch(hv_fwd_epiq.?, .{
@@ -2090,7 +2375,7 @@ pub const ThorAttn = struct {
                         }
 
                         if (t.split_tail and hv_fwd_split != null and hv_merge != null) {
-                            if (splitTailPlan(hv_g * kv, lim)) |plan| {
+                            if (splitTailPlanV22(hv_g * kv, lim, split_plan_mode)) |plan| {
                                 if (st.ensureSplit()) |sbuf| {
                                     const slay = SplitLayout.of(max_split_slices);
                                     const sp: SplitSpec = .{
@@ -2110,7 +2395,7 @@ pub const ThorAttn = struct {
                                     fa.add(@as(c_int, @intCast(kv)));
                                     fa.add(@as(f32, 0.0625));
                                     fa.add(@as(c_int, @intCast(lim)));
-                                    fa.add(@as(c_int, @intCast(tok_stride)));
+                                    fa.add(tok_stride_arg);
                                     fa.add(sp);
                                     fa.add(gp_arg);
                                     fa.add(gpw_arg);
@@ -2119,7 +2404,11 @@ pub const ThorAttn = struct {
                                         .block = .{ .x = hv_threads },
                                         .shared = hv_smem,
                                     }, stream, &fa);
-                                    try launchSplitMergeWith(hv_merge.?, hv_merge_threads, stream, sp, out_hk, rows, plan, gp_arg, gpw_arg);
+                                    if (use_v22_merge) {
+                                        try launchSplitMergeV22With(hv_merge.?, stream, sp, out_hk, rows, plan, gp_arg, gpw_arg, flip_hk);
+                                    } else {
+                                        try launchSplitMergeWith(hv_merge.?, hv_merge_threads, stream, sp, out_hk, rows, plan, gp_arg, gpw_arg);
+                                    }
                                     return if (want_gate) .done_fused_gate else .done_unfused;
                                 }
                             }
@@ -2134,7 +2423,7 @@ pub const ThorAttn = struct {
                         fa.add(@as(c_int, @intCast(kv)));
                         fa.add(@as(f32, 0.0625));
                         fa.add(@as(c_int, @intCast(lim)));
-                        fa.add(@as(c_int, @intCast(tok_stride)));
+                        fa.add(tok_stride_arg);
                         fa.add(gp_arg);
                         fa.add(gpw_arg);
                         try cuda.launch.launch(hv_fwd, .{
@@ -2386,7 +2675,7 @@ pub const ThorAttn = struct {
     /// Uses native sm_110a tcgen05 16-row union-paged QSA when G == 8, rows in [16..2048], keys <= 1,048,576; else tf_thor_attn.
     pub fn run(t: ThorAttn, stream: cuda.Stream, q: u64, kc: u64, vc: u64, pos: u64, out: u64, ids: u64, nk: u64, sparse: u64, rows: usize, kv: usize, keys: usize, cap: usize) !void {
         if (rows == 0) return;
-        if (t.tc_union != null and t.tc_fwd != null and t.tc_scratch != null and rows >= tc_min_rows and rows <= tc_max_rows and keys <= tc_key_reach and wt.q_heads / kv == 8) {
+        if (t.tc_union != null and t.tc_fwd != null and t.tc_scratch != null and rows >= tc_min_rows and rows <= t.maxTcRows() and keys <= tc_key_reach and wt.q_heads / kv == 8) {
             const g = (rows + tc_gr - 1) / tc_gr;
             const s = t.tc_scratch.?.ptr;
             const pt = s + t.tc_lay.pt;
@@ -2601,4 +2890,33 @@ test "tcgen05 QSA dynamic union, hybrid QK-FP8, PCV-FP8, Wave-Tail Split-K, and 
     try std.testing.expectEqual(@as(usize, 65536), kvBucketKeys(65536, v19_128k_fast_default_keys, true));
     try std.testing.expectEqual(@as(usize, 131072), kvBucketKeys(131072, v19_128k_fast_default_keys, true));
     try std.testing.expectEqual(@as(usize, 135168), kvBucketKeys(131073, v19_128k_fast_default_keys, true));
+}
+
+test "V22 DSA Strike D1/D2 flag defaults, smart split plan, and scores chunking" {
+    try std.testing.expectEqual(@as(u8, 0), v22AttnSplitOptFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), v22AttnSplitOptFrom("0"));
+    try std.testing.expectEqual(@as(u8, 1), v22AttnSplitOptFrom("1"));
+    try std.testing.expectEqual(@as(u8, 2), v22AttnSplitOptFrom("2"));
+    try std.testing.expectEqual(@as(u8, 3), v22AttnSplitOptFrom("3"));
+
+    try std.testing.expectEqual(@as(u8, 0), v22Kv4ScoresOptFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), v22Kv4ScoresOptFrom("off"));
+    try std.testing.expectEqual(@as(u8, 1), v22Kv4ScoresOptFrom("1"));
+    try std.testing.expectEqual(@as(u8, 2), v22Kv4ScoresOptFrom("2"));
+    try std.testing.expectEqual(@as(u8, 3), v22Kv4ScoresOptFrom("3"));
+
+    // Baseline / mode 3 splits rem=16 on 2048-row chunks (256 tasks); modes 1/2 skip rem=16 and keep rem=8 (128 tasks).
+    try std.testing.expect(splitTailPlanV22(256, 8192, 0) != null);
+    try std.testing.expect(splitTailPlanV22(256, 8192, 3) != null);
+    try std.testing.expect(splitTailPlanV22(256, 8192, 1) == null);
+    try std.testing.expect(splitTailPlanV22(256, 8192, 2) == null);
+    try std.testing.expect(splitTailPlanV22(128, 8192, 1) != null);
+    try std.testing.expect(splitTailPlanV22(320, 8192, 2) == null);
+    try std.testing.expectEqual(@as(usize, 2560), fusedRowsFromWithMax(null, tc_max_rows_v22));
+
+    // Wave-aligned V22 scores chunking: 2048 rows -> gx=32, per=5 -> 160 CTAs = 8 waves; 2560 rows -> gx=40, per=2 -> 80 CTAs = 4 waves.
+    const c2048 = v22ScoresChunk(2048, 8192);
+    try std.testing.expectEqual(@as(usize, 5), (8192 + c2048 - 1) / c2048);
+    const c2560 = v22ScoresChunk(2560, 8192);
+    try std.testing.expectEqual(@as(usize, 2), (8192 + c2560 - 1) / c2560);
 }

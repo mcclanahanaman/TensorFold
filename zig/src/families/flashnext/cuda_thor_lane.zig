@@ -52,17 +52,23 @@ pub fn attach(gpa: std.mem.Allocator, io: std.Io, lane: *cuda.qmmf.Lane, d: *con
         // V21 Strike 1B (ALDRISE V8.2 selective interior NVFP4 policy, default OFF):
         // Register interior-layer MXFP8 weights before prepare() so thor_lane dual-caches NVFP4 strictly for m >= MIN.
         if (t.v21PfNvfp4Enabled() and cuda.thor_lane.v21PfNvfp4AllowsLayer(li, layers.len, t.v21_pf_nvfp4_skip_first, t.v21_pf_nvfp4_skip_last)) {
-            if (l.proj.native) |pw| if (pw.mode == .mxfp8 and pw.n == 12352 and pw.k == 2048) {
+            const allow_rht4 = t.v22_hybrid_pf_mx8;
+            if (l.proj.native) |pw| if ((pw.mode == .mxfp8 or (allow_rht4 and pw.mode == .rht4)) and pw.n == 12352 and pw.k == 2048) {
                 try t.registerV21PfNvfp4Weight(pw.codes);
             };
             if (t.v21_pf_nvfp4_mask >= 2) {
                 if (l.native_experts) |*e| for (&e.shared) |*sq| {
-                    if (sq.native) |sw| if (sw.mode == .mxfp8) try t.registerV21PfNvfp4Weight(sw.codes);
+                    if (sq.native) |sw| if (sw.mode == .mxfp8 or (allow_rht4 and sw.mode == .rht4)) try t.registerV21PfNvfp4Weight(sw.codes);
                 };
                 if (with_hc_down) {
-                    if (l.attn_hc.down.native) |dw| if (dw.mode == .mxfp8) try t.registerV21PfNvfp4Weight(dw.codes);
-                    if (l.mlp_hc.down.native) |dw| if (dw.mode == .mxfp8) try t.registerV21PfNvfp4Weight(dw.codes);
+                    if (l.attn_hc.down.native) |dw| if (dw.mode == .mxfp8 or (allow_rht4 and dw.mode == .rht4)) try t.registerV21PfNvfp4Weight(dw.codes);
+                    if (l.mlp_hc.down.native) |dw| if (dw.mode == .mxfp8 or (allow_rht4 and dw.mode == .rht4)) try t.registerV21PfNvfp4Weight(dw.codes);
                 }
+            }
+            if (t.v21_pf_nvfp4_mask >= 3) {
+                if (l.out.native) |ow| if ((ow.mode == .mxfp8 or (allow_rht4 and ow.mode == .rht4)) and ow.n == 2048 and ow.k == 4096) {
+                    try t.registerV21PfNvfp4Weight(ow.codes);
+                };
             }
         }
         for (faces(l, &buf, with_hc_down)) |q| if (q) |p| if (p.native != null) try list.append(gpa, p);

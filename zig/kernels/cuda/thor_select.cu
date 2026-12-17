@@ -733,7 +733,7 @@ __device__ __forceinline__ void select_row_bf16_core(SelectSmem<THREADS / 32>& s
                                                      const int* __restrict__ pos0, int* __restrict__ ids,
                                                      int* __restrict__ nkr, int* __restrict__ spr, int nb, int idw,
                                                      int top, int ratio, int row_off, int sc_row_explicit = 0) {
-    constexpr int NW = THREADS / 32, SEG = 32 * KPT, TILE = THREADS * KPT;
+    constexpr int SEG = 32 * KPT, TILE = THREADS * KPT;
     static_assert(THREADS % 32 == 0, "whole warps");
     int* const hist = sm.hist;
     int* const wsum = sm.wsum;
@@ -927,12 +927,23 @@ __device__ __forceinline__ void select_row_bf16_impl(const uint16_t* __restrict_
 // Selects `top_prior = top - 4` (508) highest-scoring pooled blocks strictly < complete_first = (p0 + r0 + 1) / ratio,
 // then broadcasts those 508 shared blocks + each row's exact causal local blocks [complete_first .. comp(r)-1] + tail(r)
 // into all nr <= 16 rows (100% causal, strictly ascending, zero duplicates, <= 513 compact IDs!).
-template <int THREADS, int KPT>
+__device__ __forceinline__ void warp_hist_add_bf16(int* hist, uint32_t bin, bool active, int lane) {
+    const unsigned am = __ballot_sync(FULL, active);
+    if (!am) return;
+    if (active) {
+        const unsigned peers = __match_any_sync(am, bin);
+        if (lane == (__ffs(static_cast<int>(peers)) - 1)) {
+            atomicAdd(&hist[bin], __popc(peers));
+        }
+    }
+}
+
+template <int THREADS, int KPT, bool V22_OPT = false>
 __device__ __forceinline__ void select_blk16_bf16_core(SelectSmem<THREADS / 32>& sm, const uint16_t* __restrict__ sc,
                                                        const int* __restrict__ pos0, int* __restrict__ ids,
                                                        int* __restrict__ nkr, int* __restrict__ spr, int nb, int idw,
                                                        int top, int ratio, int rows) {
-    constexpr int NW = THREADS / 32, SEG = 32 * KPT, TILE = THREADS * KPT;
+    constexpr int SEG = 32 * KPT, TILE = THREADS * KPT;
     static_assert(THREADS % 32 == 0, "whole warps");
     int* const hist = sm.hist;
     int* const wsum = sm.wsum;
@@ -975,8 +986,15 @@ __device__ __forceinline__ void select_blk16_bf16_core(SelectSmem<THREADS / 32>&
                 const uint32_t pair = key2[i];
                 const uint32_t k0 = pair & 0xFFFFu;
                 const uint32_t k1 = pair >> 16;
-                if (k0 == ZERO_KEY16) { ++zc; } else if (k0 != 0u) { atomicAdd(&hist[(k0 >> 7) & 0xFFu], 1); }
-                if (k1 == ZERO_KEY16) { ++zc; } else if (k1 != 0u) { atomicAdd(&hist[(k1 >> 7) & 0xFFu], 1); }
+                if constexpr (V22_OPT) {
+                    if (k0 == ZERO_KEY16) { ++zc; }
+                    warp_hist_add_bf16(hist, (k0 >> 7) & 0xFFu, (k0 != ZERO_KEY16 && k0 != 0u), lane);
+                    if (k1 == ZERO_KEY16) { ++zc; }
+                    warp_hist_add_bf16(hist, (k1 >> 7) & 0xFFu, (k1 != ZERO_KEY16 && k1 != 0u), lane);
+                } else {
+                    if (k0 == ZERO_KEY16) { ++zc; } else if (k0 != 0u) { atomicAdd(&hist[(k0 >> 7) & 0xFFu], 1); }
+                    if (k1 == ZERO_KEY16) { ++zc; } else if (k1 != 0u) { atomicAdd(&hist[(k1 >> 7) & 0xFFu], 1); }
+                }
             }
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) zc += __shfl_xor_sync(FULL, zc, o);
@@ -1008,8 +1026,13 @@ __device__ __forceinline__ void select_blk16_bf16_core(SelectSmem<THREADS / 32>&
                 for (int i = 0; i < KPT / 2; ++i) {
                     const uint32_t pair = key2[i];
                     const uint32_t k0 = pair & 0xFFFFu, k1 = pair >> 16;
-                    if ((k0 & 0xFF80u) == pref0) atomicAdd(&hist[k0 & 0x7Fu], 1);
-                    if ((k1 & 0xFF80u) == pref0) atomicAdd(&hist[k1 & 0x7Fu], 1);
+                    if constexpr (V22_OPT) {
+                        warp_hist_add_bf16(hist, k0 & 0x7Fu, (k0 & 0xFF80u) == pref0, lane);
+                        warp_hist_add_bf16(hist, k1 & 0x7Fu, (k1 & 0xFF80u) == pref0, lane);
+                    } else {
+                        if ((k0 & 0xFF80u) == pref0) atomicAdd(&hist[k0 & 0x7Fu], 1);
+                        if ((k1 & 0xFF80u) == pref0) atomicAdd(&hist[k1 & 0x7Fu], 1);
+                    }
                 }
                 __syncthreads();
                 find<THREADS, 128>(hist, wsum, found, need, w, lane);
@@ -1045,10 +1068,13 @@ __device__ __forceinline__ void select_blk16_bf16_core(SelectSmem<THREADS / 32>&
     __syncthreads();
 
     // Broadcast shared top_prior blocks + per-row exact causal local blocks [complete .. comp_r-1] + tail_r to all nr rows!
+    // Under V22_OPT, `union_impl_v18_blk16` reads ONLY row `br0` (`j == 0`) when `spr[br0] == 2`
+    // (`compact && bnr == 16 && ratio == 4 && top_prior == 508`), eliminating 15/16 (93.75%) dead IDS writes!
     const int br0 = blockIdx.x * 16;
     const int bnr = min(16, rows - br0);
     const int bp0 = __ldg(pos0);
-    for (int j = 0; j < bnr; ++j) {
+    const int bcast_n = (V22_OPT && compact && bnr == 16 && ratio == 4 && top_prior == 508) ? 1 : bnr;
+    for (int j = 0; j < bcast_n; ++j) {
         const int r = br0 + j;
         const int comp_r = (bp0 + r + 1) / ratio;
         const int tail_r = (bp0 + r + 1) - ratio * comp_r;
@@ -1183,7 +1209,7 @@ __device__ __forceinline__ int v18_hybrid_exact_r0(int pos0, int rows, int exact
     return rel & ~15;
 }
 
-template <int THREADS, int KPT>
+template <int THREADS, int KPT, bool V22_OPT = false>
 __device__ __forceinline__ void select_blk16_hybrid_bf16_impl(const uint16_t* __restrict__ sc,
                                                               const int* __restrict__ pos0, int* __restrict__ ids,
                                                               int* __restrict__ nkr, int* __restrict__ spr, int nb,
@@ -1196,7 +1222,7 @@ __device__ __forceinline__ void select_blk16_hybrid_bf16_impl(const uint16_t* __
     const int bid = static_cast<int>(blockIdx.x);
     if (bid < groups) {
         if (bid * 16 >= exact_r0) return;
-        select_blk16_bf16_core<THREADS, KPT>(sm, sc, pos0, ids, nkr, spr, nb, idw, top, ratio, rows);
+        select_blk16_bf16_core<THREADS, KPT, V22_OPT>(sm, sc, pos0, ids, nkr, spr, nb, idw, top, ratio, rows);
     } else {
         const int exact_idx = bid - groups;
         const int r = exact_r0 + exact_idx;
@@ -1223,6 +1249,23 @@ TF_THOR_SELECT_BF16_BLK16_HYBRID(256, 16, 4)
 TF_THOR_SELECT_BF16_BLK16_HYBRID(256, 32, 4)
 TF_THOR_SELECT_BF16_BLK16_HYBRID(512, 32, 2)
 TF_THOR_SELECT_BF16_BLK16_HYBRID(512, 64, 1)
+
+// V22 Strike D2: Warp-aggregated histogram + zero dead 15/16 IDS broadcast (`TF_THOR_V22_KV4_SCORES_OPT=1|3`, default OFF).
+#define TF_THOR_SELECT_V22_BLK16_HYBRID(T, K, MIN_B)                                                                   \
+    extern "C" __global__ void __launch_bounds__(T, MIN_B)                                                             \
+        tf_thor_select_v22_blk16_hybrid_##T##_##K(const uint16_t* __restrict__ sc, const int* __restrict__ pos0,       \
+                                                  int* __restrict__ ids, int* __restrict__ nkr,                        \
+                                                  int* __restrict__ spr, int nb, int idw, int top, int ratio,          \
+                                                  int rows, int exact_from_pos) {                                      \
+        thor_sel::select_blk16_hybrid_bf16_impl<T, K, true>(sc, pos0, ids, nkr, spr, nb, idw, top, ratio, rows,        \
+                                                            exact_from_pos);                                           \
+    }
+TF_THOR_SELECT_V22_BLK16_HYBRID(128, 8, 8)
+TF_THOR_SELECT_V22_BLK16_HYBRID(128, 16, 8)
+TF_THOR_SELECT_V22_BLK16_HYBRID(256, 16, 4)
+TF_THOR_SELECT_V22_BLK16_HYBRID(256, 32, 4)
+TF_THOR_SELECT_V22_BLK16_HYBRID(512, 32, 2)
+TF_THOR_SELECT_V22_BLK16_HYBRID(512, 64, 1)
 
 
 

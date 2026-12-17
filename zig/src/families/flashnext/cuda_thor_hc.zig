@@ -213,6 +213,40 @@ pub fn graphV21Tag(s640_n2: bool, l2fit: bool, cross_stage: u8, skip_dead_bf16: 
         ((cross_stage & 3) << 2) |
         (if (skip_dead_bf16) @as(u8, 16) else 0);
 }
+
+/// V22 Strike H1: 2-CTA/SM upmix saturation on Split-N=2 (`TF_THOR_V22_HC_UPMIX_2CTA=0|1|2`, default OFF=0).
+///   1 = 320-thr 2-CTA/SM `upmix_256_v22` (Grid=(tiles128,8)=40 @ S=640, jt4-major, do_xsm guard, 215+ GB/s).
+///   2 = 576-thr 2-CTA/SM `upmix_256_576_fs1_v22` (36 warps/SM = 75% occ, 56 regs, 0 spills, ld8!).
+pub const v22_hc_upmix_2cta_env = "TF_THOR_V22_HC_UPMIX_2CTA";
+/// V22 Strike H2: 0-BC packed-SFA Split-N=2 down saturation (`TF_THOR_V22_HC_DOWN_V22=0|1|2`, default OFF=0).
+///   1 = 4-stage `down_d8_mx8_64_n2_s4_v22` (214.15 KiB SMEM, 48 regs, 0-BC packed SFA, nb-inner, exact bsilu/bsig).
+///   2 = 3-stage `down_d8_mx8_64_n2_s3_v22` (160.62 KiB SMEM, 48 regs, 3-stage ablation).
+pub const v22_hc_down_v22_env = "TF_THOR_V22_HC_DOWN_V22";
+/// V22 Strike H3: High-speed opt-in `I8_H` + Split-N=2 + 2-CTA/SM SWIZZLE_64B `upmix_256_i8_v22` + discard WB
+/// (`TF_THOR_V22_HC_I8_N2=1`, default OFF=0; Pareto lane cutting H traffic 85.9 -> 45.6 GB!).
+pub const v22_hc_i8_n2_env = "TF_THOR_V22_HC_I8_N2";
+
+pub fn v22Upmix2CtaFrom(value: ?[]const u8) u8 {
+    const s = value orelse return 0;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "false")) return 0;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "320")) return 1;
+    if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "576")) return 2;
+    return 0;
+}
+
+pub fn v22DownFrom(value: ?[]const u8) u8 {
+    const s = value orelse return 0;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "false")) return 0;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "s4")) return 1;
+    if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "s3")) return 2;
+    return 0;
+}
+
+pub fn graphV22Tag(upmix_2cta: u8, down_v22: u8, i8_n2: bool) u8 {
+    return (upmix_2cta & 3) | ((down_v22 & 3) << 2) | (if (i8_n2) @as(u8, 16) else 0);
+}
 /// Legacy standalone strip tiling disabled by default (use M1 or TF_THOR_HC_STRIP_FUSE=1).
 pub const default_strip_rows: usize = 0;
 /// 20 SMs x 64 rows x 16 KiB = 20.0 MiB H_strip (< 32 MiB Thor L2), 1 exact wave of wb_down64 + 8 exact waves of upmix_128.
@@ -599,6 +633,12 @@ pub const v21_upmix_512_smem: u32 = 65536 + 2 * 32768 + 4 * 16384 + 16384 + 1024
 /// V21 Strike 2B: Cross-stage single-kernel `WB + Down_MX8` (`F64F_SMEM = 226,944 B` = 221.6 KiB, 640 threads).
 pub const v21_fused_wb_down_mx8_threads: u32 = 640;
 pub const v21_fused_wb_down_mx8_smem: u32 = 3 * 74752 + 3 * 512 + 128 + 64 * 16;
+/// V22 Strike H2: 4-stage 0-BC packed-SFA Split-N=2 down (`F64N2_S4_SMEM = 219,288 B` = 214.15 KiB, 48 regs).
+pub const v22_down_mx8_64_n2_s4_smem: u32 = 4 * 54272 + 4 * 512 + 18 * 8 + 8;
+/// V22 Strike H3: 4-stage SWIZZLE_128B INT8 Split-N=2 down (`F64N2_I8_S4_SMEM = 186,520 B` = 182.15 KiB, 56 regs).
+pub const v22_down_i8_64_n2_s4_smem: u32 = 4 * 46080 + 4 * 512 + 18 * 8 + 8;
+/// V22 Strike H1 Mode=2: 2-CTA/SM 576-thr 75%-occ `upmix_256_576_fs1_v22` (`up256_smem = 114,792 B`, 56 regs).
+pub const v22_upmix_256_576_threads: u32 = 576;
 /// Down columns a CTA (122B: two CTAs of 176 cover 324; 35B: one CTA covers 256+16=272), the up kernel's dims a CTA.
 pub const tn = if (is_d8) 272 else 176;
 pub const db = 64;
@@ -687,6 +727,7 @@ const GraphKey = struct {
     v18_tag: u8 = 0,
     v19_tag: u8 = 0,
     v21_tag: u8 = 0,
+    v22_tag: u8 = 0,
     bf16_tail_start: u32 = 0,
     world: u16,
     n_down: u32,
@@ -724,6 +765,10 @@ const GraphKey = struct {
     }
 
     fn makeWithV21(stream: cuda.Stream, wb: WbMode, lean: bool, qout: QuantOut, use_mx8: bool, l2fit: bool, down_tag: u8, v18_tag: u8, v19_tag: u8, v21_tag: u8, h: u64, scale: u64, wd: u64, wu: u64, n_down: usize, inj_out: u64, mixed: u64, xsm: u64, act_base: u64, rows: usize, step: usize) GraphKey {
+        return makeWithV22(stream, wb, lean, qout, use_mx8, l2fit, down_tag, v18_tag, v19_tag, v21_tag, 0, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, step);
+    }
+
+    fn makeWithV22(stream: cuda.Stream, wb: WbMode, lean: bool, qout: QuantOut, use_mx8: bool, l2fit: bool, down_tag: u8, v18_tag: u8, v19_tag: u8, v21_tag: u8, v22_tag: u8, h: u64, scale: u64, wd: u64, wu: u64, n_down: usize, inj_out: u64, mixed: u64, xsm: u64, act_base: u64, rows: usize, step: usize) GraphKey {
         const st_h: u64 = if (stream.handle) |p| @intFromPtr(p) else 0;
         var wb_tag: u8 = 0;
         var flags: u8 = (if (n_down > wt.low) @as(u8, 4) else 0) |
@@ -771,6 +816,7 @@ const GraphKey = struct {
             .v18_tag = v18_tag,
             .v19_tag = v19_tag,
             .v21_tag = v21_tag,
+            .v22_tag = v22_tag,
             .bf16_tail_start = @intCast(qout.bf16_tail_start),
             .world = world,
             .n_down = @intCast(n_down),
@@ -973,6 +1019,28 @@ fn streamsMapI8Box(enc: Encode, h_i8: u64, rows: usize, box_rows: u32) !TensorMa
     const box = [2]u32{ 128, box_rows };
     const step = [2]u32{ 1, 1 };
     if (enc(&m, 0, 2, @ptrFromInt(h_i8), &dims, &strides, &box, &step, 0, 0, 3, 0) != 0) return error.TensorMapRefused;
+    return m;
+}
+
+/// V22 Strike H3: SWIZZLE_64B (enum=2) map of H_I8 [rows][wide] INT8 for 0-BC upmix_256_*_i8_v22 (64B x 128 rows).
+fn streamsMapI8Swiz64(enc: Encode, h_i8: u64, rows: usize) !TensorMap {
+    var m: TensorMap = undefined;
+    const dims = [2]u64{ wt.wide, @max(rows, 1) };
+    const strides = [1]u64{wt.wide};
+    const box = [2]u32{ 64, 128 };
+    const step = [2]u32{ 1, 1 };
+    if (enc(&m, 0, 2, @ptrFromInt(h_i8), &dims, &strides, &box, &step, 0, 2, 3, 0) != 0) return error.TensorMapRefused;
+    return m;
+}
+
+/// V22 Strike H3: SWIZZLE_128B (enum=3) map of H_I8 [rows][wide] INT8 for 0-BC down_d8_i8_64_n2_v22 (128B x 64 rows).
+fn streamsMapI8BoxSwiz128(enc: Encode, h_i8: u64, rows: usize) !TensorMap {
+    var m: TensorMap = undefined;
+    const dims = [2]u64{ wt.wide, @max(rows, 1) };
+    const strides = [1]u64{wt.wide};
+    const box = [2]u32{ 128, 64 };
+    const step = [2]u32{ 1, 1 };
+    if (enc(&m, 0, 2, @ptrFromInt(h_i8), &dims, &strides, &box, &step, 0, 3, 3, 0) != 0) return error.TensorMapRefused;
     return m;
 }
 
@@ -1191,6 +1259,23 @@ pub const ThorHc = struct {
     v21_hc_cross_stage: u8 = 0,
     v21_hc_cross_strip: usize = default_v21_cross_strip_rows,
     v21_hc_skip_dead_bf16: bool = false,
+    /// V22 Breakthrough #2 kernel handles (all strictly opt-in, default OFF=0 -> 100% b707129 invariance).
+    down_mx8_64_n2_s4_v22: ?cuda.Function = null,
+    down_mx8_64_n2_s3_v22: ?cuda.Function = null,
+    down_i8_64_n2_v22: ?cuda.Function = null,
+    wb_mode0_i8_rinv_disc_v22: ?cuda.Function = null,
+    wb_slices_bf16_i8_rinv_disc_v22: ?cuda.Function = null,
+    wb_moe16_shbf16_i8_rinv_disc_v22: ?cuda.Function = null,
+    wb_moe_sum_shbf16_i8_rinv_disc_v22: ?cuda.Function = null,
+    wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22: ?cuda.Function = null,
+    upmix_256_v22: [5]?cuda.Function = .{ null, null, null, null, null },
+    upmix_256_fs1_v22: [5]?cuda.Function = .{ null, null, null, null, null },
+    upmix_256_576_fs1_v22: [5]?cuda.Function = .{ null, null, null, null, null },
+    upmix_256_i8_v22: [5]?cuda.Function = .{ null, null, null, null, null },
+    /// V22 Breakthrough #2 flags (ALL strictly default OFF=0 -> guaranteed b707129 invariance).
+    v22_hc_upmix_2cta: u8 = 0,
+    v22_hc_down_v22: u8 = 0,
+    v22_hc_i8_n2: bool = false,
     /// The write-backs skip the shared rows' scatter and the zero slice's reads; off: TF_THOR_HC_LEAN=0.
     lean: bool,
     /// The MoE combine's routed slots (TF_THOR_MOE_SLOTS): bf16 when the experts' down call can store them (Thor.useY16).
@@ -1330,6 +1415,18 @@ pub const ThorHc = struct {
         var fused_wb_slices_bf16_down_mx8_64_v21: ?cuda.Function = null;
         var fused_wb_moe_sum_bf16_shbf16_down_mx8_64_v21: ?cuda.Function = null;
         var fused_wb_moe_sum_shbf16_down_mx8_64_v21: ?cuda.Function = null;
+        var down_mx8_64_n2_s4_v22: ?cuda.Function = null;
+        var down_mx8_64_n2_s3_v22: ?cuda.Function = null;
+        var down_i8_64_n2_v22: ?cuda.Function = null;
+        var wb_mode0_i8_rinv_disc_v22: ?cuda.Function = null;
+        var wb_slices_bf16_i8_rinv_disc_v22: ?cuda.Function = null;
+        var wb_moe16_shbf16_i8_rinv_disc_v22: ?cuda.Function = null;
+        var wb_moe_sum_shbf16_i8_rinv_disc_v22: ?cuda.Function = null;
+        var wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22: ?cuda.Function = null;
+        var upmix_256_v22: [5]?cuda.Function = .{ null, null, null, null, null };
+        var upmix_256_fs1_v22: [5]?cuda.Function = .{ null, null, null, null, null };
+        var upmix_256_576_fs1_v22: [5]?cuda.Function = .{ null, null, null, null, null };
+        var upmix_256_i8_v22: [5]?cuda.Function = .{ null, null, null, null, null };
         var sh16_scatter: ?cuda.Function = null;
         var tile_mx8_fp8: ?cuda.Function = null;
         var tile_rht4_fp8: ?cuda.Function = null;
@@ -1377,6 +1474,9 @@ pub const ThorHc = struct {
         const v21_hc_cross_stage_req: u8 = if (is_d8) v21CrossStageFrom(if (std.c.getenv(v21_hc_cross_stage_env)) |v| std.mem.span(v) else null) else 0;
         const v21_hc_cross_strip_req: usize = if (is_d8) v21CrossStripFrom(if (std.c.getenv(v21_hc_cross_strip_env)) |v| std.mem.span(v) else null) else default_v21_cross_strip_rows;
         const v21_hc_skip_dead_bf16_req = is_d8 and optIn(if (std.c.getenv(v21_hc_skip_dead_bf16_env)) |v| std.mem.span(v) else null);
+        const v22_hc_upmix_2cta_req: u8 = if (is_d8) v22Upmix2CtaFrom(if (std.c.getenv(v22_hc_upmix_2cta_env)) |v| std.mem.span(v) else null) else 0;
+        const v22_hc_down_v22_req: u8 = if (is_d8) v22DownFrom(if (std.c.getenv(v22_hc_down_v22_env)) |v| std.mem.span(v) else null) else 0;
+        const v22_hc_i8_n2_req = is_d8 and optIn(if (std.c.getenv(v22_hc_i8_n2_env)) |v| std.mem.span(v) else null);
         var strip_fuse = false;
         const strip_fuse_rows: usize = if (strip_rows > 0) strip_rows else default_strip_fuse_rows;
         var pingpong = false;
@@ -1400,6 +1500,9 @@ pub const ThorHc = struct {
         var v21_hc_l2fit = false;
         var v21_hc_cross_stage: u8 = 0;
         var v21_hc_skip_dead_bf16 = false;
+        var v22_hc_upmix_2cta: u8 = 0;
+        var v22_hc_down_v22: u8 = 0;
+        var v22_hc_i8_n2 = false;
         var bf16_br = false;
         var l2_pin = false;
         if (is_d8) {
@@ -1714,6 +1817,61 @@ pub const ThorHc = struct {
                 f.allowDynamicShared(v21_fused_wb_down_mx8_smem) catch {};
                 fused_wb_moe_sum_shbf16_down_mx8_64_v21 = f;
             } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_mx8_64_n2_s4_v22")) |f| {
+                f.allowDynamicShared(v22_down_mx8_64_n2_s4_smem) catch {};
+                down_mx8_64_n2_s4_v22 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_mx8_64_n2_s3_v22")) |f| {
+                f.allowDynamicShared(v21_down_mx8_64_n2_smem) catch {};
+                down_mx8_64_n2_s3_v22 = f;
+            } else |_| {}
+            if (mod.function("tf_thor_hc_down_d8_i8_64_n2_v22")) |f| {
+                f.allowDynamicShared(v22_down_i8_64_n2_s4_smem) catch {};
+                down_i8_64_n2_v22 = f;
+            } else |_| {}
+            wb_mode0_i8_rinv_disc_v22 = mod.function("tf_thor_hc_wb_mode0_i8_rinv_disc_v22") catch null;
+            wb_slices_bf16_i8_rinv_disc_v22 = mod.function("tf_thor_hc_wb_slices_bf16_i8_rinv_disc_v22") catch null;
+            wb_moe16_shbf16_i8_rinv_disc_v22 = mod.function("tf_thor_hc_wb_moe16_shbf16_i8_rinv_disc_v22") catch null;
+            wb_moe_sum_shbf16_i8_rinv_disc_v22 = mod.function("tf_thor_hc_wb_moe_sum_shbf16_i8_rinv_disc_v22") catch null;
+            wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22 = mod.function("tf_thor_hc_wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22") catch null;
+            const v22_up_sets = .{
+                .{ &upmix_256_v22, [5][:0]const u8{
+                    "tf_thor_hc_upmix_d8_256_v22",
+                    "tf_thor_hc_upmix_d8_256_rht4_v22",
+                    "tf_thor_hc_upmix_d8_256_dual_rht4_v22",
+                    "tf_thor_hc_upmix_d8_256_mx8_v22",
+                    "tf_thor_hc_upmix_d8_256_dual_mx8_v22",
+                } },
+                .{ &upmix_256_fs1_v22, [5][:0]const u8{
+                    "tf_thor_hc_upmix_d8_256_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_rht4_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_dual_rht4_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_mx8_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_dual_mx8_fs1_v22",
+                } },
+                .{ &upmix_256_576_fs1_v22, [5][:0]const u8{
+                    "tf_thor_hc_upmix_d8_256_576_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_576_rht4_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_576_dual_rht4_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_576_mx8_fs1_v22",
+                    "tf_thor_hc_upmix_d8_256_576_dual_mx8_fs1_v22",
+                } },
+                .{ &upmix_256_i8_v22, [5][:0]const u8{
+                    "tf_thor_hc_upmix_d8_256_i8_v22",
+                    "tf_thor_hc_upmix_d8_256_rht4_i8_v22",
+                    "tf_thor_hc_upmix_d8_256_dual_rht4_i8_v22",
+                    "tf_thor_hc_upmix_d8_256_mx8_i8_v22",
+                    "tf_thor_hc_upmix_d8_256_dual_mx8_i8_v22",
+                } },
+            };
+            inline for (v22_up_sets) |entry| {
+                for (0..5) |vi| {
+                    if (mod.function(entry[1][vi])) |f| {
+                        f.allowDynamicShared(up256_smem) catch {};
+                        entry[0][vi] = f;
+                    } else |_| {}
+                }
+            }
             sh16_scatter = mod.function("tf_thor_hc_sh16_scatter_d8") catch null;
             tile_mx8_fp8 = mod.function("tf_thor_hc_tile_d8_mx8_fp8") catch null;
             tile_rht4_fp8 = mod.function("tf_thor_hc_tile_d8_rht4_fp8") catch null;
@@ -1779,6 +1937,30 @@ pub const ThorHc = struct {
                 fused_wb_moe_sum_bf16_shbf16_down_mx8_64_v21 != null and fused_wb_moe_sum_shbf16_down_mx8_64_v21 != null and has_v21_upmix;
             v21_hc_cross_stage = if (v21_hc_cross_stage_req > 0 and pingpong and has_v21_cross) v21_hc_cross_stage_req else 0;
             v21_hc_skip_dead_bf16 = v21_hc_skip_dead_bf16_req and pingpong;
+            const has_v22_upmix320 = upmix_256_v22[0] != null and upmix_256_v22[1] != null and upmix_256_v22[2] != null and
+                upmix_256_v22[3] != null and upmix_256_v22[4] != null and upmix_256_fs1_v22[0] != null and
+                upmix_256_fs1_v22[1] != null and upmix_256_fs1_v22[2] != null and upmix_256_fs1_v22[3] != null and
+                upmix_256_fs1_v22[4] != null;
+            const has_v22_upmix576 = upmix_256_576_fs1_v22[0] != null and upmix_256_576_fs1_v22[1] != null and
+                upmix_256_576_fs1_v22[2] != null and upmix_256_576_fs1_v22[3] != null and upmix_256_576_fs1_v22[4] != null;
+            const has_v22_i8_upmix = upmix_256_i8_v22[0] != null and upmix_256_i8_v22[1] != null and
+                upmix_256_i8_v22[2] != null and upmix_256_i8_v22[3] != null and upmix_256_i8_v22[4] != null;
+            const has_v22_i8_wb = wb_mode0_i8_rinv_disc_v22 != null and wb_slices_bf16_i8_rinv_disc_v22 != null and
+                wb_moe16_shbf16_i8_rinv_disc_v22 != null and wb_moe_sum_shbf16_i8_rinv_disc_v22 != null and
+                wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22 != null;
+            v22_hc_upmix_2cta = if (pingpong and has_v21_wb_disc and down_mx8_64_n2_v21 != null) blk: {
+                if (v22_hc_upmix_2cta_req == 2 and has_v22_upmix576) break :blk 2;
+                if (v22_hc_upmix_2cta_req >= 1 and has_v22_upmix320) break :blk 1;
+                break :blk 0;
+            } else 0;
+            v22_hc_down_v22 = if (pingpong and has_v21_wb_disc and (has_v21_upmix or has_v22_upmix320 or has_v22_upmix576)) blk: {
+                if (v22_hc_down_v22_req == 1 and down_mx8_64_n2_s4_v22 != null) break :blk 1;
+                if (v22_hc_down_v22_req == 2 and down_mx8_64_n2_s3_v22 != null) break :blk 2;
+                break :blk 0;
+            } else 0;
+            v22_hc_i8_n2 = v22_hc_i8_n2_req and pingpong and bf16_br and
+                h_bf16_to_i8 != null and h_i8_to_bf16 != null and
+                down_i8_64_n2_v22 != null and has_v22_i8_wb and has_v22_i8_upmix;
             const l2_pin_env_val = if (std.c.getenv(l2_pin_env)) |v| std.mem.span(v) else null;
             l2_pin = optIn(l2_pin_env_val);
             const gpa = std.heap.c_allocator;
@@ -1884,6 +2066,14 @@ pub const ThorHc = struct {
                     v21_hc_cross_stage,
                     v21_hc_cross_strip_req,
                     v21_hc_skip_dead_bf16,
+                });
+            }
+            if (v22_hc_upmix_2cta > 0 or v22_hc_down_v22 > 0 or v22_hc_i8_n2) {
+                std.log.info("thor hc v22: upmix_2cta={d}, down_v22={d}, i8_n2={} (strip={d})", .{
+                    v22_hc_upmix_2cta,
+                    v22_hc_down_v22,
+                    v22_hc_i8_n2,
+                    v21_hc_strip_req,
                 });
             }
             std.log.info("thor hc (d8): m1={} ({d} rows, attn_strip={d}, 2strm={}, prio={d}, graph2={}, l2fit={}, up256={}, down={s}, s4={}, v162_32_1c={}, v163_bm64={s}, v163_wb48={}, v17_disc={}, v17_1read={s}, v17_i8_h={}), v13_f3={} (up_emit={s}), v15_wb_mx8={}, strip_fuse={} ({d} rows), bf16_br={}, cache={}, l2_pin_win={d} MiB", .{
@@ -2087,6 +2277,21 @@ pub const ThorHc = struct {
             .v21_hc_cross_stage = v21_hc_cross_stage,
             .v21_hc_cross_strip = v21_hc_cross_strip_req,
             .v21_hc_skip_dead_bf16 = v21_hc_skip_dead_bf16,
+            .down_mx8_64_n2_s4_v22 = down_mx8_64_n2_s4_v22,
+            .down_mx8_64_n2_s3_v22 = down_mx8_64_n2_s3_v22,
+            .down_i8_64_n2_v22 = down_i8_64_n2_v22,
+            .wb_mode0_i8_rinv_disc_v22 = wb_mode0_i8_rinv_disc_v22,
+            .wb_slices_bf16_i8_rinv_disc_v22 = wb_slices_bf16_i8_rinv_disc_v22,
+            .wb_moe16_shbf16_i8_rinv_disc_v22 = wb_moe16_shbf16_i8_rinv_disc_v22,
+            .wb_moe_sum_shbf16_i8_rinv_disc_v22 = wb_moe_sum_shbf16_i8_rinv_disc_v22,
+            .wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22 = wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22,
+            .upmix_256_v22 = upmix_256_v22,
+            .upmix_256_fs1_v22 = upmix_256_fs1_v22,
+            .upmix_256_576_fs1_v22 = upmix_256_576_fs1_v22,
+            .upmix_256_i8_v22 = upmix_256_i8_v22,
+            .v22_hc_upmix_2cta = v22_hc_upmix_2cta,
+            .v22_hc_down_v22 = v22_hc_down_v22,
+            .v22_hc_i8_n2 = v22_hc_i8_n2,
             .lean = wanted(if (std.c.getenv(lean_env)) |v| std.mem.span(v) else null),
             .slots = try slotsFrom(if (std.c.getenv(slots_env)) |v| std.mem.span(v) else null),
         };
@@ -2124,9 +2329,9 @@ pub const ThorHc = struct {
         return if (t.state) |st| st.sh_bf16 else false;
     }
 
-    /// V17-B4 Tier-2 opt-in Block-32 INT8 H capability & state helpers.
+    /// V17-B4 / V22-H3 Tier-2 opt-in Block-32 INT8 H capability & state helpers.
     pub fn canV17I8H(t: ThorHc) bool {
-        return t.v17_pf_i8_h and t.state != null;
+        return (t.v17_pf_i8_h or t.v22_hc_i8_n2) and t.state != null;
     }
 
     pub fn setI8HRows(t: ThorHc, rows: usize) void {
@@ -3590,6 +3795,26 @@ pub const ThorHc = struct {
         b.add(@as(c_int, @intCast(m)));
         b.add(@as(c_int, @intCast(n_down)));
         b.add(map64);
+        if (t.v22_hc_down_v22 == 1) {
+            try launchHcKernel(
+                t.down_mx8_64_n2_s4_v22.?,
+                .{ .grid = .{ .x = 2, .y = @intCast(tiles128 * 2) }, .block = .{ .x = v21_down_mx8_64_n2_threads }, .shared = v22_down_mx8_64_n2_s4_smem },
+                stream,
+                &b,
+                priority,
+            );
+            return;
+        }
+        if (t.v22_hc_down_v22 == 2) {
+            try launchHcKernel(
+                t.down_mx8_64_n2_s3_v22.?,
+                .{ .grid = .{ .x = 2, .y = @intCast(tiles128 * 2) }, .block = .{ .x = v21_down_mx8_64_n2_threads }, .shared = v21_down_mx8_64_n2_smem },
+                stream,
+                &b,
+                priority,
+            );
+            return;
+        }
         try launchHcKernel(
             t.down_mx8_64_n2_v21.?,
             .{ .grid = .{ .x = @intCast(tiles128 * 2), .y = 2 }, .block = .{ .x = v21_down_mx8_64_n2_threads }, .shared = v21_down_mx8_64_n2_smem },
@@ -3621,9 +3846,21 @@ pub const ThorHc = struct {
         const mixed_s = if (mixed != 0) mixed + r0 * wt.dims * 2 else 0;
         const xsm_s = if (eff_xsm != 0) eff_xsm + r0 * (wt.dims / 32) * 4 else 0;
         const map128 = try streamsMap(t.enc, h_s, m);
-        const grid_u512: u32 = @intCast(tiles128 * 4);
-        const use_fs1 = t.v19_hc_fast_sigmoid == 1 and t.upmix_512_fs1_act_v21[0] != null;
-        const set = if (use_fs1) t.upmix_512_fs1_act_v21 else t.upmix_512_act_v21;
+        const use_v22_2cta = t.v22_hc_upmix_2cta > 0;
+        const cfg: cuda.launch.Config = if (t.v22_hc_upmix_2cta == 2)
+            .{ .grid = .{ .x = @intCast(tiles128), .y = wt.dims / db4 }, .block = .{ .x = v22_upmix_256_576_threads }, .shared = up256_smem }
+        else if (t.v22_hc_upmix_2cta == 1)
+            .{ .grid = .{ .x = @intCast(tiles128), .y = wt.dims / db4 }, .block = .{ .x = up_threads }, .shared = up256_smem }
+        else
+            .{ .grid = .{ .x = @intCast(tiles128 * 4) }, .block = .{ .x = v21_upmix_512_threads }, .shared = v21_upmix_512_smem };
+        const set = if (t.v22_hc_upmix_2cta == 2)
+            t.upmix_256_576_fs1_v22
+        else if (use_v22_2cta)
+            (if (t.v19_hc_fast_sigmoid == 1) t.upmix_256_fs1_v22 else t.upmix_256_v22)
+        else if (t.v19_hc_fast_sigmoid == 1 and t.upmix_512_fs1_act_v21[0] != null)
+            t.upmix_512_fs1_act_v21
+        else
+            t.upmix_512_act_v21;
         if (sq.mode != .bf16 and sq.out_q != 0 and sq.out_sf != 0) {
             const q_s = sq.out_q + qStripOffsetBytes(r0, sq.mode);
             const sf_s = sq.out_sf + sfStripOffsetBytes(r0, sq.mode);
@@ -3634,7 +3871,7 @@ pub const ThorHc = struct {
                     u.add(sq.act_gs);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    try launchHcKernel(set[1].?, .{ .grid = .{ .x = grid_u512 }, .block = .{ .x = v21_upmix_512_threads }, .shared = v21_upmix_512_smem }, stream, &u, priority);
+                    try launchHcKernel(set[1].?, cfg, stream, &u, priority);
                     return;
                 },
                 .dual_rht4 => {
@@ -3642,21 +3879,21 @@ pub const ThorHc = struct {
                     u.add(sq.act_gs);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    try launchHcKernel(set[2].?, .{ .grid = .{ .x = grid_u512 }, .block = .{ .x = v21_upmix_512_threads }, .shared = v21_upmix_512_smem }, stream, &u, priority);
+                    try launchHcKernel(set[2].?, cfg, stream, &u, priority);
                     return;
                 },
                 .mx8 => {
                     for ([_]u64{ act, wu, rinv, scale, q_s, sf_s }) |v| u.add(v);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    try launchHcKernel(set[3].?, .{ .grid = .{ .x = grid_u512 }, .block = .{ .x = v21_upmix_512_threads }, .shared = v21_upmix_512_smem }, stream, &u, priority);
+                    try launchHcKernel(set[3].?, cfg, stream, &u, priority);
                     return;
                 },
                 .dual_mx8 => {
                     for ([_]u64{ act, wu, rinv, scale, mixed_s, xsm_s, q_s, sf_s }) |v| u.add(v);
                     u.add(@as(c_int, @intCast(m)));
                     u.add(map128);
-                    try launchHcKernel(set[4].?, .{ .grid = .{ .x = grid_u512 }, .block = .{ .x = v21_upmix_512_threads }, .shared = v21_upmix_512_smem }, stream, &u, priority);
+                    try launchHcKernel(set[4].?, cfg, stream, &u, priority);
                     return;
                 },
                 .bf16 => {},
@@ -3666,7 +3903,205 @@ pub const ThorHc = struct {
         for ([_]u64{ act, wu, rinv, scale, mixed_s, xsm_s }) |v| u.add(v);
         u.add(@as(c_int, @intCast(m)));
         u.add(map128);
-        try launchHcKernel(set[0].?, .{ .grid = .{ .x = grid_u512 }, .block = .{ .x = v21_upmix_512_threads }, .shared = v21_upmix_512_smem }, stream, &u, priority);
+        try launchHcKernel(set[0].?, cfg, stream, &u, priority);
+    }
+
+    fn launchWbRinvI8DiscV22(t: ThorHc, stream: cuda.Stream, wb: WbMode, h: u64, h_isc: u64, rinv: u64, r0: usize, m: usize) !void {
+        const h_i8_s = h + r0 * wt.wide;
+        const h_isc_s = h_isc + r0 * (wt.wide / 32) * 2;
+        var a: cuda.Args = .{};
+        const f: cuda.Function = switch (wb) {
+            .mode0 => blk: {
+                for ([_]u64{ h_i8_s, h_isc_s, rinv }) |v| a.add(v);
+                a.add(wt.eps);
+                break :blk t.wb_mode0_i8_rinv_disc_v22.?;
+            },
+            .slices => |sl| blk: {
+                const br_s = sl.br + r0 * wt.dims * 2;
+                const inj_in_s = sl.inj_in + r0 * wt.streams * 2;
+                for ([_]u64{ h_i8_s, h_isc_s, rinv, br_s, inj_in_s }) |v| a.add(v);
+                a.add(@as(c_int, @intFromBool(sl.zero and sl.world > 1 and t.lean)));
+                a.add(wt.eps);
+                break :blk t.wb_slices_bf16_i8_rinv_disc_v22.?;
+            },
+            .moe16 => |mo| blk: {
+                const inj_in_s = mo.inj_in + r0 * wt.streams * 2;
+                const y_s = mo.y + r0 * wt.slots * wt.dims * 4;
+                const wts_s = mo.wts + r0 * wt.slots * 4;
+                const sh_s = mo.sh + r0 * wt.dims * 2;
+                for ([_]u64{ h_i8_s, h_isc_s, rinv, inj_in_s, y_s, wts_s }) |v| a.add(v);
+                a.add(@as(c_int, @intCast(wt.slots)));
+                a.add(sh_s);
+                a.add(wt.eps);
+                break :blk t.wb_moe16_shbf16_i8_rinv_disc_v22.?;
+            },
+            .moe_sum => |ms| blk: {
+                const inj_in_s = ms.inj_in + r0 * wt.streams * 2;
+                const moe_elem_bytes: usize = if (ms.moe_bf16) 2 else 4;
+                const moe_s = ms.moe_f32 + r0 * wt.dims * moe_elem_bytes;
+                const wts_s = ms.wts + r0 * wt.slots * 4;
+                const sh_s = ms.sh + r0 * wt.dims * 2;
+                for ([_]u64{ h_i8_s, h_isc_s, rinv, inj_in_s, moe_s, wts_s }) |v| a.add(v);
+                a.add(@as(c_int, @intCast(wt.slots)));
+                a.add(sh_s);
+                a.add(wt.eps);
+                break :blk if (ms.moe_bf16)
+                    t.wb_moe_sum_bf16_shbf16_i8_rinv_disc_v22.?
+                else
+                    t.wb_moe_sum_shbf16_i8_rinv_disc_v22.?;
+            },
+        };
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    fn launchDownI8N2V22(
+        t: ThorHc,
+        stream: cuda.Stream,
+        wd: u64,
+        h: u64,
+        h_isc: u64,
+        rinv: u64,
+        scale: u64,
+        n_down: usize,
+        inj_out: u64,
+        act: u64,
+        r0: usize,
+        m: usize,
+        priority: c_int,
+    ) !void {
+        const tiles128: usize = (m + 127) / 128;
+        const h_i8_s = h + r0 * wt.wide;
+        const h_isc_s = h_isc + r0 * (wt.wide / 32) * 2;
+        const inj_out_s = if (n_down > wt.low) inj_out + r0 * wt.streams * 2 else inj_out;
+        const map64 = try streamsMapI8BoxSwiz128(t.enc, h_i8_s, m);
+        var b: cuda.Args = .{};
+        for ([_]u64{ h_isc_s, rinv, scale, wd, act, inj_out_s }) |v| b.add(v);
+        b.add(@as(c_int, @intCast(m)));
+        b.add(@as(c_int, @intCast(n_down)));
+        b.add(map64);
+        try launchHcKernel(
+            t.down_i8_64_n2_v22.?,
+            .{ .grid = .{ .x = 2, .y = @intCast(tiles128 * 2) }, .block = .{ .x = v21_down_mx8_64_n2_threads }, .shared = v22_down_i8_64_n2_s4_smem },
+            stream,
+            &b,
+            priority,
+        );
+    }
+
+    fn launchUpmix256I8V22(
+        t: ThorHc,
+        stream: cuda.Stream,
+        wu: u64,
+        h: u64,
+        h_isc: u64,
+        rinv: u64,
+        scale: u64,
+        mixed: u64,
+        xsm: u64,
+        qout: QuantOut,
+        act: u64,
+        r0: usize,
+        m: usize,
+        priority: c_int,
+    ) !void {
+        const sq = stripQout(qout, r0, m);
+        const eff_xsm: u64 = if (t.v21_hc_skip_dead_bf16 and sq.mode != .bf16) 0 else xsm;
+        const tiles128: usize = (m + 127) / 128;
+        const h_i8_s = h + r0 * wt.wide;
+        const h_isc_s = h_isc + r0 * (wt.wide / 32) * 2;
+        const mixed_s = if (mixed != 0) mixed + r0 * wt.dims * 2 else 0;
+        const xsm_s = if (eff_xsm != 0) eff_xsm + r0 * (wt.dims / 32) * 4 else 0;
+        const map128 = try streamsMapI8Swiz64(t.enc, h_i8_s, m);
+        const cfg: cuda.launch.Config = .{ .grid = .{ .x = @intCast(tiles128), .y = wt.dims / db4 }, .block = .{ .x = up_threads }, .shared = up256_smem };
+        const set = t.upmix_256_i8_v22;
+        if (sq.mode != .bf16 and sq.out_q != 0 and sq.out_sf != 0) {
+            const q_s = sq.out_q + qStripOffsetBytes(r0, sq.mode);
+            const sf_s = sq.out_sf + sfStripOffsetBytes(r0, sq.mode);
+            var u: cuda.Args = .{};
+            switch (sq.mode) {
+                .rht4 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(sq.act_gs);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map128);
+                    try launchHcKernel(set[1].?, cfg, stream, &u, priority);
+                    return;
+                },
+                .dual_rht4 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, mixed_s, xsm_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(sq.act_gs);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map128);
+                    try launchHcKernel(set[2].?, cfg, stream, &u, priority);
+                    return;
+                },
+                .mx8 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map128);
+                    try launchHcKernel(set[3].?, cfg, stream, &u, priority);
+                    return;
+                },
+                .dual_mx8 => {
+                    for ([_]u64{ act, wu, rinv, scale, h_isc_s, mixed_s, xsm_s, q_s, sf_s }) |v| u.add(v);
+                    u.add(@as(c_int, @intCast(m)));
+                    u.add(map128);
+                    try launchHcKernel(set[4].?, cfg, stream, &u, priority);
+                    return;
+                },
+                .bf16 => {},
+            }
+        }
+        var u: cuda.Args = .{};
+        for ([_]u64{ act, wu, rinv, scale, h_isc_s, mixed_s, xsm_s }) |v| u.add(v);
+        u.add(@as(c_int, @intCast(m)));
+        u.add(map128);
+        try launchHcKernel(set[0].?, cfg, stream, &u, priority);
+    }
+
+    fn runTwoStreamV22I8N2Body(
+        t: ThorHc,
+        st: *State,
+        stream: cuda.Stream,
+        wb: WbMode,
+        h: u64,
+        h_isc: u64,
+        scale: u64,
+        wd: u64,
+        wu: u64,
+        n_down: usize,
+        inj_out: u64,
+        mixed: u64,
+        xsm: u64,
+        qout: QuantOut,
+        act_base: u64,
+        rows: usize,
+        step: usize,
+    ) !void {
+        const hc_stream = st.hc_stream;
+        const act_slot_bytes = actBytes(step);
+        const rinv_slot_bytes = std.mem.alignForward(usize, step * wt.streams * 4, 256);
+        const rinv_base = act_base + act_slot_bytes;
+        const n_strips = (rows + step - 1) / step;
+        const rinv_buf = [2]u64{ rinv_base, rinv_base + rinv_slot_bytes };
+
+        try st.ev_start.record(stream);
+        try hc_stream.wait(st.ev_start);
+        var s: usize = 0;
+        while (s < n_strips) : (s += 1) {
+            const r0 = s * step;
+            const m = @min(step, rows - r0);
+            const buf = s & 1;
+            if (s >= 2) try stream.wait(st.ev_hc[buf]);
+            try t.launchWbRinvI8DiscV22(stream, wb, h, h_isc, rinv_buf[buf], r0, m);
+            try st.ev_wb[buf].record(stream);
+            try hc_stream.wait(st.ev_wb[buf]);
+            try t.launchDownI8N2V22(hc_stream, wd, h, h_isc, rinv_buf[buf], scale, n_down, inj_out, act_base, r0, m, st.hc_priority);
+            try t.launchUpmix256I8V22(hc_stream, wu, h, h_isc, rinv_buf[buf], scale, mixed, xsm, qout, act_base, r0, m, st.hc_priority);
+            try st.ev_hc[buf].record(hc_stream);
+        }
+        try st.ev_end.record(hc_stream);
+        try stream.wait(st.ev_end);
     }
 
     fn runTwoStreamV21N2Body(
@@ -3974,9 +4409,73 @@ pub const ThorHc = struct {
             return;
         }
 
-        // V21 Strike 2A: Bit-Exact S=640 BM=64 Split-N=2 (`SK=1`, 0 ULP diff!) + SMEM-ACT `upmix_512_act_v21` + REG48 discard WB
-        //   (opt-in TF_THOR_V21_HC_S640_SK2=1; 160.6 KiB down SMEM -> 2 wb CTAs co-schedule per SM, 0 PART bounce!).
-        if (!use_i8 and !want_mx8 and t.v21_hc_s640_sk2) {
+        // V22 Strike H3: High-Speed Opt-In `I8_H` + Split-N=2 (`down_i8_64_n2_v22` + `upmix_256_i8_v22` + `wb_*_i8_rinv_disc_v22`)
+        if (use_i8 and !want_mx8 and t.v22_hc_i8_n2) {
+            const v_step = t.v21_hc_strip;
+            if (rows <= v_step) {
+                const rinv0 = act_base + actBytes(rows);
+                try t.launchWbRinvI8DiscV22(stream, wb, h, h_isc, rinv0, 0, rows);
+                try t.launchDownI8N2V22(stream, wd, h, h_isc, rinv0, scale, n_down, inj_out, act_base, 0, rows, 0);
+                try t.launchUpmix256I8V22(stream, wu, h, h_isc, rinv0, scale, mixed, xsm, qout, act_base, 0, rows, 0);
+                return;
+            }
+            const act_slot_bytes_v = actBytes(v_step);
+            const rinv_slot_bytes_v = std.mem.alignForward(usize, v_step * wt.streams * 4, 256);
+            const avail_scratch_v = if (weights_cached) scratchBytes(rows) else (actBytes(rows) + rows * wt.streams * 4);
+            const can_v22_2stream = t.two_stream and (act_slot_bytes_v + 2 * rinv_slot_bytes_v <= avail_scratch_v);
+            if (!can_v22_2stream) {
+                const rinv0 = act_base + act_slot_bytes_v;
+                var r0: usize = 0;
+                while (r0 < rows) {
+                    const m = @min(v_step, rows - r0);
+                    try t.launchWbRinvI8DiscV22(stream, wb, h, h_isc, rinv0, r0, m);
+                    try t.launchDownI8N2V22(stream, wd, h, h_isc, rinv0, scale, n_down, inj_out, act_base, r0, m, 0);
+                    try t.launchUpmix256I8V22(stream, wu, h, h_isc, rinv0, scale, mixed, xsm, qout, act_base, r0, m, 0);
+                    r0 += m;
+                }
+                return;
+            }
+            if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
+                const v21_tag = graphV21Tag(true, false, 0, t.v21_hc_skip_dead_bf16);
+                const v22_tag = graphV22Tag(0, 0, true);
+                const key = GraphKey.makeWithV22(stream, wb, t.lean, qout, false, false, 64, 0, 0, v21_tag, v22_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, v_step);
+                if (st.graphs.get(key)) |exec| {
+                    try exec.launchOn(stream);
+                    return;
+                }
+                if (st.graphs.count() >= t.v191_max_graphs) {
+                    stream.synchronize() catch {};
+                    var git = st.graphs.valueIterator();
+                    while (git.next()) |exec| exec.deinit();
+                    st.graphs.clearRetainingCapacity();
+                }
+                if (cuda.graph.beginCapture(stream, .thread_local)) |_| {
+                    var ended = false;
+                    errdefer if (!ended) {
+                        if (cuda.graph.endCapture(stream)) |bad| {
+                            var tmp = bad;
+                            tmp.deinit();
+                        } else |_| {}
+                    };
+                    try t.runTwoStreamV22I8N2Body(st, stream, wb, h, h_isc, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, rows, v_step);
+                    var g = try cuda.graph.endCapture(stream);
+                    ended = true;
+                    defer g.deinit();
+                    if (instantiateGraph(g, st.hc_priority < 0)) |exec| {
+                        var owned = exec;
+                        errdefer owned.deinit();
+                        try st.graphs.put(st.gpa, key, owned);
+                        try owned.launchOn(stream);
+                        return;
+                    } else |_| {}
+                } else |_| {}
+            }
+            try t.runTwoStreamV22I8N2Body(st, stream, wb, h, h_isc, scale, wd, wu, n_down, inj_out, mixed, xsm, qout, act_base, rows, v_step);
+            return;
+        }
+
+        // V21 Strike 2A + V22 Strikes H1/H2: Bit-Exact S=640 BM=64 Split-N=2 (`SK=1`, 0 ULP diff!) + 2-CTA/SM Upmix + 4-stage 0-BC Down + REG48 discard WB
+        if (!use_i8 and !want_mx8 and (t.v21_hc_s640_sk2 or t.v22_hc_upmix_2cta > 0 or t.v22_hc_down_v22 > 0)) {
             const v_step = t.v21_hc_strip;
             if (rows <= v_step) {
                 const rinv0 = act_base + actBytes(rows);
@@ -4005,7 +4504,8 @@ pub const ThorHc = struct {
             if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
                 const v19_tag = graphV19Tag(false, t.v19_hc_fast_sigmoid, false);
                 const v21_tag = graphV21Tag(true, t.v21_hc_l2fit, 0, t.v21_hc_skip_dead_bf16);
-                const key = GraphKey.makeWithV21(stream, wb, t.lean, qout, false, t.v21_hc_l2fit, 0, 0, v19_tag, v21_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, v_step);
+                const v22_tag = graphV22Tag(t.v22_hc_upmix_2cta, t.v22_hc_down_v22, false);
+                const key = GraphKey.makeWithV22(stream, wb, t.lean, qout, false, t.v21_hc_l2fit, 0, 0, v19_tag, v21_tag, v22_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, v_step);
                 if (st.graphs.get(key)) |exec| {
                     try exec.launchOn(stream);
                     return;
@@ -4836,4 +5336,56 @@ test "V21 Breakthrough #2: flags default OFF, SMEM/L2 budgets hold, GraphKey & s
     try t.expect(!std.meta.eql(k_base, k_2b));
     try t.expect(!std.meta.eql(k_base, k_2c));
     try t.expect(!std.meta.eql(k_2a, k_2b));
+}
+
+
+test "V22 Breakthrough #2: flags default OFF, 2-CTA/SM & 4-stage SMEM budgets hold, GraphKey v22_tag isolation" {
+    const t = std.testing;
+    // 1. All V22 flags strictly default OFF (0 / false) -> 100% b707129 invariance
+    try t.expectEqual(@as(u8, 0), v22Upmix2CtaFrom(null));
+    try t.expectEqual(@as(u8, 0), v22Upmix2CtaFrom("0"));
+    try t.expectEqual(@as(u8, 0), v22Upmix2CtaFrom("off"));
+    try t.expectEqual(@as(u8, 1), v22Upmix2CtaFrom("1"));
+    try t.expectEqual(@as(u8, 1), v22Upmix2CtaFrom("320"));
+    try t.expectEqual(@as(u8, 2), v22Upmix2CtaFrom("2"));
+    try t.expectEqual(@as(u8, 2), v22Upmix2CtaFrom("576"));
+    try t.expectEqual(@as(u8, 0), v22DownFrom(null));
+    try t.expectEqual(@as(u8, 0), v22DownFrom("0"));
+    try t.expectEqual(@as(u8, 1), v22DownFrom("1"));
+    try t.expectEqual(@as(u8, 1), v22DownFrom("s4"));
+    try t.expectEqual(@as(u8, 2), v22DownFrom("2"));
+    try t.expectEqual(@as(u8, 2), v22DownFrom("s3"));
+    try t.expectEqual(@as(u8, 0), graphV22Tag(0, 0, false));
+
+    // 2. Exact SMEM budgets match thor_hc_d8.cuh static_asserts (2-CTA/SM upmix + 4-stage down + wb co-sched!)
+    try t.expectEqual(@as(u32, 219288), v22_down_mx8_64_n2_s4_smem);
+    try t.expect(v22_down_mx8_64_n2_s4_smem + 1024 <= 227 * 1024);
+    try t.expect(228 * 1024 - v22_down_mx8_64_n2_s4_smem >= 12 * 1024); // >=6 wb CTAs fit in SMEM!
+    try t.expectEqual(@as(u32, 186520), v22_down_i8_64_n2_s4_smem);
+    try t.expect(v22_down_i8_64_n2_s4_smem + 1024 <= 227 * 1024);
+    try t.expect(2 * (up256_smem + 1024) <= 228 * 1024); // Guaranteed 2 CTAs/SM for both 320-thr and 576-thr!
+
+    // 3. I8_H working set fits cleanly inside 32 MiB L2 at both S=640 and S=1280
+    if (is_d8) {
+        const i8_640 = i8TotalBytes(640);
+        const i8_1280 = i8TotalBytes(1280);
+        try t.expect(2 * i8_640 + down_mx8_tile_bytes + up_tile_bytes + actBytes(640) <= 20 * 1024 * 1024);
+        try t.expect(2 * i8_1280 + down_mx8_tile_bytes + up_tile_bytes + actBytes(1280) <= 30 * 1024 * 1024);
+    }
+
+    // 4. GraphKey isolation across v22_tag (H1/H2/H3)
+    const stream: cuda.Stream = .{ .d = undefined, .handle = null };
+    const wb: WbMode = .{ .moe_sum = .{ .inj_in = 1, .moe_f32 = 2, .wts = 3, .sh = 4, .sh_bf16 = true, .moe_bf16 = true } };
+    const q_no_tail: QuantOut = .{ .mode = .dual_rht4, .out_q = 0x1000, .out_sf = 0x2000, .bf16_tail_start = 0 };
+    const v21_t = graphV21Tag(true, false, 0, true);
+    const k_v21 = GraphKey.makeWithV21(stream, wb, true, q_no_tail, false, false, 0, 0, 2, v21_t, 10, 20, 30, 40, 260, 50, 60, 70, 80, 16384, 640);
+    const k_h1 = GraphKey.makeWithV22(stream, wb, true, q_no_tail, false, false, 0, 0, 2, v21_t, graphV22Tag(1, 0, false), 10, 20, 30, 40, 260, 50, 60, 70, 80, 16384, 640);
+    const k_h1_576 = GraphKey.makeWithV22(stream, wb, true, q_no_tail, false, false, 0, 0, 2, v21_t, graphV22Tag(2, 0, false), 10, 20, 30, 40, 260, 50, 60, 70, 80, 16384, 640);
+    const k_h12 = GraphKey.makeWithV22(stream, wb, true, q_no_tail, false, false, 0, 0, 2, v21_t, graphV22Tag(1, 1, false), 10, 20, 30, 40, 260, 50, 60, 70, 80, 16384, 640);
+    const k_h3 = GraphKey.makeWithV22(stream, wb, true, q_no_tail, false, false, 64, 0, 0, v21_t, graphV22Tag(0, 0, true), 10, 20, 30, 40, 260, 50, 60, 70, 80, 16384, 640);
+    try t.expectEqual(@as(u8, 0), k_v21.v22_tag);
+    try t.expect(!std.meta.eql(k_v21, k_h1));
+    try t.expect(!std.meta.eql(k_h1, k_h1_576));
+    try t.expect(!std.meta.eql(k_h1, k_h12));
+    try t.expect(!std.meta.eql(k_h12, k_h3));
 }

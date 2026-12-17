@@ -403,6 +403,10 @@ pub const v19_gdn_2d_sub_chunks_env = "TF_THOR_V19_GDN_2D_SUB_CHUNKS";
 pub const v19_gdn_2d_overlap_env = "TF_THOR_V19_GDN_2D_OVERLAP";
 /// V19.1 opt-in G=2 prep optimization (contiguous 1.0x S_VT + m_off2 swizzled SMEM; default OFF = 0).
 pub const v191_gdn_prep_opt_env = "TF_THOR_V191_GDN_PREP_OPT";
+/// V22 Strike G1: opt-in G=2 prep saturation (0-bank-conflict STS.64 + 1.00x coalesced cw + 8-warp Phase 6; default OFF = 0).
+pub const v22_gdn_prep_env = "TF_THOR_V22_GDN_PREP_V22";
+/// V22 Strike G2: opt-in G=2 scan saturation (1-chunk-ahead Z prefetch + 3-buf cp.async state_in + post-epilogue Z discard; default OFF = 0).
+pub const v22_gdn_scan_env = "TF_THOR_V22_GDN_SCAN_V22";
 pub const v19_g4_groups: usize = 4;
 pub const v19_g4_nk: usize = 4;
 pub const v19_g4_nv: usize = 8;
@@ -498,6 +502,16 @@ pub fn v19Gdn2dOverlapFrom(v: ?[]const u8) u8 {
 }
 
 pub fn v191GdnPrepOptWanted(v: ?[]const u8) bool {
+    const s = v orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+pub fn v22GdnPrepWanted(v: ?[]const u8) bool {
+    const s = v orelse return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+pub fn v22GdnScanWanted(v: ?[]const u8) bool {
     const s = v orelse return false;
     return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
 }
@@ -848,6 +862,10 @@ pub const ThorGdn = struct {
     v19_ev_free: [2]?cuda.Event = .{ null, null },
     v191_prep_opt: bool = false,
     v191_g2_prep: ?cuda.Function = null,
+    v22_prep_opt: bool = false,
+    v22_scan_opt: bool = false,
+    v22_g2_prep: ?cuda.Function = null,
+    v22_g2_scan_mx8: ?cuda.Function = null,
     v21_gdn_macro: u8 = 0,
     v21_macro_chunk: usize = v21_macro_default_chunk_g1,
     v21_macro_sub_chunks: usize = 4,
@@ -1074,9 +1092,13 @@ pub const ThorGdn = struct {
         const v19_g4_sub_chunks = v19Gdn2dSubChunksFrom(envSlice(v19_gdn_2d_sub_chunks_env), v19_g4_strip_rows, v19_gdn_2d_groups);
         const v19_g4_overlap = v19Gdn2dOverlapFrom(envSlice(v19_gdn_2d_overlap_env));
         const v191_prep_opt = v191GdnPrepOptWanted(envSlice(v191_gdn_prep_opt_env));
+        const v22_prep_opt = v22GdnPrepWanted(envSlice(v22_gdn_prep_env));
+        const v22_scan_opt = v22GdnScanWanted(envSlice(v22_gdn_scan_env));
         var v19_g4_prep: ?cuda.Function = null;
         var v191_g2_prep: ?cuda.Function = null;
         var v19_g4_scan_mx8: ?cuda.Function = null;
+        var v22_g2_prep: ?cuda.Function = null;
+        var v22_g2_scan_mx8: ?cuda.Function = null;
         var v19_g4_buf: ?cuda.DeviceBuffer = null;
         var v19_in_stream: ?cuda.Stream = null;
         var v19_ev_start: ?cuda.Event = null;
@@ -1118,9 +1140,23 @@ pub const ThorGdn = struct {
                             v191_g2_prep = p191;
                         } else |_| {}
                     }
-                    std.log.info("thor gdn v19 2D G={d} active: strip={d} sub_chunks={d} overlap={d} scratch={d} KiB (v191 prep_opt={} loaded_p={})", .{
+                    if (v19_gdn_2d_groups == 2 and v22_prep_opt) {
+                        if (mod.function("tf_thor_gdn_v22_g2_prep")) |p22| {
+                            try p22.allowDynamicShared(strip_prep_smem);
+                            try p22.setAttribute(.preferred_shared_memory_carveout, 100);
+                            v22_g2_prep = p22;
+                        } else |_| {}
+                    }
+                    if (v19_gdn_2d_groups == 2 and v22_scan_opt) {
+                        if (mod.function("tf_thor_gdn_v22_g2_scan_mx8")) |s22| {
+                            try s22.allowDynamicShared(strip_scan_smem);
+                            try s22.setAttribute(.preferred_shared_memory_carveout, 100);
+                            v22_g2_scan_mx8 = s22;
+                        } else |_| {}
+                    }
+                    std.log.info("thor gdn v19 2D G={d} active: strip={d} sub_chunks={d} overlap={d} scratch={d} KiB (v191 prep={} loaded={}, v22 prep={}/{} scan={}/{})", .{
                         v19_gdn_2d_groups, v19_g4_strip_rows, v19_g4_sub_chunks, v19_g4_overlap, geom.total_scratch_bytes >> 10,
-                        v191_prep_opt, v191_g2_prep != null,
+                        v191_prep_opt, v191_g2_prep != null, v22_prep_opt, v22_g2_prep != null, v22_scan_opt, v22_g2_scan_mx8 != null,
                     });
                 } else |_| {}
             } else |_| {}
@@ -1215,6 +1251,10 @@ pub const ThorGdn = struct {
             .v19_ev_free = v19_ev_free,
             .v191_prep_opt = v191_prep_opt,
             .v191_g2_prep = v191_g2_prep,
+            .v22_prep_opt = v22_prep_opt,
+            .v22_scan_opt = v22_scan_opt,
+            .v22_g2_prep = v22_g2_prep,
+            .v22_g2_scan_mx8 = v22_g2_scan_mx8,
             .v21_gdn_macro = if (v21_gdn_macro_req != 0 and v21_macro_prep != null and v21_macro_scan_mx8 != null and v21_macro_buf != null) v21_gdn_macro_req else 0,
             .v21_macro_chunk = v21_macro_chunk,
             .v21_macro_sub_chunks = v21_macro_sub_chunks,
@@ -1685,14 +1725,23 @@ pub const ThorGdn = struct {
         }
         if (!t.v19Gdn2dG4Enabled() or rows < 256 or x_ldx != 2048 or !in.heads.eql(.full)) return false;
         const base_prep_fn = t.v19_g4_prep orelse return false;
-        const scan_fn = t.v19_g4_scan_mx8 orelse return false;
+        const base_scan_fn = t.v19_g4_scan_mx8 orelse return false;
         const sb = t.v19_g4_buf orelse return false;
         const want_kind = tl.weightActKind(rows, proj_w) orelse return false;
         const split = tl.getGdn2dSplitForKind(proj_w, want_kind) orelse (try tl.prepareGdn2dSplitForKind(stream, proj_w, want_kind)) orelse return false;
         if (split.groups != t.v19_gdn_2d_groups) return false;
 
         const geom = V19GroupGeom.of(t.v19_gdn_2d_groups, t.v19_g4_overlap);
-        const prep_fn = if (t.v191_prep_opt and geom.groups == 2 and t.v191_g2_prep != null) t.v191_g2_prep.? else base_prep_fn;
+        const prep_fn = if (t.v22_prep_opt and geom.groups == 2 and t.v22_g2_prep != null)
+            t.v22_g2_prep.?
+        else if (t.v191_prep_opt and geom.groups == 2 and t.v191_g2_prep != null)
+            t.v191_g2_prep.?
+        else
+            base_prep_fn;
+        const scan_fn = if (t.v22_scan_opt and geom.groups == 2 and t.v22_g2_scan_mx8 != null)
+            t.v22_g2_scan_mx8.?
+        else
+            base_scan_fn;
         const min_tail = @max(tl.min_rows, cuda.thor_lane.strip_min_rows);
         const strip_rows = t.v19_g4_strip_rows;
         const plan = v19Gdn2dStripPlan(rows, strip_rows, min_tail);
@@ -2758,4 +2807,28 @@ test "V21 Macro-Chunk GDN env defaults OFF and L2 scratch geometry fits 32 MiB" 
     const p32k_g2 = v19Gdn2dStripPlan(16384, 1024, 512);
     try std.testing.expectEqual(@as(usize, 16), p32k_g2.n_strips);
     try std.testing.expectEqual(@as(usize, 1024), p32k_g2.max_rows);
+}
+
+
+test "V22 GDN prep/scan env flags default OFF and S=1024/1280 SC=5 L2 strip plans" {
+    try std.testing.expect(!v22GdnPrepWanted(null));
+    try std.testing.expect(!v22GdnPrepWanted("0"));
+    try std.testing.expect(!v22GdnPrepWanted("false"));
+    try std.testing.expect(v22GdnPrepWanted("1"));
+    try std.testing.expect(v22GdnPrepWanted("true"));
+    try std.testing.expect(!v22GdnScanWanted(null));
+    try std.testing.expect(!v22GdnScanWanted("0"));
+    try std.testing.expect(v22GdnScanWanted("1"));
+    try std.testing.expect(v22GdnScanWanted("on"));
+
+    // Verify S=1024 / S=1280 with SUB_CHUNKS=5 cleanly fit G=2 strip & L2 working set:
+    try std.testing.expectEqual(@as(usize, 1024), v19Gdn2dStripRowsFrom("1024", 2));
+    try std.testing.expectEqual(@as(usize, 1280), v19Gdn2dStripRowsFrom("1280", 2));
+    try std.testing.expectEqual(@as(usize, 5), v19Gdn2dSubChunksFrom("5", 1024, 2));
+    try std.testing.expectEqual(@as(usize, 5), v19Gdn2dSubChunksFrom("5", 1280, 2));
+    const p1280 = v19Gdn2dStripPlan(16384, 1280, 512);
+    try std.testing.expectEqual(@as(usize, 13), p1280.n_strips);
+    try std.testing.expectEqual(@as(usize, 1280), p1280.max_rows);
+    // 5 sub-chunks x 16 V-heads x 80 KiB = 6.40 MiB active strip_buf (halved vs 12.80 MiB @ SC=10!).
+    try std.testing.expectEqual(@as(usize, 6_553_600), 5 * v19_g2_nv * strip_slot_bytes);
 }

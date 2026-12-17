@@ -3526,6 +3526,478 @@ __device__ __forceinline__ void tc_scan_strip_v18_body(
   }
 }
 
+// V22 Strike G2 helpers (100% 0-ULP Bit-Exact G=2 Scan Saturation):
+//   1. Barrier-free Z load (`ld.global.nc.L2::evict_first.v4.b32` = `ld_cs_u4`), issued 1 chunk / 1 half ahead.
+//   2. `back_norm_32_v22` taking packed `uint4 nw_raw` (-4 persistent regs vs `float nw[8]`).
+//   3. 3-buffer `cp.async.cg.shared.global` `state_in` pipeline + 2-slot ping-pong `state_out` epilogue.
+//   4. Single post-epilogue 128-thread `Z` L2 discard (deletes 2 full `chain_bar()`s/chunk & fixes LDG-vs-discard order).
+template <int V19_GROUPS>
+__device__ __forceinline__ void load_z_half_v22(const __nv_bfloat16* __restrict__ P, int r0, int n, int row_base,
+                                                int hv, int dv, uint4 (&z)[4]) {
+  constexpr int NV_ = 32;
+  constexpr int C_ = (V19_GROUPS == 2) ? V19_G2_CG : ((V19_GROUPS == 4) ? V19_G4_CG : Dim<NV_>::C);
+  constexpr int PW_ = (V19_GROUPS == 2) ? V19_G2_PW : ((V19_GROUPS == 4) ? V19_G4_PW : Dim<NV_>::PW);
+  const int g16 = dv & 15, rb = dv >> 4;
+  const __nv_bfloat16* base = P + (size_t)r0 * PW_ + C_ + hv * DV + 8 * g16;
+#pragma unroll
+  for (int q = 0; q < 4; ++q) {
+    const int j = row_base + rb + 8 * q;
+    z[q] = (j < n) ? ld_cs_u4(base + (size_t)j * PW_) : make_uint4(0u, 0u, 0u, 0u);
+  }
+}
+
+__device__ __forceinline__ void cp_async_cg_16_v22(uint32_t smem_addr, const void* gmem_ptr) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr), "l"(gmem_ptr) : "memory");
+}
+
+template <int YB_OFF = S2_YB, int RINV_OFF = S2_RINV>
+__device__ __forceinline__ void back_norm_32_mx8_v22(unsigned char* sm, int r0, int n, int row_base, int hv, int dv,
+                                                     uint4 nw_raw, uint4 (&z)[4],
+                                                     uint8_t* __restrict__ out_mx8_q,
+                                                     uint8_t* __restrict__ out_mx8_sf) {
+  constexpr int NV_ = 32;
+  constexpr int K_OUT = NV_ * DV;  // 4096
+  const unsigned char* yb = sm + YB_OFF;
+  const float* rinv = reinterpret_cast<const float*>(sm + RINV_OFF);
+  const int g16 = dv & 15, rb = dv >> 4;
+  auto gate_f32 = [](float y, float w, float zval) -> float {
+    return __fmul_rn(__fmul_rn(y, w), fast_sigmoid_(zval));
+  };
+#pragma unroll 1
+  for (int q = 0; q < 4; ++q) {
+    const uint4 zv = z[0];
+    z[0] = z[1];
+    z[1] = z[2];
+    z[2] = z[3];
+    const int j_loc = rb + 8 * q;
+    const int j = row_base + j_loc;
+    const uint4 y8 = *reinterpret_cast<const uint4*>(yb + rsw(j_loc, 8 * g16));
+    const __half2 h0 = *reinterpret_cast<const __half2*>(&y8.x);
+    const __half2 h1 = *reinterpret_cast<const __half2*>(&y8.y);
+    const __half2 h2_ = *reinterpret_cast<const __half2*>(&y8.z);
+    const __half2 h3 = *reinterpret_cast<const __half2*>(&y8.w);
+    const float ri = rinv[j_loc];
+    const float t[8] = {
+        gate_f32(__low2float(h0), blo(nw_raw.x), blo(zv.x)),
+        gate_f32(__high2float(h0), bhi(nw_raw.x), bhi(zv.x)),
+        gate_f32(__low2float(h1), blo(nw_raw.y), blo(zv.y)),
+        gate_f32(__high2float(h1), bhi(nw_raw.y), bhi(zv.y)),
+        gate_f32(__low2float(h2_), blo(nw_raw.z), blo(zv.z)),
+        gate_f32(__high2float(h2_), bhi(nw_raw.z), bhi(zv.z)),
+        gate_f32(__low2float(h3), blo(nw_raw.w), blo(zv.w)),
+        gate_f32(__high2float(h3), bhi(nw_raw.w), bhi(zv.w)),
+    };
+    mxfp8_quant_emit_row_4lane<K_OUT>(t, ri, j < n, (long long)(r0 + j), hv, g16, out_mx8_q, out_mx8_sf);
+  }
+}
+
+template <bool DISCARD_STRIP, int V19_GROUPS = 2, bool DISCARD_P_G1 = false>
+__device__ __forceinline__ void tc_scan_strip_v22_body(
+    const __nv_bfloat16* __restrict__ P, const float* state_in, float* state_out, int rows, int strip_c0,
+    int strip_chunks, const __nv_bfloat16* __restrict__ norm_w, float eps,
+    uint8_t* __restrict__ out_mx8_q, uint8_t* __restrict__ out_mx8_sf,
+    const unsigned char* __restrict__ strip_buf, const float* __restrict__ strip_g63,
+    int out_row_off = 0, int pad_total_rows = -1, int group_g = 0,
+    const __nv_bfloat16* __restrict__ conv_g_final = nullptr,
+    __nv_bfloat16* __restrict__ conv_dst_or_proj = nullptr, int conv_dst_stride = 0) {
+  constexpr bool G4_MODE = (V19_GROUPS > 0);
+  constexpr bool DO_DISCARD_P = G4_MODE || DISCARD_P_G1;
+  constexpr int GNK = (V19_GROUPS == 2) ? V19_G2_NK : V19_G4_NK;
+  constexpr int GNV = (V19_GROUPS == 2) ? V19_G2_NV : V19_G4_NV;
+  constexpr int GCG = (V19_GROUPS == 2) ? V19_G2_CG : V19_G4_CG;
+  constexpr int GPW = (V19_GROUPS == 2) ? V19_G2_PW : V19_G4_PW;
+  constexpr int NV_ = 32;
+  constexpr int EFF_NK = G4_MODE ? GNK : NK;
+  constexpr int EFF_CG = G4_MODE ? GCG : Dim<NV_>::C;
+  constexpr int PW_ = G4_MODE ? GPW : Dim<NV_>::PW;
+  if (rows <= 0 || strip_chunks <= 0) return;
+
+  extern __shared__ __align__(1024) unsigned char sm[];
+  const int hv_loc = blockIdx.x;
+  const int hv = G4_MODE ? (GNV * group_g + hv_loc) : hv_loc;
+  const int hv_sb = G4_MODE ? hv_loc : hv;
+  const int dv = threadIdx.x, warp = dv >> 5;
+  const uint64_t pol_last = l2_policy_evict_last();
+  const uint64_t pol_first = l2_policy_evict_first();
+  const bool sb_aligned128 = ((reinterpret_cast<uintptr_t>(strip_buf) & 127u) == 0u);
+  const bool p_aligned128 = DO_DISCARD_P && ((reinterpret_cast<uintptr_t>(P) & 127u) == 0u);
+
+  uint64_t* bars = reinterpret_cast<uint64_t*>(sm + S2_META);
+  const uint32_t bar_g1_in = su32(&bars[0]), bar_g2_in = su32(&bars[1]);
+  const uint32_t g1_lo = su32(&bars[3]), g2 = su32(&bars[4]);
+  uint32_t* slot = reinterpret_cast<uint32_t*>(sm + S2_META + 40);
+  float* g63_sm = reinterpret_cast<float*>(sm + S2_META + 48);
+
+  if (dv == 0) {
+    bar_init(bar_g1_in, 1);
+    bar_init(bar_g2_in, 1);
+    bar_init(g1_lo, 1);
+    bar_init(g2, 1);
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+  }
+  if (warp == 0) {
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;\n" ::"r"(su32(slot)) : "memory");
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;\n" ::: "memory");
+  }
+  if (dv < strip_chunks) g63_sm[dv] = __ldg(strip_g63 + (size_t)hv_sb * strip_chunks + dv);
+  tc_before();
+  __syncthreads();
+  tc_after();
+  const uint32_t tb = *slot;
+  const uint32_t lane_off = (uint32_t)(32 * warp) << 16;
+  const uint32_t tSF = tb + lane_off + TS_SF;
+  const uint32_t tD1 = tb + lane_off + TS_D1;
+  const uint32_t tUHI = tD1;
+
+  if (dv == 0) {
+    const unsigned char* slot0 = strip_buf + (size_t)hv_sb * strip_chunks * S_SLOT_BYTES;
+    proxy_fence();
+    bar_expect(bar_g1_in, S_G1_BYTES);
+    bulk_g2s_hint(su32(sm + S2_B1), slot0, S_G1_BYTES, bar_g1_in, pol_first);
+  }
+
+  const uint4 nw_raw = __ldg(reinterpret_cast<const uint4*>(norm_w + 8 * (dv & 15)));
+
+  // V22: 3-buffer `cp.async.cg` state_in pipeline (55,296 B <= 57,344 B free in S2_KT..S2_META) + chunk-0 z_lo prefetch!
+  uint4 z_lo[4];
+  {
+    constexpr int ST_STRIDE = 36;
+    constexpr uint32_t ST_SLOT_BYTES = 128u * ST_STRIDE * 4u;  // 18,432 B (3 * 18,432 = 55,296 B <= 57,344 B!)
+    const uint32_t st_base_sm = su32(sm + S2_KT);
+    const int r_sub = dv >> 3, c8 = dv & 7;
+    const float* st_base = state_in + (size_t)hv * DV * DK;
+    auto issue_st_q = [&](int q, uint32_t sl_idx) {
+      const uint32_t sm_slot = st_base_sm + sl_idx * ST_SLOT_BYTES;
+#pragma unroll
+      for (int rb = 0; rb < 8; ++rb) {
+        const int row = 16 * rb + r_sub;
+        cp_async_cg_16_v22(sm_slot + (uint32_t)(row * ST_STRIDE + 4 * c8) * 4u,
+                           st_base + (size_t)row * DK + 32 * q + 4 * c8);
+      }
+      asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
+    auto commit_st_tmem = [&](int q, uint32_t sl_idx) {
+      const uint32_t* st_sm = reinterpret_cast<const uint32_t*>(sm + S2_KT + sl_idx * ST_SLOT_BYTES);
+      uint32_t v[32];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const uint4 f4 = *reinterpret_cast<const uint4*>(st_sm + dv * ST_STRIDE + 4 * e);
+        v[4 * e + 0] = f4.x; v[4 * e + 1] = f4.y; v[4 * e + 2] = f4.z; v[4 * e + 3] = f4.w;
+      }
+      st32(tSF + 32 * q, v);
+    };
+
+    issue_st_q(0, 0u);
+    issue_st_q(1, 1u);
+    issue_st_q(2, 2u);
+    // Overlap chunk-0 `z_lo` (rows 0..31) with state_in + bar_g1_in + mma_s + bar_g2_in + mma_t!
+    {
+      const int r0_0 = strip_c0 * CH;
+      const int n_0 = min(CH, rows - r0_0);
+      load_z_half_v22<V19_GROUPS>(P, r0_0, n_0, 0, hv_sb, dv, z_lo);
+    }
+    asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    chain_bar();
+    commit_st_tmem(0, 0u);
+    chain_bar();
+    issue_st_q(3, 0u);
+    asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+    chain_bar();
+    commit_st_tmem(1, 1u);
+    asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+    chain_bar();
+    commit_st_tmem(2, 2u);
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    chain_bar();
+    commit_st_tmem(3, 0u);
+    st_wait();
+    chain_bar();
+  }
+
+  const uint32_t i128 = idesc_f16(128), i64 = idesc_f16(64);
+  uint32_t p_g1_in = 0, p_g2_in = 0, p_lo = 0, p_g2 = 0;
+
+  for (int c_local = 0; c_local < strip_chunks; ++c_local) {
+    const int r0 = (strip_c0 + c_local) * CH;
+    const int n = min(CH, rows - r0);
+    const int n_halves = (n > 32) ? 2 : 1;
+    const unsigned char* cur_slot = strip_buf + ((size_t)hv_sb * strip_chunks + c_local) * S_SLOT_BYTES;
+
+    if (dv == 0) {
+      proxy_fence();
+      bar_expect(bar_g2_in, S_G2_BYTES);
+      bulk_g2s_hint(su32(sm + S2_KT), cur_slot + S_G1_BYTES, S_G2_BYTES, bar_g2_in, pol_first);
+    }
+
+    // V22: Issue `z_nxt` (rows 32..63) at chunk start BEFORE `bar_g1_in` + `mma_s` + `bar_g2_in` + `mma_t` + half-0!
+    uint4 z_nxt[4];
+    if (n_halves == 2) load_z_half_v22<V19_GROUPS>(P, r0, n, 32, hv_sb, dv, z_nxt);
+
+    const float gl = g63_sm[c_local];
+    if constexpr (DO_DISCARD_P) bar_wait_timed(bar_g1_in, p_g1_in); else bar_wait(bar_g1_in, p_g1_in);
+    p_g1_in ^= 1u;
+    tc_after();
+
+    if constexpr (DISCARD_STRIP) {
+      if (sb_aligned128) {
+#pragma unroll
+        for (int li = 0; li < 4; ++li) {
+          const int idx = dv + 128 * li;
+          if (idx < (S_G1_BYTES >> 7)) v17c_l2_discard_128(cur_slot + (size_t)idx * 128);
+        }
+      }
+    }
+
+#pragma unroll 1
+    for (int h = 0; h < 2; ++h) {
+      unsigned char* sbuf = sm + (h ? S2_SBUF1 : S2_SBUF0);
+#pragma unroll 1
+      for (int q2 = 0; q2 < 2; ++q2) {
+        const int q = 2 * h + q2;
+        uint32_t v[32], hi[16];
+        ld32(tSF + 32 * q, v);
+#pragma unroll
+        for (int m = 0; m < 16; ++m) hi[m] = h2(__uint_as_float(v[2 * m]), __uint_as_float(v[2 * m + 1]));
+#pragma unroll
+        for (int e = 0; e < 32; ++e) v[e] = __float_as_uint(__uint_as_float(v[e]) * gl);
+        st32(tSF + 32 * q, v);
+#pragma unroll
+        for (int c4 = 0; c4 < 4; ++c4) {
+          *reinterpret_cast<uint4*>(sbuf + off(128, dv, 32 * q2 + 8 * c4)) =
+              make_uint4(hi[4 * c4], hi[4 * c4 + 1], hi[4 * c4 + 2], hi[4 * c4 + 3]);
+        }
+      }
+      proxy_fence();
+      chain_bar();
+      if (warp == 0) {
+        tc_after();
+        const uint32_t b1 = su32(sm + S2_B1), sb = su32(sbuf);
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+          mma_s(tb + TS_D1, kdesc(sb, 128, k), kdesc(b1, 128, 4 * h + k), i128, (h > 0 || k > 0) ? 1u : 0u);
+        if (h == 1) {
+          const uint32_t vt = su32(sm + S2_VT), tbm = su32(sm + S2_TB);
+#pragma unroll
+          for (int k = 0; k < 4; ++k) mma_s(tb + TS_D1, kdesc(vt, 128, k), kdesc(tbm, 64, k), i64, 1u);
+          commit_e(g1_lo);
+        }
+      }
+    }
+    st_wait();
+    if constexpr (DO_DISCARD_P) bar_wait_timed(g1_lo, p_lo); else bar_wait(g1_lo, p_lo);
+    p_lo ^= 1u;
+    tc_after();
+
+    if (dv == 0 && c_local + 1 < strip_chunks) {
+      const unsigned char* next_slot = strip_buf + ((size_t)hv_sb * strip_chunks + (c_local + 1)) * S_SLOT_BYTES;
+      proxy_fence();
+      bar_expect(bar_g1_in, S_G1_BYTES);
+      bulk_g2s_hint(su32(sm + S2_B1), next_slot, S_G1_BYTES, bar_g1_in, pol_first);
+    }
+
+    {
+      uint32_t v[32], hi[16];
+      ld32(tD1, v);
+#pragma unroll
+      for (int m = 0; m < 16; ++m) hi[m] = h2(__uint_as_float(v[2 * m]), __uint_as_float(v[2 * m + 1]));
+      ld32(tD1 + 32, v);
+      st16(tUHI, hi);
+#pragma unroll
+      for (int m = 0; m < 16; ++m) hi[m] = h2(__uint_as_float(v[2 * m]), __uint_as_float(v[2 * m + 1]));
+      st16(tUHI + 16, hi);
+    }
+    st_wait();
+    tc_before();
+    chain_bar();
+
+    if constexpr (DO_DISCARD_P) bar_wait_timed(bar_g2_in, p_g2_in); else bar_wait(bar_g2_in, p_g2_in);
+    p_g2_in ^= 1u;
+    tc_after();
+
+    if constexpr (DISCARD_STRIP) {
+      if (sb_aligned128) {
+        v17c_l2_discard_128(cur_slot + S_G1_BYTES + (size_t)dv * 128);
+        if (dv < ((S_G2_BYTES >> 7) - 128)) {
+          v17c_l2_discard_128(cur_slot + S_G1_BYTES + (size_t)(dv + 128) * 128);
+        }
+      }
+    }
+
+    if (warp == 0) {
+      const uint32_t pm = su32(sm + S2_PM), kt = su32(sm + S2_KT);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) mma_t(tb + TS_D1 + 64, tb + TS_D1 + 8 * k, kdesc(pm, 64, k), i64, 1u);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) mma_t(tb + TS_SF, tb + TS_D1 + 8 * k, kdesc(kt, 128, k), i128, 1u);
+      commit_e(g2);
+    }
+
+    if constexpr (DO_DISCARD_P) bar_wait_timed(g2, p_g2); else bar_wait(g2, p_g2);
+    p_g2 ^= 1u;
+    tc_after();
+
+    auto emit_yb_half = [&](uint32_t t_addr) {
+      uint32_t v[32];
+      ld32(t_addr, v);
+      unsigned char* yb = sm + S2_YB;
+      const int col_even = dv & ~1;
+      const int row_off = (dv & 1) ? 4 : 0;
+      const uint32_t perm_sel = (dv & 1) ? 0x3276u : 0x5410u;
+#pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        unsigned char* yb_t = yb + rsw(t + row_off, col_even);
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+          const int e0 = (g << 3) + t;
+          const uint32_t p_h = h2(__uint_as_float(v[e0]), __uint_as_float(v[e0 + 4]));
+          const uint32_t q_h = __shfl_xor_sync(0xffffffffu, p_h, 1);
+          *reinterpret_cast<uint32_t*>(yb_t + (g << 11)) = __byte_perm(p_h, q_h, perm_sel);
+        }
+      }
+    };
+
+    // Half 0 (rows 0..31): consumes `z_lo` (already in regs from previous chunk / prologue!),
+    // then immediately prefetches `c_local + 1`'s `z_lo` BEFORE Half 1 even starts!
+    {
+      emit_yb_half(tD1 + 64);
+      chain_bar();
+      back_rinv_32_v17<S2_YB, S2_RINV>(sm, eps, warp, dv & 31);
+      chain_bar();
+      back_norm_32_mx8_v22<S2_YB, S2_RINV>(sm, out_row_off + r0, n, 0, hv, dv, nw_raw, z_lo, out_mx8_q, out_mx8_sf);
+      if (c_local + 1 < strip_chunks) {
+        const int r0_nxt = (strip_c0 + c_local + 1) * CH;
+        const int n_nxt = min(CH, rows - r0_nxt);
+        load_z_half_v22<V19_GROUPS>(P, r0_nxt, n_nxt, 0, hv_sb, dv, z_lo);
+      }
+    }
+    // Half 1 (rows 32..63): consumes `z_nxt` directly (ZERO 24-inst `z_lo = z_nxt` register copy!).
+    if (n_halves == 2) {
+      chain_bar();
+      emit_yb_half(tD1 + 96);
+      chain_bar();
+      back_rinv_32_v17<S2_YB, S2_RINV>(sm, eps, warp, dv & 31);
+      chain_bar();
+      back_norm_32_mx8_v22<S2_YB, S2_RINV>(sm, out_row_off + r0, n, 32, hv, dv, nw_raw, z_nxt, out_mx8_q, out_mx8_sf);
+    }
+
+    // Single end-of-chunk barrier covers BOTH `S2_YB/S2_RINV` reuse AND strictly-after-consume `Z` L2 discard!
+    chain_bar();
+    if constexpr (DO_DISCARD_P) {
+      if (p_aligned128) {
+        const int j_z = dv & 63, line_z = dv >> 6;
+        if (j_z < n) {
+          v17c_l2_discard_128(P + (size_t)(r0 + j_z) * PW_ + EFF_CG + hv_sb * DV + line_z * 64);
+        }
+      }
+      // Discard interior 3-row Q/K/V boundary lines between c_local and c_local+1 (already read by prep!).
+      if (p_aligned128 && c_local + 1 < strip_chunks && dv < 12) {
+        const int r_lim = rows - (TAPS - 1);
+        const int j_b = 61 + (dv >> 2);
+        const int r_abs = r0 + j_b;
+        const int line_k = dv & 3;
+        if (r_abs < r_lim) {
+          if (line_k < 2) {
+            v17c_l2_discard_128(P + (size_t)r_abs * PW_ + 2 * EFF_NK * DK + hv_loc * DV + line_k * 64);
+          } else if ((hv_loc & 1) == 0) {
+            const int hk_l = hv_loc >> 1;
+            const int l2 = line_k - 2;
+            v17c_l2_discard_128(P + (size_t)r_abs * PW_ + hk_l * DK + l2 * 64);
+            v17c_l2_discard_128(P + (size_t)r_abs * PW_ + EFF_NK * DK + hk_l * DK + l2 * 64);
+          }
+        }
+      }
+      if constexpr (!G4_MODE && DISCARD_P_G1) {
+        if (p_aligned128 && hv == 0 && dv < n) {
+          v17c_l2_discard_128(P + (size_t)(r0 + dv) * PW_ + Dim<NV_>::C + NV_ * DV);
+        }
+      }
+    }
+  }
+
+  if constexpr (DO_DISCARD_P) {
+    if ((strip_c0 + strip_chunks) * CH >= rows) {
+      if (conv_g_final != nullptr && conv_dst_or_proj != nullptr && conv_dst_stride > 0 && dv < 48) {
+        const int t = dv >> 4;
+        const int d_off = (dv & 15) * 8;
+        const int v_loc = 2 * EFF_NK * DK + hv_loc * DV + d_off;
+        const int v_glob = 2 * NK * DK + hv * DV + d_off;
+        st_cs_u4(conv_dst_or_proj + (size_t)t * conv_dst_stride + v_glob,
+                 ld_cs_u4(conv_g_final + (size_t)t * EFF_CG + v_loc));
+        if ((hv_loc & 1) == 0) {
+          const int hk_l = hv_loc >> 1;
+          const int hk_g = G4_MODE ? (GNK * group_g + hk_l) : hk_l;
+          st_cs_u4(conv_dst_or_proj + (size_t)t * conv_dst_stride + hk_g * DK + d_off,
+                   ld_cs_u4(conv_g_final + (size_t)t * EFF_CG + hk_l * DK + d_off));
+          st_cs_u4(conv_dst_or_proj + (size_t)t * conv_dst_stride + NK * DK + hk_g * DK + d_off,
+                   ld_cs_u4(conv_g_final + (size_t)t * EFF_CG + EFF_NK * DK + hk_l * DK + d_off));
+        }
+      }
+      const bool aliases_p_tail = (rows >= (TAPS - 1)) &&
+                                  (conv_dst_or_proj == (P + (size_t)(rows - (TAPS - 1)) * PW_));
+      if (p_aligned128 && rows >= (TAPS - 1) && !aliases_p_tail && dv < 12) {
+        const int t = dv >> 2;
+        const int r_abs = rows - (TAPS - 1) + t;
+        const int line_k = dv & 3;
+        if (line_k < 2) {
+          v17c_l2_discard_128(P + (size_t)r_abs * PW_ + 2 * EFF_NK * DK + hv_loc * DV + line_k * 64);
+        } else if ((hv_loc & 1) == 0) {
+          const int hk_l = hv_loc >> 1;
+          const int l2 = line_k - 2;
+          v17c_l2_discard_128(P + (size_t)r_abs * PW_ + hk_l * DK + l2 * 64);
+          v17c_l2_discard_128(P + (size_t)r_abs * PW_ + EFF_NK * DK + hk_l * DK + l2 * 64);
+        }
+      }
+    }
+  }
+
+  {
+    const int eff_total = (pad_total_rows >= 0) ? pad_total_rows : (((strip_c0 + strip_chunks) * CH >= rows) ? rows : 0);
+    if (eff_total > 0) {
+      const int rp = (eff_total + 127) & ~127;
+      constexpr int CP_MX8 = (NV_ * DV) >> 5;
+      for (int row = eff_total + dv; row < rp; row += NCHAIN) {
+        st_cs_u32(out_mx8_sf + sf_swizzle_128x4(row, hv * 4, CP_MX8), 0x7F7F7F7Fu);
+      }
+    }
+  }
+
+  // V22: 2-slot ping-pong `state_out` epilogue (saves 4 chain_bar()s per launch).
+  tc_after();
+  {
+    constexpr int ST_STRIDE = 36;
+    constexpr int ST_SLOT_WORDS = 128 * ST_STRIDE;  // 4,608 u32 = 18,432 B
+    const int r_sub = dv >> 3, c8 = dv & 7;
+    float* dst_base = state_out + (size_t)hv * DV * DK;
+#pragma unroll 1
+    for (int q = 0; q < 4; ++q) {
+      uint32_t* st_sm = reinterpret_cast<uint32_t*>(sm + S2_B1) + (q & 1) * ST_SLOT_WORDS;
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        uint32_t v16[16];
+        ld16(tSF + 32 * q + 16 * h, v16);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          *reinterpret_cast<uint4*>(st_sm + dv * ST_STRIDE + 16 * h + 4 * e) =
+              make_uint4(v16[4 * e + 0], v16[4 * e + 1], v16[4 * e + 2], v16[4 * e + 3]);
+        }
+      }
+      chain_bar();
+#pragma unroll
+      for (int rb = 0; rb < 8; ++rb) {
+        const int row = 16 * rb + r_sub;
+        const uint4 f4 = *reinterpret_cast<const uint4*>(st_sm + row * ST_STRIDE + 4 * c8);
+        st_l2_last_u4(dst_base + (size_t)row * DK + 32 * q + 4 * c8, f4, pol_last);
+      }
+    }
+  }
+  tc_before();
+  __syncthreads();
+  if (warp == 0) {
+    tc_after();
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;\n" ::"r"(tb), "r"(256) : "memory");
+  }
+}
+
 #endif
 }  // namespace tg
 
@@ -3768,6 +4240,42 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_thor_gdn_v21_g1_scan_mx8
                                                   eps, nullptr, nullptr, out_mx8_q, out_mx8_sf, strip_buf,
                                                   strip_g63, out_row_off, pad_total_rows, 0, conv_g_final,
                                                   conv_dst_or_proj, conv_dst_stride);
+#else
+  __trap();
+#endif
+}
+
+// V22 Strike G1: 0-Bank-Conflict / 1.00x-Sector Coalesced `cw` / 8-Warp Phase-6 Prep (G=2):
+// grid=(sub_chunks, 8), block=256, 4 CTAs/SM, <= 64 regs, 0 B spills, 100% 0-ULP bit-exact.
+extern "C" __global__ void __launch_bounds__(256, 4) tf_thor_gdn_v22_g2_prep(
+    const __nv_bfloat16* __restrict__ P_tile, const __nv_bfloat16* __restrict__ P_ab,
+    const __nv_bfloat16* __restrict__ cs_in, __nv_bfloat16* __restrict__ conv_g_out,
+    const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+    int group_g, int strip_r0, int strip_rows, int sub_c0, int sub_chunks, int ab_stride, int cs_is_global,
+    unsigned char* __restrict__ strip_buf, float* __restrict__ strip_g63) {
+#if TF_TG_TC
+  tg::wy_prep_strip_v22_body<false, 2>(P_tile, cs_in, cw, a_log, dt_bias, strip_rows, sub_c0, sub_chunks,
+                                       strip_buf, strip_g63, P_ab, conv_g_out, group_g, strip_r0, ab_stride,
+                                       cs_is_global);
+#else
+  __trap();
+#endif
+}
+
+// V22 Strike G2: 1-Chunk-Ahead `Z` Prefetch + 3-Buf `cp.async.cg` `state_in` + Post-Epilogue `Z` Discard Scan (G=2):
+// grid=(16, 1, 1), block=128, 2 CTAs/SM, 0 B spills, 100% 0-ULP bit-exact.
+extern "C" __global__ void __launch_bounds__(128, 4) tf_thor_gdn_v22_g2_scan_mx8(
+    const __nv_bfloat16* __restrict__ P_tile, const float* state_in, float* state_out, int group_g, int strip_r0,
+    int strip_rows, int sub_c0, int sub_chunks, const __nv_bfloat16* __restrict__ norm_w, float eps,
+    uint8_t* __restrict__ out_mx8_q, uint8_t* __restrict__ out_mx8_sf,
+    const unsigned char* __restrict__ strip_buf, const float* __restrict__ strip_g63, int pad_total_rows,
+    const __nv_bfloat16* __restrict__ conv_g_final, __nv_bfloat16* __restrict__ conv_dst_or_proj,
+    int conv_dst_stride) {
+#if TF_TG_TC
+  tg::tc_scan_strip_v22_body<true, 2>(P_tile, state_in, state_out, strip_rows, sub_c0, sub_chunks, norm_w,
+                                      eps, out_mx8_q, out_mx8_sf, strip_buf, strip_g63,
+                                      strip_r0, pad_total_rows, group_g, conv_g_final, conv_dst_or_proj,
+                                      conv_dst_stride);
 #else
   __trap();
 #endif
