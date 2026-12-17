@@ -275,7 +275,7 @@ pub fn splitTailPlan(n_tasks: usize, keys: usize) ?SplitPlan {
 /// wave-tail utilization is already 80% and split_merge + dirty PO writeback costs ~+150 us net);
 /// mode 0/3 preserves exact baseline `splitTailPlan`.
 pub fn splitTailPlanV22(n_tasks: usize, keys: usize, mode: u8) ?SplitPlan {
-    if (mode == 1 or mode == 2) {
+    if (mode == 1 or mode == 2 or mode == 4 or mode == 5) {
         const rem = n_tasks % thor_sms;
         if (rem == 0 or rem > 10) return null;
     }
@@ -290,6 +290,8 @@ pub fn v22AttnSplitOptFrom(v: ?[]const u8) u8 {
     if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true") or std.ascii.eqlIgnoreCase(trimmed, "on")) return 1;
     if (std.mem.eql(u8, trimmed, "2")) return 2;
     if (std.mem.eql(u8, trimmed, "3")) return 3;
+    if (std.mem.eql(u8, trimmed, "4") or std.ascii.eqlIgnoreCase(trimmed, "smart")) return 4;
+    if (std.mem.eql(u8, trimmed, "5") or std.ascii.eqlIgnoreCase(trimmed, "smart2560")) return 5;
     return 0;
 }
 
@@ -1061,7 +1063,7 @@ pub const ThorAttn = struct {
         const fp8_mode = fp8ModeWithV12(envSlice(fp8_env), v12_hv_eff);
         const split_tail = wanted(envSlice(split_tail_env));
         const fuse_gate = wanted(envSlice(fuse_gate_env));
-        const max_tc_rows: usize = if (v22_attn_split_opt == 2) tc_max_rows_v22 else tc_max_rows;
+        const max_tc_rows: usize = if (v22_attn_split_opt == 2 or v22_attn_split_opt == 5) tc_max_rows_v22 else tc_max_rows;
         const fused_rows = fusedRowsFromWithMax(envSlice(fused_rows_env), max_tc_rows);
         const compact_select = wanted(envSlice(select_compact_env));
         const rope_lut = wanted(envSlice(rope_lut_env));
@@ -1456,7 +1458,7 @@ pub const ThorAttn = struct {
     }
 
     pub fn maxTcRows(t: ThorAttn) usize {
-        return if (t.v22_attn_split_opt == 2) tc_max_rows_v22 else tc_max_rows;
+        return if (t.v22_attn_split_opt == 2 or t.v22_attn_split_opt == 5) tc_max_rows_v22 else tc_max_rows;
     }
 
     /// V22 Strike D2: Unified 64-row (N=256, 4-stage TMA) BF16 hybrid blk16 indexer scores (`tf_thor_scores_v22_blk16_hybrid`).
@@ -2239,7 +2241,7 @@ pub const ThorAttn = struct {
                         const use_gr8 = use_gr8_v17 or use_gr8_v15;
                         const use_v19_tma_bt128 = !use_gr8 and t.v19_attn_tma_bt128 and t.tma_encode != null and t.tc_fwd_v19_tma_bt128 != null;
                         const use_v18_blk16_fast = !use_gr8 and !use_v19_tma_bt128 and t.v18_attn_blk16_fast and t.tc_union_v18_blk16 != null and t.tc_fwd_mxf8_hv_v18_blk16 != null;
-                        const use_v22_blk16 = use_v18_blk16_fast and t.v22_attn_split_opt != 0 and t.tc_fwd_mxf8_hv_v22_blk16 != null;
+                        const use_v22_blk16 = use_v18_blk16_fast and (t.v22_attn_split_opt >= 1 and t.v22_attn_split_opt <= 3) and t.tc_fwd_mxf8_hv_v22_blk16 != null;
                         const use_v22_merge = use_v22_blk16 and t.split_merge_v22 != null and t.split_merge_mxf8_v22 != null;
                         if (q_row_off == 0) st.snake_flip = false;
                         const flip_hk = use_v22_merge and kv == 2 and st.snake_flip;
@@ -2302,7 +2304,7 @@ pub const ThorAttn = struct {
                             try t.launchUnion(stream, ids, nk, sparse, pos, rows, idw_arg, pt, seqk, bits, g, lim);
                         }
 
-                        const split_plan_mode: u8 = if (use_v22_blk16) t.v22_attn_split_opt else 0;
+                        const split_plan_mode: u8 = if (use_v22_blk16 or t.v22_attn_split_opt == 4 or t.v22_attn_split_opt == 5) t.v22_attn_split_opt else 0;
                         if (epiq_this) {
                             const finish_epiq = (q_row_off + rows == st.epiq_total_rows);
                             if (t.split_tail and hv_fwd_epiq_split != null and hv_merge_mxf8 != null) {
