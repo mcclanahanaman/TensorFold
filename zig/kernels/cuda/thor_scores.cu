@@ -554,3 +554,224 @@ extern "C" __global__ void __launch_bounds__(thor_scores_v17::THREADS, 2)
   thor_scores_v17::scores_bf16_blk16_hybrid_impl(POS0, SC, NB, rows, chunk, exact_from_pos, tmq, tmk);
 }
 
+
+
+// ---- V24 SG-6 Kernel C: 20-SM MMA Batched QSA Decode Scorer (M=1..16, 1x POOLED read, 0 B spills) ----
+// Replaces slow non-TC qsa_tile::scores fallback (0.470 ms @ M~7) & low-BW scalar qsa_scores_dec (0.194 ms @ M=1).
+// Uses warp-level mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 (A = 16 blocks of POOLED[b, 0..127],
+// B = 2 query rows x 4 heads = 8 vectors of IQ[r, h, 0..127]):
+//   - Bit-invariant between M=1 (Plain) and M=2..16 (Spec) because each (block, row, head) dot product uses the
+//     exact same m16n8k16 accumulation tree regardless of M.
+//   - Reads POOLED exactly ONCE across all M rows with coalesced 16B double-buffered cp.async.cg (L2-streaming).
+//   - Persistent 80-CTA grid (4 CTAs/SM x 20 SMs) reads live POS0[0] from device memory -> 100% CUDA graph replay safe.
+//   - Coalesced 64B (16-float) SC writes eliminate the 0.1155x writeback amplification of scalar lane-0 stores.
+namespace thor_scores_v24 {
+
+struct Pg {
+  const int* pt;
+  long long ps;
+  int ptok;
+};
+
+constexpr int DI = 128;
+constexpr int HI = 4;
+constexpr int MAX_M = 16;
+constexpr int STRIDE = DI + 8;  // 136 bf16 = 272 B (16B aligned, 0 SMEM bank conflicts for ldmatrix)
+constexpr int WARPS = 4;
+constexpr int THREADS = WARPS * 32;  // 128
+constexpr int BLK_PER_WARP = 16;
+constexpr int BLK_STEP = WARPS * BLK_PER_WARP;  // 64 blocks/CTA/iter
+constexpr float INV_SQRT_DI = 0x1.6a09e6p-4f;
+
+__device__ __forceinline__ unsigned smem_u32(const void* p) {
+  return static_cast<unsigned>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ void cp16z_cg(void* dst, const void* src, bool pred) {
+  const unsigned a = smem_u32(dst);
+  const int sz = pred ? 16 : 0;
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(a), "l"(src), "r"(sz));
+}
+
+__device__ __forceinline__ void cp_commit() {
+  asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void ldmatrix4(uint32_t (&r)[4], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(smem_u32(p)));
+}
+
+__device__ __forceinline__ void ldmatrix2(uint32_t (&r)[2], const void* p) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+               : "=r"(r[0]), "=r"(r[1])
+               : "r"(smem_u32(p)));
+}
+
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+      "{%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__device__ __forceinline__ long long page_row_bf16(const Pg& pg, int pos, int ptok_b) {
+  const unsigned upos = static_cast<unsigned>(pos);
+  const bool p2 = (ptok_b & (ptok_b - 1)) == 0;
+  const int p = p2 ? static_cast<int>(upos >> (__ffs(ptok_b) - 1)) : (pos / ptok_b);
+  const int o = p2 ? static_cast<int>(upos & static_cast<unsigned>(ptok_b - 1)) : (pos % ptok_b);
+  return static_cast<long long>(__ldg(pg.pt + p)) * pg.ps + static_cast<long long>(o) * DI;
+}
+
+template <bool PAGED>
+__device__ __forceinline__ void qsa_scores_dec_v24_body(const __nv_bfloat16* __restrict__ IQ,
+                                                        const __nv_bfloat16* __restrict__ POOLED,
+                                                        const int* __restrict__ POS0, float* __restrict__ SC, int NB,
+                                                        int RATIO, int TOP, int rows, Pg pg = {}) {
+  __shared__ __align__(16) __nv_bfloat16 qs[MAX_M * HI][STRIDE];              // 17,408 B
+  __shared__ __align__(16) __nv_bfloat16 ks[2][WARPS][BLK_PER_WARP][STRIDE];  // 34,816 B
+  __shared__ __align__(16) float sc_out[WARPS][2][BLK_PER_WARP];              // 512 B
+  __shared__ long long pg_off[PAGED ? 2 : 1][PAGED ? WARPS : 1][PAGED ? BLK_PER_WARP : 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g = lane >> 2;
+  const int t = lane & 3;
+
+  const int r_base = static_cast<int>(blockIdx.y) * MAX_M;
+  const int m = min(MAX_M, rows - r_base);
+  if (m <= 0) return;
+
+  const int pos0 = __ldg(POS0);
+  const int cmax = (pos0 + r_base + m) / RATIO;
+  if (cmax <= TOP) return;
+
+  const int stride_blks = static_cast<int>(gridDim.x) * BLK_STEP;
+  const int b0_first = static_cast<int>(blockIdx.x) * BLK_STEP;
+  if (b0_first >= cmax) return;
+
+  // Stage IQ[r_base .. r_base + m - 1, 0..3, 0..127] into SMEM once per CTA (16B aligned).
+  const int n_qvecs = ((m + 1) & ~1) * HI;  // pad odd m with one zeroed partner row
+  for (int e = tid; e < n_qvecs * (DI / 8); e += THREADS) {
+    const int qv = e >> 4;
+    const int c8 = (e & 15) << 3;
+    const int r_loc = qv >> 2;
+    const bool valid = r_loc < m;
+    const __nv_bfloat16* src = IQ + (static_cast<long long>(r_base + min(r_loc, m - 1)) * HI + (qv & 3)) * DI + c8;
+    cp16z_cg(&qs[qv][c8], src, valid);
+  }
+  cp_commit();
+  cp_wait<0>();
+  __syncthreads();
+
+  const int ptok_b = PAGED ? (pg.ptok / RATIO) : 1;
+  const int n_pairs = (m + 1) >> 1;
+
+  auto issue_load = [&](int b_tile, int buf) {
+    const int bw = b_tile + warp * BLK_PER_WARP;
+    if constexpr (PAGED) {
+      if (lane < BLK_PER_WARP) {
+        const int b = bw + lane;
+        pg_off[buf][warp][lane] = (b < cmax) ? page_row_bf16(pg, b, ptok_b) : 0LL;
+      }
+      __syncwarp();
+    }
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      const int idx = e * 32 + lane;
+      const int bl = idx >> 4;        // 0..15
+      const int c8 = (idx & 15) << 3; // 0..120 step 8
+      const int b = bw + bl;
+      const bool ok = b < cmax;
+      const long long off = PAGED ? pg_off[buf][warp][bl] : (static_cast<long long>(ok ? b : 0) * DI);
+      cp16z_cg(&ks[buf][warp][bl][c8], POOLED + off + c8, ok);
+    }
+    cp_commit();
+  };
+
+  // Double-buffered warp-autonomous loop over strided 64-block steps (zero CTA syncs inside loop!).
+  issue_load(b0_first, 0);
+  int step_idx = 0;
+  for (int b_tile = b0_first; b_tile < cmax; b_tile += stride_blks, ++step_idx) {
+    const int buf = step_idx & 1;
+    const int b_next = b_tile + stride_blks;
+    const bool has_next = b_next < cmax;
+    if (has_next) {
+      issue_load(b_next, buf ^ 1);
+      cp_wait<1>();
+    } else {
+      cp_wait<0>();
+    }
+    __syncwarp();
+
+    const int bw = b_tile + warp * BLK_PER_WARP;
+    if (bw >= cmax) continue;
+
+    for (int rp = 0; rp < n_pairs; ++rp) {
+      const int qv0 = rp * 8;
+      float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+      for (int kstep = 0; kstep < DI / 16; ++kstep) {
+        uint32_t a[4], b_frag[2];
+        ldmatrix4(a, &ks[buf][warp][lane & 15][kstep * 16 + (lane >> 4) * 8]);
+        ldmatrix2(b_frag, &qs[qv0 + (lane & 7)][kstep * 16 + ((lane >> 3) & 1) * 8]);
+        mma_bf16(d, a, b_frag);
+      }
+      // d[0], d[1] -> block g; d[2], d[3] -> block g+8.
+      // t=0,1 -> row 2*rp (heads 0,1 and 2,3); t=2,3 -> row 2*rp+1 (heads 0,1 and 2,3).
+      float s_lo = __fadd_rn(fmaxf(d[0], 0.0f), fmaxf(d[1], 0.0f));
+      float s_hi = __fadd_rn(fmaxf(d[2], 0.0f), fmaxf(d[3], 0.0f));
+      s_lo = __fadd_rn(s_lo, __shfl_xor_sync(0xffffffffu, s_lo, 1));
+      s_hi = __fadd_rn(s_hi, __shfl_xor_sync(0xffffffffu, s_hi, 1));
+      if (t == 0) {
+        sc_out[warp][0][g] = __fmul_rn(s_lo, INV_SQRT_DI);
+        sc_out[warp][0][g + 8] = __fmul_rn(s_hi, INV_SQRT_DI);
+      } else if (t == 2) {
+        sc_out[warp][1][g] = __fmul_rn(s_lo, INV_SQRT_DI);
+        sc_out[warp][1][g + 8] = __fmul_rn(s_hi, INV_SQRT_DI);
+      }
+      __syncwarp();
+
+#pragma unroll
+      for (int ri = 0; ri < 2; ++ri) {
+        const int r_loc = 2 * rp + ri;
+        if (r_loc >= m) break;
+        const int r_glob = r_base + r_loc;
+        const int complete = (pos0 + r_glob + 1) / RATIO;
+        if (complete <= TOP || bw >= complete) continue;
+        float* const dst = SC + static_cast<long long>(r_glob) * NB + bw;
+        if (bw + BLK_PER_WARP <= complete && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {
+          if (lane < 4) {
+            *reinterpret_cast<float4*>(dst + lane * 4) = *reinterpret_cast<const float4*>(&sc_out[warp][ri][lane * 4]);
+          }
+        } else if (lane < BLK_PER_WARP) {
+          if (bw + lane < complete) dst[lane] = sc_out[warp][ri][lane];
+        }
+      }
+      __syncwarp();
+    }
+  }
+}
+
+}  // namespace thor_scores_v24
+
+extern "C" __global__ void __launch_bounds__(thor_scores_v24::THREADS, 4)
+    tf_thor_v24_qsa_scores_dec(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
+                               const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP,
+                               int rows) {
+  thor_scores_v24::qsa_scores_dec_v24_body<false>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(thor_scores_v24::THREADS, 4)
+    tf_thor_v24_qsa_scores_dec_paged(const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ POOLED,
+                                     const int* __restrict__ POS0, float* __restrict__ SC, int NB, int RATIO, int TOP,
+                                     int rows, thor_scores_v24::Pg pg) {
+  thor_scores_v24::qsa_scores_dec_v24_body<true>(IQ, POOLED, POS0, SC, NB, RATIO, TOP, rows, pg);
+}

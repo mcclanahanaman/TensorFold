@@ -1834,3 +1834,263 @@ TF_THOR_SELECT_V21_TOP512(256, 16, 4)
 TF_THOR_SELECT_V21_TOP512(256, 32, 2)
 TF_THOR_SELECT_V21_TOP512(512, 32, 1)
 TF_THOR_SELECT_V21_TOP512(512, 64, 1)
+
+
+// V24 SG-6 Kernel B: Low-Register (<=48 regs, KPT=16, 0 B spills) 1-Pass Histogram + SMEM Bitonic Top-512 Selector.
+namespace thor_sel_v24 {
+
+using namespace thor_sel_v21;
+
+template <int THREADS, int KPT>
+__device__ __forceinline__ void select_row_v24_top512(const float* __restrict__ sc, const int* __restrict__ pos0,
+                                                      int* __restrict__ ids, int* __restrict__ nkr,
+                                                      int* __restrict__ spr, int nb, int idw, int top, int ratio) {
+    constexpr int NW = THREADS / 32, SEG = 32 * KPT, TILE = THREADS * KPT;
+    __shared__ int hist[1 << B0];       // 8 KiB
+    __shared__ uint32_t cand_lo[512];   // 2 KiB
+    __shared__ int wsum[NW], wa[NW], we[NW];
+    __shared__ int found[6];
+
+    const int r = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int w = tid >> 5;
+    const int p0_val = __ldg(pos0);
+    const int complete = (p0_val + r + 1) / ratio;
+    if (complete <= top) {
+        if (tid == 0) {
+            nkr[r] = p0_val + r + 1;
+            spr[r] = 0;
+        }
+        return;
+    }
+
+    const float* const row = sc + static_cast<long long>(r) * nb;
+    const bool aligned16 = (reinterpret_cast<uintptr_t>(row) & 15u) == 0u;
+    const int tiles_init = (complete + TILE - 1) / TILE;
+    if (tid == 0) {
+        found[2] = tiles_init;
+        found[4] = 0;
+        found[5] = 0;
+    }
+
+    uint32_t key[KPT];
+    if (tiles_init == 1) {
+        const bool any_neg = load_tile_f4<KPT>(key, row, w * SEG, complete, lane, aligned16);
+        clear_hist<THREADS, (1 << B0)>(hist);
+        if (__any_sync(FULL, any_neg)) {
+            if (lane == 0) atomicOr(&found[4], 1);
+        }
+    }
+    __syncthreads();
+
+    uint32_t cut = 0u;
+    int need = top;
+    const bool all_nonneg = (tiles_init == 1) && (found[4] == 0);
+
+    if (all_nonneg) {
+        int zc = 0;
+#pragma unroll
+        for (int i = 0; i < KPT; ++i) {
+            const uint32_t k = key[i];
+            const bool emit = (k > ZERO_KEY);
+            if (k == ZERO_KEY) ++zc;
+            warp_hist_add(hist, (k >> 20) & 0x7FFu, emit, lane);
+        }
+        if (__any_sync(FULL, zc != 0)) {
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) zc += __shfl_xor_sync(FULL, zc, o);
+            if (lane == 0) atomicAdd(&hist[0], zc);
+        }
+        __syncthreads();
+        find<THREADS, (1 << B0)>(hist, wsum, found, need, w, lane);
+        cut = ZERO_KEY | (static_cast<uint32_t>(found[0]) << 20);
+        need = found[1];
+        const int cand0 = found[3];
+
+        if (cut == ZERO_KEY) {
+        } else if (cand0 == 1) {
+            uint32_t hit = 0u;
+            const uint32_t p0 = cut >> 20;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) {
+                if ((key[i] >> 20) == p0) hit = key[i];
+            }
+            if (__any_sync(FULL, hit != 0u)) {
+                const uint32_t wh = __reduce_max_sync(FULL, hit);
+                if (lane == 0) found[5] = static_cast<int>(wh);
+            }
+            __syncthreads();
+            cut = static_cast<uint32_t>(found[5]);
+            need = 1;
+        } else if (cand0 == need) {
+            if (tid == 0) found[5] = static_cast<int>(0xFFFFFFFFu);
+            __syncthreads();
+            uint32_t mn = 0xFFFFFFFFu;
+            const uint32_t p0 = cut >> 20;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) {
+                if ((key[i] >> 20) == p0 && key[i] < mn) mn = key[i];
+            }
+            if (__any_sync(FULL, mn != 0xFFFFFFFFu)) {
+                const uint32_t wm = __reduce_min_sync(FULL, mn);
+                if (lane == 0) atomicMin(reinterpret_cast<unsigned*>(&found[5]), wm);
+            }
+            __syncthreads();
+            cut = static_cast<uint32_t>(found[5]);
+            need = cand0;
+        } else if (cand0 <= 512) {
+            if (tid == 0) found[5] = 0;
+            __syncthreads();
+            const uint32_t p0 = cut >> 20;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) {
+                const uint32_t k = key[i];
+                const bool m = ((k >> 20) == p0);
+                const unsigned bm = __ballot_sync(FULL, m);
+                if (bm) {
+                    int base = 0;
+                    if (lane == 0) base = atomicAdd(&found[5], __popc(bm));
+                    base = __shfl_sync(FULL, base, 0);
+                    if (m) {
+                        const int pos = base + __popc(bm & ((1u << lane) - 1u));
+                        if (pos < 512) cand_lo[pos] = k;
+                    }
+                }
+            }
+            __syncthreads();
+            int p2 = 1 << (32 - __clz(static_cast<unsigned>(cand0 - 1)));
+            if (p2 > 512) p2 = 512;
+            for (int i = tid + cand0; i < p2; i += THREADS) cand_lo[i] = 0u;
+            __syncthreads();
+
+            for (int k = 2; k <= p2; k <<= 1) {
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int i = tid; i < p2; i += THREADS) {
+                        const int ixj = i ^ j;
+                        if (ixj > i) {
+                            const uint32_t a = cand_lo[i];
+                            const uint32_t b = cand_lo[ixj];
+                            const bool desc = ((i & k) == 0);
+                            if ((desc && a < b) || (!desc && a > b)) {
+                                cand_lo[i] = b;
+                                cand_lo[ixj] = a;
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            if (tid == 0) {
+                const uint32_t cut_val = cand_lo[need - 1];
+                int lo = 0, hi = need - 1;
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    if (cand_lo[mid] > cut_val) lo = mid + 1;
+                    else hi = mid;
+                }
+                found[5] = static_cast<int>(cut_val);
+                found[1] = need - lo;
+            }
+            __syncthreads();
+            cut = static_cast<uint32_t>(found[5]);
+            need = found[1];
+        } else {
+            clear_hist<THREADS, 1024>(hist);
+            __syncthreads();
+            const uint32_t p0 = cut >> 20;
+            bool has_cand = false;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) {
+                const uint32_t k = key[i];
+                const bool m = ((k >> 20) == p0);
+                if (m) has_cand = true;
+                warp_hist_add(hist, (k >> 10) & 0x3FFu, m, lane);
+            }
+            __syncthreads();
+            find<THREADS, 1024>(hist, wsum, found, need, w, lane);
+            cut |= static_cast<uint32_t>(found[0]) << 10;
+            need = found[1];
+            clear_hist<THREADS, 1024>(hist);
+            __syncthreads();
+            const uint32_t p1 = cut >> 10;
+            if (__any_sync(FULL, has_cand)) {
+#pragma unroll
+                for (int i = 0; i < KPT; ++i) {
+                    const uint32_t k = key[i];
+                    warp_hist_add(hist, k & 0x3FFu, (k >> 10) == p1, lane);
+                }
+            }
+            __syncthreads();
+            find<THREADS, 1024>(hist, wsum, found, need, w, lane);
+            cut |= static_cast<uint32_t>(found[0]);
+            need = found[1];
+        }
+    } else {
+        uint32_t prefix = 0u;
+        step_generic_warp<0, THREADS, KPT>(hist, wsum, found, key, row, complete, prefix, need, w, lane, aligned16);
+        step_generic_warp<1, THREADS, KPT>(hist, wsum, found, key, row, complete, prefix, need, w, lane, aligned16);
+        step_generic_warp<2, THREADS, KPT>(hist, wsum, found, key, row, complete, prefix, need, w, lane, aligned16);
+        cut = prefix;
+    }
+
+    const bool compact = idw < 0;
+    const bool stage_smem = (top <= (1 << B0));
+    int* const out = ids + static_cast<long long>(r) * (compact ? -idw : idw);
+    const int tiles = found[2];
+    int eq_carry = 0, placed = 0;
+    for (int t = 0; t < tiles && placed < top; ++t) {
+        const int base = t * TILE + w * SEG;
+        if (tiles > 1) (void)load_tile_f4<KPT>(key, row, base, complete, lane, aligned16);
+        place_tile<THREADS, KPT>(hist, wa, we, key, cut, need, base, complete, all_nonneg, stage_smem, compact, out,
+                                 ratio, w, lane, eq_carry, placed);
+    }
+
+    if (stage_smem) {
+        __syncthreads();
+        if (compact) {
+            if (((reinterpret_cast<uintptr_t>(out) & 15u) == 0u) && ((top & 3) == 0)) {
+                const int n4 = top >> 2;
+                for (int i = tid; i < n4; i += THREADS) {
+                    *reinterpret_cast<int4*>(out + 4 * i) = *reinterpret_cast<const int4*>(hist + 4 * i);
+                }
+            } else {
+                for (int i = tid; i < top; i += THREADS) out[i] = hist[i];
+            }
+        } else if (ratio == 4 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
+            for (int p = tid; p < top; p += THREADS) {
+                const int b4 = hist[p] * 4;
+                *reinterpret_cast<int4*>(out + 4 * p) = make_int4(b4, b4 + 1, b4 + 2, b4 + 3);
+            }
+        } else {
+            for (int p = tid; p < top; p += THREADS) {
+                const int b = hist[p];
+                for (int k = 0; k < ratio; ++k) out[p * ratio + k] = b * ratio + k;
+            }
+        }
+    }
+
+    const int tail = (p0_val + r + 1) - ratio * complete;
+    if (compact) {
+        if (tail > 0 && tid == 0) out[top] = complete;
+    } else {
+        if (tid < tail) out[top * ratio + tid] = ratio * complete + tid;
+    }
+    if (tid == 0) {
+        nkr[r] = top * ratio + tail;
+        spr[r] = 1;
+    }
+}
+
+}  // namespace thor_sel_v24
+
+#define TF_THOR_SELECT_V24_TOP512(T, K, MIN_B)                                                                         \
+    extern "C" __global__ void __launch_bounds__(T, MIN_B)                                                             \
+        tf_thor_v24_select_top512_##T##_##K(const float* __restrict__ sc, const int* __restrict__ pos0,                \
+                                            int* __restrict__ ids, int* __restrict__ nkr, int* __restrict__ spr,       \
+                                            int nb, int idw, int top, int ratio) {                                     \
+        thor_sel_v24::select_row_v24_top512<T, K>(sc, pos0, ids, nkr, spr, nb, idw, top, ratio);                       \
+    }
+TF_THOR_SELECT_V24_TOP512(256, 16, 4)
+TF_THOR_SELECT_V24_TOP512(512, 16, 2)
+TF_THOR_SELECT_V24_TOP512(1024, 16, 1)

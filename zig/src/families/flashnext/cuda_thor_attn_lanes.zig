@@ -4,6 +4,8 @@ const std = @import("std");
 const cuda = @import("cuda");
 const state = @import("cuda_batch_state.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const Pg = @import("cuda_glue.zig").Pg;
+const Heads = @import("cuda_heads.zig").Heads;
 
 pub const env = "TF_THOR_ATTN_LANES";
 pub const v21_qsa_top512_env = "TF_THOR_V21_QSA_TOP512";
@@ -28,6 +30,58 @@ pub fn chooseSelectTier(v21_on: bool, max_blocks: usize, has_16k: bool, has_64k:
     return .legacy_128;
 }
 pub const capability: usize = 110;
+
+/// V24 SG-6 Kernel A (Split-KV G8 + Union-KV Batched M=2..16) constants & zero-alloc `s.qids` scratch layout.
+pub const v24_union_smem: u32 = 73088;
+pub const v24_union_build_smem: u32 = 65536;
+pub const v24_union_max_m: usize = 16;
+/// `score_grid >= 10` => `ends >= 2305` => `pos0 + 1 >= 2290` => every row in `0..16` is guaranteed sparse across graph replays.
+pub const v24_union_min_score_grid: usize = 10;
+/// `score_grid <= 511` => `max_blk <= 32704 < 32768` => fits the 64 KiB SMEM bitset across every graph replay.
+pub const v24_union_max_score_grid: usize = 511;
+
+pub const V24SplitPlan = struct {
+    nch: usize,
+    ch: usize,
+};
+
+pub fn v24SplitPlan(m: usize) V24SplitPlan {
+    if (m <= 1) return .{ .nch = 32, .ch = 64 };
+    if (m <= 4) return .{ .nch = 16, .ch = 128 };
+    return .{ .nch = 8, .ch = 256 };
+}
+
+pub fn v24UnionNch(m: usize) usize {
+    if (m <= 4) return 20;
+    if (m <= 8) return 15;
+    return 10;
+}
+
+pub fn v24CanUseUnionKv(m: usize, score_grid: usize, has_union: bool) bool {
+    return has_union and m >= 2 and m <= v24_union_max_m and score_grid >= v24_union_min_score_grid and score_grid <= v24_union_max_score_grid;
+}
+
+pub const V24UnionScratch = struct {
+    u_blks: u64,
+    u_bmask: u64,
+    u_tail_tok: u64,
+    u_tail_mask: u64,
+    u_meta: u64,
+    end_off: usize,
+};
+
+pub fn v24UnionScratch(qids: u64) V24UnionScratch {
+    const base_off: usize = v24_union_max_m * wt.index_idw * 4;
+    const base = qids + base_off;
+    return .{
+        .u_blks = base + 0,
+        .u_bmask = base + 32768,
+        .u_tail_tok = base + 49152,
+        .u_tail_mask = base + 49280,
+        .u_meta = base + 49344,
+        .end_off = base_off + 49360,
+    };
+}
 pub const max_lanes: usize = 128;
 
 pub const LaneMeta = extern struct {
@@ -87,6 +141,12 @@ pub const AttnLanes64 = struct {
     chunks: cuda.Function,
     chunks_g8: ?cuda.Function,
     merge: cuda.Function,
+    v24_chunks_g8: ?cuda.Function = null,
+    v24_chunks_g8_paged: ?cuda.Function = null,
+    v24_union_build: ?cuda.Function = null,
+    v24_union_chunks: ?cuda.Function = null,
+    v24_union_chunks_paged: ?cuda.Function = null,
+    v24_merge: ?cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver) !?AttnLanes64 {
         if (!wantedEnv()) return null;
@@ -105,11 +165,135 @@ pub const AttnLanes64 = struct {
             .chunks = mod.function("tf_thor_kv4_chunks_lanes64") catch return null,
             .chunks_g8 = mod.function("tf_thor_kv4_chunks_lanes64_g8") catch return null,
             .merge = mod.function("tf_thor_attn_merge_lanes64") catch return null,
+            .v24_chunks_g8 = mod.function("tf_thor_v24_kv4_chunks_g8") catch null,
+            .v24_chunks_g8_paged = mod.function("tf_thor_v24_kv4_chunks_g8_paged") catch null,
+            .v24_union_build = blk: {
+                if (mod.function("tf_thor_v24_qsa_union_build")) |f| {
+                    f.allowDynamicShared(v24_union_build_smem) catch break :blk null;
+                    break :blk f;
+                } else |_| break :blk null;
+            },
+            .v24_union_chunks = blk: {
+                if (mod.function("tf_thor_v24_kv4_union_chunks")) |f| {
+                    f.allowDynamicShared(v24_union_smem) catch break :blk null;
+                    break :blk f;
+                } else |_| break :blk null;
+            },
+            .v24_union_chunks_paged = blk: {
+                if (mod.function("tf_thor_v24_kv4_union_chunks_paged")) |f| {
+                    f.allowDynamicShared(v24_union_smem) catch break :blk null;
+                    break :blk f;
+                } else |_| break :blk null;
+            },
+            .v24_merge = mod.function("tf_thor_v24_attn_merge") catch null,
         };
     }
 
     pub fn unload(a: *AttnLanes64) void {
         a.mod.unload();
+    }
+
+    pub fn hasV24Split(a: AttnLanes64, paged: bool) bool {
+        if (a.v24_merge == null) return false;
+        return if (paged) a.v24_chunks_g8_paged != null else a.v24_chunks_g8 != null;
+    }
+
+    pub fn hasV24Union(a: AttnLanes64, paged: bool) bool {
+        if (a.v24_merge == null or a.v24_union_build == null) return false;
+        return if (paged) a.v24_union_chunks_paged != null else a.v24_union_chunks != null;
+    }
+
+    /// V24 SG-6 Kernel A1 + A3: 20-SM Split-KV G8 (M=1..16, evict_first KV loads) + float4 merge.
+    pub fn runV24SplitKv(
+        a: AttnLanes64,
+        stream: cuda.Stream,
+        q: u64,
+        kc: u64,
+        vc: u64,
+        pos: u64,
+        po: u64,
+        pm: u64,
+        pl: u64,
+        ao: u64,
+        ids: u64,
+        nk: u64,
+        spr: u64,
+        m: usize,
+        h: Heads,
+        qsa: bool,
+        pg: Pg,
+    ) !void {
+        if (m == 0) return;
+        const f_ch = if (pg.pt != 0) (a.v24_chunks_g8_paged orelse return error.MissingV24Kv4) else (a.v24_chunks_g8 orelse return error.MissingV24Kv4);
+        const f_mg = a.v24_merge orelse return error.MissingV24Kv4;
+        const sp = v24SplitPlan(m);
+        {
+            var args: cuda.Args = .{};
+            for ([_]u64{ q, kc, vc, pos, po, pm, pl, ids, nk, spr }) |p| args.add(p);
+            for ([_]usize{ h.q, h.kv, h.q / h.kv, sp.ch, sp.nch }) |v| args.add(cint(v));
+            args.add(@as(f32, 0.0625));
+            args.add(cint(wt.index_idw));
+            args.add(@as(c_int, @intFromBool(qsa)));
+            if (pg.pt != 0) args.add(pg);
+            try cuda.launch.launch(f_ch, .{ .grid = .{ .x = @intCast(sp.nch), .y = @intCast(h.kv), .z = @intCast(m) }, .block = .{ .x = 128 } }, stream, &args);
+        }
+        {
+            var args: cuda.Args = .{};
+            for ([_]u64{ po, pm, pl, pos, ao, nk, spr }) |p| args.add(p);
+            for ([_]usize{ h.q, sp.ch, sp.nch }) |v| args.add(cint(v));
+            args.add(@as(c_int, @intFromBool(qsa)));
+            args.add(@as(c_int, 0));
+            try cuda.launch.launch(f_mg, .{ .grid = .{ .x = @intCast(m), .y = @intCast(h.q), .z = 1 }, .block = .{ .x = 64 } }, stream, &args);
+        }
+    }
+
+    /// V24 SG-6 Kernel A2 + A3: Exact deduplicated Union-KV Batched M=2..16 + float4 merge (zero extra GPU allocs).
+    pub fn runV24UnionKv(
+        a: AttnLanes64,
+        stream: cuda.Stream,
+        q: u64,
+        kc: u64,
+        vc: u64,
+        pos: u64,
+        po: u64,
+        pm: u64,
+        pl: u64,
+        ao: u64,
+        ids: u64,
+        nk: u64,
+        spr: u64,
+        m: usize,
+        h: Heads,
+        pg: Pg,
+    ) !void {
+        if (m < 2 or m > v24_union_max_m) return error.UnexpectedTensor;
+        const f_bld = a.v24_union_build orelse return error.MissingV24Kv4;
+        const f_ch = if (pg.pt != 0) (a.v24_union_chunks_paged orelse return error.MissingV24Kv4) else (a.v24_union_chunks orelse return error.MissingV24Kv4);
+        const f_mg = a.v24_merge orelse return error.MissingV24Kv4;
+        const us = v24UnionScratch(ids);
+        const nch = v24UnionNch(m);
+        {
+            var args: cuda.Args = .{};
+            for ([_]u64{ ids, pos, us.u_blks, us.u_bmask, us.u_tail_tok, us.u_tail_mask, us.u_meta }) |p| args.add(p);
+            for ([_]usize{ m, wt.index_idw, wt.index_top, wt.index_ratio }) |v| args.add(cint(v));
+            try cuda.launch.launch(f_bld, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 512 }, .shared = v24_union_build_smem }, stream, &args);
+        }
+        {
+            var args: cuda.Args = .{};
+            for ([_]u64{ q, kc, vc, us.u_blks, us.u_bmask, us.u_tail_tok, us.u_tail_mask, us.u_meta, po, pm, pl }) |p| args.add(p);
+            for ([_]usize{ m, h.q, h.kv, h.q / h.kv, nch }) |v| args.add(cint(v));
+            args.add(@as(f32, 0.0625));
+            if (pg.pt != 0) args.add(pg);
+            try cuda.launch.launch(f_ch, .{ .grid = .{ .x = @intCast(cdiv(m, 4)), .y = @intCast(h.kv), .z = @intCast(nch) }, .block = .{ .x = 128 }, .shared = v24_union_smem }, stream, &args);
+        }
+        {
+            var args: cuda.Args = .{};
+            for ([_]u64{ po, pm, pl, pos, ao, nk, spr }) |p| args.add(p);
+            for ([_]usize{ h.q, 0, nch }) |v| args.add(cint(v));
+            args.add(@as(c_int, 1));
+            args.add(@as(c_int, 1));
+            try cuda.launch.launch(f_mg, .{ .grid = .{ .x = @intCast(m), .y = @intCast(h.q), .z = 1 }, .block = .{ .x = 64 } }, stream, &args);
+        }
     }
 };
 
@@ -268,4 +452,42 @@ test "V21 Strike 4D: multi-lane QSA Top-512 defaults OFF and selects 16K/64K reg
     try t.expectEqual(SelectTier.v21_16k_256, chooseSelectTier(true, 4096, true, true));
     try t.expectEqual(SelectTier.v21_64k_512, chooseSelectTier(true, 4097, true, true));
     try t.expectEqual(SelectTier.v21_64k_512, chooseSelectTier(true, 12000, true, true));
+}
+
+test "V24 SG-6 Kernel A: Split-KV G8 & Union-KV buffer bounds, slot budgets, and graph-bucket safety" {
+    const t = std.testing;
+    const po_slots: usize = state.att_rows * wt.nch; // 512 * 5 = 2560
+    const qids_bytes: usize = state.fused_rows * wt.index_idw * 4; // 1024 * 2052 * 4 = 8,404,992 B
+
+    // Split-KV G8: M * nch <= 2560 and nch * ch == 2048 across M = 1..16.
+    for (1..17) |m| {
+        const sp = v24SplitPlan(m);
+        try t.expectEqual(@as(usize, 2048), sp.nch * sp.ch);
+        try t.expect(m * sp.nch <= po_slots);
+    }
+    try t.expectEqual(@as(usize, 32), v24SplitPlan(1).nch);
+    try t.expectEqual(@as(usize, 64), v24SplitPlan(1).ch);
+
+    // Union-KV: M * nch <= 2560, scratch strictly 16B aligned inside s.qids tail.
+    for (2..17) |m| {
+        const nch = v24UnionNch(m);
+        try t.expect(m * nch <= po_slots);
+    }
+    const us = v24UnionScratch(0x10000);
+    try t.expectEqual(@as(u64, 0), us.u_blks & 15);
+    try t.expectEqual(@as(u64, 0), us.u_bmask & 15);
+    try t.expectEqual(@as(u64, 0), us.u_tail_tok & 15);
+    try t.expectEqual(@as(u64, 0), us.u_tail_mask & 15);
+    try t.expectEqual(@as(u64, 0), us.u_meta & 15);
+    try t.expect(us.end_off <= qids_bytes);
+
+    // Union-KV graph-bucket safety: rejects M=1, M>16, dense/boundary buckets (<10), and >131K (>511).
+    try t.expect(!v24CanUseUnionKv(1, 128, true));
+    try t.expect(!v24CanUseUnionKv(17, 128, true));
+    try t.expect(!v24CanUseUnionKv(7, 9, true));
+    try t.expect(v24CanUseUnionKv(7, 10, true));
+    try t.expect(v24CanUseUnionKv(7, 128, true));
+    try t.expect(v24CanUseUnionKv(16, 511, true));
+    try t.expect(!v24CanUseUnionKv(16, 512, true));
+    try t.expect(!v24CanUseUnionKv(7, 128, false));
 }

@@ -10,6 +10,7 @@
 const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
+const Pg = @import("cuda_glue.zig").Pg;
 
 pub const env = "TF_THOR_SCORES";
 pub const div_env = "TF_THOR_SCORES_DIV";
@@ -24,6 +25,45 @@ pub const bf16_blk16_symbol = "tf_thor_scores_bf16_blk16";
 pub const v18_qsa_hybrid_env = "TF_THOR_V18_QSA_HYBRID";
 pub const v18_qsa_tail_exact_env = "TF_THOR_V18_QSA_BLK16_TAIL_EXACT";
 pub const v18_default_tail_exact: usize = 64;
+/// V24 SG-6 opt-in 32K warm QSA decode saturation (default OFF = bit-exact V23-Final).
+/// Master flag enables all 3 kernels; per-kernel env vars override individually (`=0` disables, `=1` enables).
+pub const v24_qsa_dec_sat_env = "TF_THOR_V24_QSA_DEC_SAT";
+pub const v24_qsa_scores_env = "TF_THOR_V24_QSA_SCORES";
+pub const v24_qsa_select_env = "TF_THOR_V24_QSA_SELECT";
+pub const v24_qsa_kv4_env = "TF_THOR_V24_QSA_KV4";
+pub const v24_dec_symbol = "tf_thor_v24_qsa_scores_dec";
+pub const v24_dec_paged_symbol = "tf_thor_v24_qsa_scores_dec_paged";
+pub const v24_dec_threads: u32 = 128;
+pub const v24_dec_grid_x: u32 = 80;
+
+pub fn v24QsaSubEnabledFor(sub: ?[]const u8, master: ?[]const u8) bool {
+    if (sub) |raw| {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return false;
+        return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+    }
+    const raw = master orelse return false;
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v24QsaScoresEnabled() bool {
+    const sub = if (std.c.getenv(v24_qsa_scores_env)) |v| std.mem.span(v) else null;
+    const master = if (std.c.getenv(v24_qsa_dec_sat_env)) |v| std.mem.span(v) else null;
+    return v24QsaSubEnabledFor(sub, master);
+}
+
+pub fn v24QsaSelectEnabled() bool {
+    const sub = if (std.c.getenv(v24_qsa_select_env)) |v| std.mem.span(v) else null;
+    const master = if (std.c.getenv(v24_qsa_dec_sat_env)) |v| std.mem.span(v) else null;
+    return v24QsaSubEnabledFor(sub, master);
+}
+
+pub fn v24QsaKv4Enabled() bool {
+    const sub = if (std.c.getenv(v24_qsa_kv4_env)) |v| std.mem.span(v) else null;
+    const master = if (std.c.getenv(v24_qsa_dec_sat_env)) |v| std.mem.span(v) else null;
+    return v24QsaSubEnabledFor(sub, master);
+}
 pub const bf16_blk16_hybrid_symbol = "tf_thor_scores_bf16_blk16_hybrid";
 pub const bf16_v17_symbol = "tf_thor_scores_bf16_v17";
 pub const threads_v17: u32 = 192;
@@ -304,6 +344,8 @@ pub const ThorScores = struct {
     v17_qsa_blk16: bool = false,
     f_bf16_blk16_hybrid: ?cuda.Function = null,
     v18_tail_exact: usize = 0,
+    f_v24_dec: ?cuda.Function = null,
+    f_v24_dec_paged: ?cuda.Function = null,
     sms: usize,
     wave_balance: bool = true,
 
@@ -364,12 +406,14 @@ pub const ThorScores = struct {
                 f_bf16_blk16_hybrid = fh;
             } else |_| {}
         }
+        const f_v24_dec = mod.function(v24_dec_symbol) catch null;
+        const f_v24_dec_paged = mod.function(v24_dec_paged_symbol) catch null;
         const wave_balance = wanted(if (std.c.getenv(wave_env)) |v| std.mem.span(v) else null);
         var device: c_int = 0;
         var sms: c_int = 0;
         try d.check(d.api.cuDeviceGet(&device, 0), "cuDeviceGet");
         try d.check(d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, device), "cuDeviceGetAttribute");
-        return .{ .enc = enc, .mod = mod, .f = f, .f_bf16 = f_bf16, .f_bf16_v17 = f_bf16_v17, .v17_fused_topk = v17_fused_topk, .f_bf16_blk16 = f_bf16_blk16, .v17_qsa_blk16 = v17_qsa_blk16, .f_bf16_blk16_hybrid = f_bf16_blk16_hybrid, .v18_tail_exact = v18_tail_exact, .sms = @intCast(@max(1, sms)), .wave_balance = wave_balance };
+        return .{ .enc = enc, .mod = mod, .f = f, .f_bf16 = f_bf16, .f_bf16_v17 = f_bf16_v17, .v17_fused_topk = v17_fused_topk, .f_bf16_blk16 = f_bf16_blk16, .v17_qsa_blk16 = v17_qsa_blk16, .f_bf16_blk16_hybrid = f_bf16_blk16_hybrid, .v18_tail_exact = v18_tail_exact, .f_v24_dec = f_v24_dec, .f_v24_dec_paged = f_v24_dec_paged, .sms = @intCast(@max(1, sms)), .wave_balance = wave_balance };
     }
 
     pub fn unload(t: *ThorScores) void {
@@ -378,6 +422,28 @@ pub const ThorScores = struct {
 
     pub fn hasBf16(t: ThorScores) bool {
         return t.f_bf16 != null;
+    }
+
+    pub fn hasV24Dec(t: ThorScores, paged: bool) bool {
+        return if (paged) t.f_v24_dec_paged != null else t.f_v24_dec != null;
+    }
+
+    /// V24 SG-6 Kernel C: 20-SM persistent mma.sync.m16n8k16 batched M=1..16 QSA decode scorer (reads POOLED once).
+    pub fn runDecV24(t: ThorScores, stream: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, pg: Pg) !void {
+        if (rows == 0) return;
+        const f = if (pg.pt != 0)
+            (t.f_v24_dec_paged orelse return error.MissingThorScoresV24Dec)
+        else
+            (t.f_v24_dec orelse return error.MissingThorScoresV24Dec);
+        var a: cuda.Args = .{};
+        for ([_]u64{ iq, pooled, pos, sc }) |p| a.add(p);
+        for ([_]usize{ nb, wt.index_ratio, wt.index_top, rows }) |v| a.add(@as(c_int, @intCast(v)));
+        if (pg.pt != 0) a.add(pg);
+        const cfg: cuda.Config = .{
+            .grid = .{ .x = v24_dec_grid_x, .y = @intCast((rows + 15) / 16), .z = 1 },
+            .block = .{ .x = v24_dec_threads },
+        };
+        try cuda.launch.launch(f, cfg, stream, &a);
     }
 
     fn runFn(t: ThorScores, f: cuda.Function, stream: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize) !void {
@@ -505,4 +571,16 @@ test "a call's CTAs: about one wave on 20 multiprocessors, every block in a rang
     const c1024 = chunk(1024, 8192, 20);
     try std.testing.expectEqual(@as(usize, 13 * 128), c1024);
     try std.testing.expectEqual(@as(usize, 80), 16 * ((8192 + c1024 - 1) / c1024));
+}
+
+test "V24 SG-6: TF_THOR_V24_QSA_DEC_SAT master + per-kernel overrides default OFF cleanly" {
+    const t = std.testing;
+    try t.expect(!v24QsaSubEnabledFor(null, null));
+    try t.expect(!v24QsaSubEnabledFor(null, "0"));
+    try t.expect(v24QsaSubEnabledFor(null, "1"));
+    try t.expect(v24QsaSubEnabledFor(null, " true "));
+    try t.expect(!v24QsaSubEnabledFor("0", "1"));
+    try t.expect(!v24QsaSubEnabledFor("off", "1"));
+    try t.expect(v24QsaSubEnabledFor("1", null));
+    try t.expect(v24QsaSubEnabledFor("on", "0"));
 }

@@ -513,7 +513,95 @@ pub fn v21QsaTop512Enabled() bool {
     return v21QsaTop512EnabledFor(raw);
 }
 
+/// V24 SG-8A/B: C128 single-wave verify + exact `rows == 512` `pre_best` fix (`TF_THOR_V24_C128_SINGLE_WAVE=1`, default OFF).
+pub const v24_c128_single_wave_env = "TF_THOR_V24_C128_SINGLE_WAVE";
+pub const v24_single_wave_max_rows: usize = 768;
+pub const v24_single_wave_min_lanes: usize = 64;
+
+pub fn v24C128SingleWaveEnabledFor(raw: ?[]const u8) bool {
+    const str = raw orelse return false;
+    const t = std.mem.trim(u8, str, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v24C128SingleWaveEnabled() bool {
+    const raw = if (std.c.getenv(v24_c128_single_wave_env)) |v| std.mem.span(v) else null;
+    return v24C128SingleWaveEnabledFor(raw);
+}
+
+/// SG-8A row eligibility for direct Head2 `pre_best` reduction:
+/// Default OFF preserves exact V23-Final (`rows < prompt_rows`), ON unlocks exact `rows == prompt_rows` (`512 <= 512`).
+pub fn v24PreBestRowsEligible(single_wave: bool, rows: usize, prompt_rows: usize, head2_max_rows: usize) bool {
+    const within_prompt = if (single_wave) rows <= prompt_rows else rows < prompt_rows;
+    return rows > 0 and within_prompt and rows <= head2_max_rows;
+}
+
+/// Partition of a single-wave super-batch (`512 < rows <= 768`) into Head2 Chunk A (`[0..split)`, `rows_a <= 512`, direct `pre_best`)
+/// and Head2 Chunk B (`[split..n)`, `rows_b <= rows_a <= 512`, refined logits into each tail lane's `d.logits.ptr`).
+/// Enforcing `rows_b <= rows_a` guarantees the in-place `s.mixed` / `s.xsm` compaction copy in `headV24All` is strictly non-overlapping.
+pub const SingleWaveSplit = struct {
+    split: usize,
+    rows_a: usize,
+    rows_b: usize,
+};
+
+pub fn planSingleWaveSplit(lane_rows: []const usize, base_cap: usize, head2_max_rows: usize) ?SingleWaveSplit {
+    const lim = @min(base_cap, head2_max_rows);
+    if (lane_rows.len < 3 or lim == 0) return null;
+    var split: usize = 0;
+    var rows_a: usize = 0;
+    for (lane_rows, 0..) |r, i| {
+        if (r == 0 or r > lim) return null;
+        if (rows_a + r > lim) break;
+        rows_a += r;
+        split = i + 1;
+    }
+    if (split < 2 or split >= lane_rows.len) return null;
+    var rows_b: usize = 0;
+    for (lane_rows[split..]) |r| {
+        if (r == 0 or r > lim) return null;
+        rows_b += r;
+    }
+    if (rows_b == 0 or rows_b > lim or rows_b > rows_a) return null;
+    return .{ .split = split, .rows_a = rows_a, .rows_b = rows_b };
+}
+
+pub fn v24StageGroupedEligible(single_wave: bool, lanes_len: usize, n: usize) bool {
+    return single_wave and lanes_len >= 2 and n > att_rows;
+}
+
 pub const V21QsaSpec = struct { name: [:0]const u8, threads: u32, max_blocks: usize };
+pub const v24_qsa_select_specs = [_]V21QsaSpec{
+    .{ .name = "tf_thor_v24_select_top512_256_16", .threads = 256, .max_blocks = 4096 },
+    .{ .name = "tf_thor_v24_select_top512_512_16", .threads = 512, .max_blocks = 8192 },
+    .{ .name = "tf_thor_v24_select_top512_1024_16", .threads = 1024, .max_blocks = 16384 },
+};
+
+pub fn v24QsaSelectTier(sel_blocks: usize) usize {
+    const bucketed = cdiv(sel_blocks, 64) * 64;
+    for (v24_qsa_select_specs, 0..) |sp, i| {
+        if (bucketed <= sp.max_blocks) return i;
+    }
+    return v24_qsa_select_specs.len - 1;
+}
+
+const V24QsaSelectCache = struct {
+    mod_handle: u64 = 0,
+    fns: [v24_qsa_select_specs.len]?cuda.Function = @splat(null),
+};
+var v24_qsa_select_cache: V24QsaSelectCache = .{};
+
+fn resolveV24QsaSelect(mod: cuda.Module, tier: usize) ?cuda.Function {
+    const h: u64 = if (mod.handle) |p| @intFromPtr(p) else 0;
+    if (h == 0) return null;
+    if (v24_qsa_select_cache.mod_handle != h) {
+        v24_qsa_select_cache.mod_handle = h;
+        for (v24_qsa_select_specs, 0..) |sp, i| {
+            v24_qsa_select_cache.fns[i] = mod.function(sp.name) catch null;
+        }
+    }
+    return v24_qsa_select_cache.fns[tier];
+}
 pub const v21_qsa_specs = [_]V21QsaSpec{
     .{ .name = "tf_thor_select_v21_top512_128_8", .threads = 128, .max_blocks = 1024 },
     .{ .name = "tf_thor_select_v21_top512_128_16", .threads = 128, .max_blocks = 2048 },
@@ -1864,14 +1952,27 @@ pub fn Pass(comptime Tri: type) type {
                         const pos = at.pos + (r0 / att_rows) * 16;
                         const iq = at.iq + r0 * index_heads * index_dim * 2;
                         const sel = r0 - g0; // this block's rows in the selection buffers
+                        const thor_scores_mod = @import("cuda_thor_scores.zig");
+                        const v24_dec_eligible = !fused and self.seq.kv_nvfp4 and h.eql(.full) and m >= 1 and m <= 16;
                         var scores_bf16 = false;
                         if (ends / ratio > top) {
                             const blocks = @min(nb, cdiv(ends, ratio));
-                            const sc_res = try thor_pass.scores(self, iq, pooled, pos, self.seq.scores, nb, m, blocks, n, h, pg);
-                            if (sc_res == .unhandled) {
-                                try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, blocks, pg);
-                            } else {
-                                scores_bf16 = (sc_res == .bf16);
+                            var v24_sc_done = false;
+                            if (v24_dec_eligible and thor_scores_mod.v24QsaScoresEnabled()) {
+                                if (self.k.thor_scores) |ts| {
+                                    if (ts.hasV24Dec(pg.pt != 0)) {
+                                        try ts.runDecV24(self.stream, iq, pooled, pos, self.seq.scores, nb, m, pg);
+                                        v24_sc_done = true;
+                                    }
+                                }
+                            }
+                            if (!v24_sc_done) {
+                                const sc_res = try thor_pass.scores(self, iq, pooled, pos, self.seq.scores, nb, m, blocks, n, h, pg);
+                                if (sc_res == .unhandled) {
+                                    try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, blocks, pg);
+                                } else {
+                                    scores_bf16 = (sc_res == .bf16);
+                                }
                             }
                         }
                         var a: cuda.Args = .{};
@@ -1886,7 +1987,16 @@ pub fn Pass(comptime Tri: type) type {
                         a.add(cint(ratio));
                         const sel_blocks = @min(nb, ends / ratio);
                         var v21_sel_done = false;
-                        if (v21QsaTop512Enabled() and !scores_bf16 and sel_blocks > top) {
+                        if (v24_dec_eligible and !scores_bf16 and sel_blocks > top and thor_scores_mod.v24QsaSelectEnabled()) {
+                            if (self.k.thor_select) |ts| {
+                                const tier = v24QsaSelectTier(sel_blocks);
+                                if (resolveV24QsaSelect(ts.mod, tier)) |fn_v24| {
+                                    try cuda.launch.launch(fn_v24, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = v24_qsa_select_specs[tier].threads } }, self.stream, &a);
+                                    v21_sel_done = true;
+                                }
+                            }
+                        }
+                        if (!v21_sel_done and v21QsaTop512Enabled() and !scores_bf16 and sel_blocks > top) {
                             if (self.k.thor_select) |ts| {
                                 const tier = v21QsaSelectTier(sel_blocks);
                                 if (resolveV21QsaSelect(ts.mod, tier)) |fn_v21| {
@@ -1899,9 +2009,33 @@ pub fn Pass(comptime Tri: type) type {
                             try thor_pass.select(self, &a, n, m, sel_blocks, scores_bf16);
                         }
                         if (!fused) {
-                            const chunks = cdiv(@min(ends, wt.dense_keys), 512);
-                            try thor_pass.attnChunks(self, at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
-                            try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
+                            var v24_kv4_done = false;
+                            if (v24_dec_eligible and h.q / h.kv <= 8 and thor_scores_mod.v24QsaKv4Enabled()) {
+                                const KType = switch (@typeInfo(@TypeOf(self.k))) {
+                                    .pointer => |ptr| ptr.child,
+                                    else => @TypeOf(self.k),
+                                };
+                                if (comptime @hasField(KType, "thor_attn_lanes")) {
+                                    if (self.k.thor_attn_lanes) |k64| {
+                                        const thor_attn64 = @import("cuda_thor_attn_lanes.zig");
+                                        const blocks_att = @min(nb, cdiv(ends, ratio));
+                                        const score_grid = cdiv(blocks_att, 64);
+                                        const paged = pg.pt != 0;
+                                        if (thor_attn64.v24CanUseUnionKv(m, score_grid, k64.hasV24Union(paged))) {
+                                            try k64.runV24UnionKv(self.stream, at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, at.ao + r0 * qr, s.qids, s.qnk, s.qspr, m, h, pg);
+                                            v24_kv4_done = true;
+                                        } else if (k64.hasV24Split(paged)) {
+                                            try k64.runV24SplitKv(self.stream, at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, at.ao + r0 * qr, s.qids, s.qnk, s.qspr, m, h, true, pg);
+                                            v24_kv4_done = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if (!v24_kv4_done) {
+                                const chunks = cdiv(@min(ends, wt.dense_keys), 512);
+                                try thor_pass.attnChunks(self, at.q + r0 * qr, kc, vc, pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, m, h, chunks, true, pg);
+                                try self.tri.attnMerge(s.po, s.pm, s.pl, pos, at.ao + r0 * qr, s.qnk, s.qspr, m, h, true);
+                            }
                         }
                     }
                 }
@@ -2239,12 +2373,23 @@ pub fn Pass(comptime Tri: type) type {
                     for ([_]usize{ nb, ratio, top }) |v| a.add(cint(v));
                     try cuda.launch.launch(k64.scores, .{ .grid = .{ .x = @intCast(grid_x), .y = 1, .z = @intCast(g_lane_n) }, .block = .{ .x = 128 } }, self.stream, &a);
                 }
-                // 4. QSA radix select
+                // 4. QSA radix select (honor V21 16K/64K register-cached tiers when enabled)
                 {
                     var a: cuda.Args = .{};
                     for ([_]u64{ scores, meta, rlane, s.qids, s.qnk, s.qspr }) |p| a.add(p);
                     for ([_]usize{ nb, idw, top, ratio }) |v| a.add(cint(v));
-                    try cuda.launch.launch(k64.select, .{ .grid = .{ .x = @intCast(g_rows), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, self.stream, &a);
+                    const tier = thor_attn64.chooseSelectTier(thor_attn64.v21QsaTop512Enabled(), max_blocks, k64.select_v21_16k != null, k64.select_v21_64k != null);
+                    const sel_fn = switch (tier) {
+                        .v21_64k_512 => k64.select_v21_64k.?,
+                        .v21_16k_256 => k64.select_v21_16k.?,
+                        .legacy_128 => k64.select,
+                    };
+                    const sel_blk: u32 = switch (tier) {
+                        .v21_64k_512 => 512,
+                        .v21_16k_256 => 256,
+                        .legacy_128 => 128,
+                    };
+                    try cuda.launch.launch(sel_fn, .{ .grid = .{ .x = @intCast(g_rows), .y = 1, .z = 1 }, .block = .{ .x = sel_blk } }, self.stream, &a);
                 }
                 // 5. NVFP4 split-KV attention chunks
                 {
@@ -2294,7 +2439,7 @@ pub fn Pass(comptime Tri: type) type {
             self.attn_rlane_off = 0;
             if (self.lanes_attn) {
                 try batch_lanes.stageAttn(self);
-            } else if (self.prefill_last and prefillManyGroupedAttnEnabled()) {
+            } else if ((self.prefill_last and prefillManyGroupedAttnEnabled()) or v24StageGroupedEligible(v24C128SingleWaveEnabled(), self.lanes.len, n)) {
                 try self.tryStageAttn64Grouped(n);
             }
             s.lanes_dev_gdn_ok = false;
@@ -2637,7 +2782,104 @@ pub fn Pass(comptime Tri: type) type {
             return @import("cuda_batch_moe.zig").moeAdds(self, layer, keep);
         }
 
+        /// V24 SG-8A/B Head2 `.all` fast path:
+        /// - `split == null` (`n == 512`): unlocks exact `rows == 512` `Head2.projectBest(..., head2_best)` (fixes `n >= 512` off-by-one in `cuda_batch_head.zig`).
+        /// - `split != null` (`513 <= n <= 768`): runs Head2 Chunk A `[0..split)` (`rows_a <= 512`) -> `head2_best`, then non-overlapping compact +
+        ///   Head2 Chunk B `[split..lanes.len)` (`rows_b <= rows_a <= 512`) -> per-lane `l.logits` (`d.logits.ptr`).
+        fn headV24All(self: *Self, h2: *const @import("cuda_head2.zig").Head2, w: cuda.qmmf.Weight, sw_opt: ?SingleWaveSplit) !void {
+            const s = self.s;
+            const n = self.rows;
+            const mixer_keep: HcKeep = if (self.hooks.keep) |kp| kp.mixer else .{};
+            try self.writeback(0, n);
+            try self.copy(self.hooks.streams, s.h, n * wide * 2);
+            var row0: usize = 0;
+            const gdn_rec = @import("cuda_gdn_recover.zig");
+            if (self.lanes.len >= 2 and self.lanes.len <= gdn_rec.max_lanes) {
+                if (self.k.gdn_recover) |rec| {
+                    const dev_ok = if (@hasField(@TypeOf(s.*), "lanes_dev_streams_ok")) s.lanes_dev_streams_ok else false;
+                    if (dev_ok and rec.batch_copy_u4_dev != null) {
+                        var widest: usize = 0;
+                        for (self.lanes) |l| widest = @max(widest, l.rows);
+                        try rec.batchCopyU4Dev(self.stream, s.lanes_dev + parts.dev_streams_off, widest * (wide * 2 / 16), self.lanes.len);
+                    } else {
+                        var copies: gdn_rec.CopyU4Batch = .{};
+                        for (self.lanes) |l| {
+                            const bytes = l.rows * wide * 2;
+                            const src = s.h + row0 * wide * 2;
+                            if (l.streams != 0 and bytes > 0) {
+                                if (((l.streams | src | bytes) & 15) == 0) {
+                                    copies.item[@intCast(copies.n)] = .{ .dst = l.streams, .src = src, .n_u4 = @intCast(bytes / 16) };
+                                    copies.n += 1;
+                                } else try self.copy(l.streams, src, bytes);
+                            }
+                            row0 += l.rows;
+                        }
+                        if (copies.n > 0) try rec.batchCopyU4(self.stream, copies);
+                    }
+                } else {
+                    for (self.lanes) |l| {
+                        try self.copy(l.streams, s.h + row0 * wide * 2, l.rows * wide * 2);
+                        row0 += l.rows;
+                    }
+                }
+            } else {
+                for (self.lanes) |l| {
+                    try self.copy(l.streams, s.h + row0 * wide * 2, l.rows * wide * 2);
+                    row0 += l.rows;
+                }
+            }
+            try self.readoutKeep(self.m.mixer, 0, n, mixer_keep);
+            const out = if (self.hooks.logits_out != 0) self.hooks.logits_out else return error.UnexpectedTensor;
+            if (sw_opt) |sw| {
+                // Chunk A: [0..sw.split), rows_a <= 512 -> direct pre_best in draw_batch.device.ptr (l.logits == 0).
+                try h2.projectBest(self, w, out, sw.rows_a, self.hooks.head_k, self.hooks.head2_best);
+                // Chunk B: [sw.split..lanes.len), rows_b <= rows_a <= 512 -> non-overlapping compact into [0..rows_b), refine into out, copy to each tail lane's d.logits.
+                try self.copy(s.mixed, s.mixed + sw.rows_a * dims * 2, sw.rows_b * dims * 2);
+                try self.copy(s.xsm, s.xsm + sw.rows_a * (dims / 32) * 4, sw.rows_b * (dims / 32) * 4);
+                try h2.projectBest(self, w, out, sw.rows_b, self.hooks.head_k, 0);
+                var tail_row0: usize = 0;
+                for (self.lanes[sw.split..]) |l| {
+                    try self.copy(l.logits, out + tail_row0 * vocab * 2, l.rows * vocab * 2);
+                    tail_row0 += l.rows;
+                }
+            } else {
+                // SG-8A exact n == 512: single Head2.projectBest into pre_best / out.
+                try h2.projectBest(self, w, out, n, self.hooks.head_k, self.hooks.head2_best);
+                row0 = 0;
+                for (self.lanes) |l| {
+                    try self.copy(l.logits, out + row0 * vocab * 2, l.rows * vocab * 2);
+                    row0 += l.rows;
+                }
+            }
+        }
+
         pub fn head(self: *Self, logits_host: ?[]u8) !void {
+            if (v24C128SingleWaveEnabled() and self.hooks.logits == .all and logits_host == null and self.rows >= cuda.qmmf.prompt_rows) {
+                const head2 = @import("cuda_head2.zig");
+                if (self.m.head2) |h2| {
+                    if (self.m.head.native) |w| {
+                        const native_ok = w.mode == .bf16 and w.scale == 1.0 and cuda.qmmf.slices(w) == 1;
+                        if (native_ok) {
+                            if (self.rows == cuda.qmmf.prompt_rows and head2.fastHeadEligible(self.hooks.head_k, self.m.collective != null, self.m.head.n, self.rows)) {
+                                return self.headV24All(h2, w, null);
+                            }
+                            if (self.rows > cuda.qmmf.prompt_rows and self.rows <= v24_single_wave_max_rows and
+                                self.lanes.len >= 3 and self.lanes.len <= parts.dev_max_lanes and
+                                self.hooks.head_k == 1 and self.hooks.head2_best != 0 and h2.check == null and
+                                self.m.collective == null and self.m.head.n == vocab)
+                            {
+                                var lrows: [parts.dev_max_lanes]usize = undefined;
+                                for (self.lanes, 0..) |l, i| lrows[i] = l.rows;
+                                if (planSingleWaveSplit(lrows[0..self.lanes.len], cuda.qmmf.prompt_rows, head2.max_rows)) |sw| {
+                                    if (sw.rows_a + sw.rows_b == self.rows) {
+                                        return self.headV24All(h2, w, sw);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             return @import("cuda_batch_head.zig").head(self, logits_host);
         }
     };
@@ -3050,4 +3292,37 @@ test "V23 Target D-C TF_THOR_V23_GDN_INPASS_MIN_M defaults OFF and gates long-pr
     try t.expect(gdnInPassMarksAllowedFor("0", "4096", 16384));
     try t.expect(gdnInPassMarksAllowedFor("0", "4096", 32768));
     try t.expect(gdnInPassMarksAllowedFor("1", null, 738));
+}
+
+test "V24 SG-6 & SG-8: select tier bucketing, C128 single-wave split, and grouped staging predicates" {
+    const t = std.testing;
+    try t.expect(!v24C128SingleWaveEnabledFor(null));
+    try t.expect(!v24C128SingleWaveEnabledFor("0"));
+    try t.expect(v24C128SingleWaveEnabledFor("1"));
+    try t.expect(v24StageGroupedEligible(true, 128, 528));
+    try t.expect(!v24StageGroupedEligible(false, 128, 528));
+    try t.expect(!v24StageGroupedEligible(true, 128, 512));
+    try t.expect(!v24StageGroupedEligible(true, 1, 528));
+
+    // SG-6 Kernel B tier bucketing aligned to 64-block score_grid buckets.
+    try t.expectEqual(@as(usize, 0), v24QsaSelectTier(513));
+    try t.expectEqual(@as(usize, 0), v24QsaSelectTier(4096));
+    try t.expectEqual(@as(usize, 1), v24QsaSelectTier(4097));
+    try t.expectEqual(@as(usize, 1), v24QsaSelectTier(8192));
+    try t.expectEqual(@as(usize, 2), v24QsaSelectTier(8193));
+    try t.expectEqual(@as(usize, 2), v24QsaSelectTier(32768));
+
+    // SG-8B C128 M_tot = 528..768 single-wave split + grouped attn64 + disjoint RLANE buffer proof.
+    var rows_c128: [128]usize = undefined;
+    for (0..124) |i| rows_c128[i] = 4;
+    for (124..128) |i| rows_c128[i] = 8;
+    const sw = planSingleWaveSplit(&rows_c128, 512, 512).?;
+    try t.expectEqual(@as(usize, 126), sw.split);
+    try t.expectEqual(@as(usize, 512), sw.rows_a);
+    try t.expectEqual(@as(usize, 16), sw.rows_b);
+    const gp = planAttn64Groups(&rows_c128, att_rows).?;
+    try t.expectEqual(@as(usize, 2), gp.count);
+    try t.expectEqual(@as(usize, 528), gp.total_rows);
+    try t.expect(attn64GroupedRlaneOff(528, 128) != null);
+    try t.expect(attn64GroupedRlaneOff(768, 128) != null);
 }
