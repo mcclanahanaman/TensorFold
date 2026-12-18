@@ -146,3 +146,56 @@ pub const TreeAttention = struct {
         try launch_.launch(g.merge_fn, .{ .grid = .{ .x = @intCast(n), .y = @intCast(hk), .z = @intCast(h / hk) }, .block = .{ .x = 256 } }, s, &b);
     }
 };
+
+
+/// V24-W3: Compact M <= 16 ancestor bitmask & root-to-node paths matching `tf_tree_paths` (`tree_attention.cu:48`).
+pub const Mask16 = struct {
+    nodes: u8 = 0,
+    depths: [16]u8 = @splat(0),
+    ancestor_mask: [16]u16 = @splat(0),
+    paths: [16][16]u8 = @splat(@splat(0)),
+
+    pub fn fromParents(parents: []const i32) !Mask16 {
+        if (parents.len == 0 or parents.len > 16) return error.TreeShape;
+        if (parents[0] != -1 and parents[0] != 0) return error.TreeShape;
+        var m: Mask16 = .{ .nodes = @intCast(parents.len) };
+        m.depths[0] = 0;
+        m.ancestor_mask[0] = 1;
+        m.paths[0][0] = 0;
+        for (1..parents.len) |i| {
+            const p = parents[i];
+            if (p < 0 or p >= @as(i32, @intCast(i))) return error.TreeShape;
+            const pu: usize = @intCast(p);
+            const d = m.depths[pu] + 1;
+            m.depths[i] = d;
+            m.ancestor_mask[i] = m.ancestor_mask[pu] | (@as(u16, 1) << @intCast(i));
+            @memcpy(m.paths[i][0..d], m.paths[pu][0..d]);
+            m.paths[i][d] = @intCast(i);
+        }
+        return m;
+    }
+
+    pub fn attendsTo(self: *const Mask16, query_node: usize, key_node: usize) bool {
+        if (query_node >= self.nodes or key_node >= self.nodes) return false;
+        return ((self.ancestor_mask[query_node] >> @intCast(key_node)) & 1) != 0;
+    }
+};
+
+test "V24-W3 Mask16 isolates sibling branches with zero cross-branch attention bleed" {
+    const t = std.testing;
+    const parents = [_]i32{ -1, 0, 1, 2, 0, 4, 1 };
+    const m = try Mask16.fromParents(&parents);
+    try t.expectEqual(@as(u8, 7), m.nodes);
+    try t.expectEqual(@as(u8, 3), m.depths[3]);
+    try t.expectEqual(@as(u8, 2), m.depths[5]);
+    try t.expectEqual(@as(u8, 2), m.depths[6]);
+
+    try t.expect(m.attendsTo(3, 0) and m.attendsTo(3, 1) and m.attendsTo(3, 2) and m.attendsTo(3, 3));
+    try t.expect(!m.attendsTo(3, 4) and !m.attendsTo(3, 5) and !m.attendsTo(3, 6));
+
+    try t.expect(m.attendsTo(5, 0) and m.attendsTo(5, 4) and m.attendsTo(5, 5));
+    try t.expect(!m.attendsTo(5, 1) and !m.attendsTo(5, 2) and !m.attendsTo(5, 3) and !m.attendsTo(5, 6));
+
+    try t.expect(m.attendsTo(6, 0) and m.attendsTo(6, 1) and m.attendsTo(6, 6));
+    try t.expect(!m.attendsTo(6, 2) and !m.attendsTo(6, 3));
+}

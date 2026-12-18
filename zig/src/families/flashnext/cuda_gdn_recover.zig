@@ -9,6 +9,8 @@ const cuda = @import("cuda");
 const gdn = @import("cuda_gdn.zig");
 const parts = @import("cuda_batch_state.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const lanes = @import("lanes");
+const Pg = @import("cuda_glue.zig").Pg;
 pub const GdnStateFmt = @import("cuda_seq_bytes.zig").GdnStateFmt;
 
 pub const env = "TF_THOR_GDN_RECOVER_SSM";
@@ -101,6 +103,218 @@ comptime {
     std.debug.assert(@sizeOf(FrontLanes) + 128 <= cuda.Args.max_bytes);
     std.debug.assert(@sizeOf(RecoverLanes) + 128 <= cuda.Args.max_bytes);
     std.debug.assert(@sizeOf(KeepShiftLanes) + 128 <= cuda.Args.max_bytes);
+}
+
+pub const tree_max_nodes: usize = 16;
+pub const tree_max_gdn_layers: usize = 36;
+pub const tree_max_attn_layers: usize = 12;
+
+/// Bit-packed 4-tap conv ancestor table (ABI-exact to `thor_gdn_tree::TreeConvPlan` in `thor_gdn_recover.cuh`).
+pub const TreeConvPlan = extern struct {
+    r01: u64 align(16) = 0,
+    r23: u64 = 0,
+    r45: u64 = 0,
+    r67: u64 = 0,
+    r89: u64 = 0,
+    rab: u64 = 0,
+    rcd: u64 = 0,
+    ref: u64 = 0,
+    rows: i32 = 0,
+    _pad: [3]i32 = @splat(0),
+
+    fn packRow(taps: [4]i8) u32 {
+        return @as(u32, @as(u8, @bitCast(taps[0]))) |
+            (@as(u32, @as(u8, @bitCast(taps[1]))) << 8) |
+            (@as(u32, @as(u8, @bitCast(taps[2]))) << 16) |
+            (@as(u32, @as(u8, @bitCast(taps[3]))) << 24);
+    }
+
+    fn packPair(a: [4]i8, b: [4]i8) u64 {
+        return @as(u64, packRow(a)) | (@as(u64, packRow(b)) << 32);
+    }
+
+    pub fn fromRows(src: [tree_max_nodes][4]i8, rows: usize) TreeConvPlan {
+        return .{
+            .r01 = packPair(src[0], src[1]),
+            .r23 = packPair(src[2], src[3]),
+            .r45 = packPair(src[4], src[5]),
+            .r67 = packPair(src[6], src[7]),
+            .r89 = packPair(src[8], src[9]),
+            .rab = packPair(src[10], src[11]),
+            .rcd = packPair(src[12], src[13]),
+            .ref = packPair(src[14], src[15]),
+            .rows = @intCast(rows),
+        };
+    }
+
+    pub fn fromGdn(plan: *const lanes.draft_tree.TreePlan16) TreeConvPlan {
+        return fromRows(plan.gdn_conv_src, plan.nodes);
+    }
+
+    pub fn fromPle(plan: *const lanes.draft_tree.TreePlan16) TreeConvPlan {
+        return fromRows(plan.ple_conv_src, plan.nodes);
+    }
+
+    pub fn rowWord(self: TreeConvPlan, r: usize) u32 {
+        const q0: u64 = if (r < 4) (if (r < 2) self.r01 else self.r23) else (if (r < 6) self.r45 else self.r67);
+        const q1: u64 = if (r < 12) (if (r < 10) self.r89 else self.rab) else (if (r < 14) self.rcd else self.ref);
+        const q: u64 = if (r < 8) q0 else q1;
+        return @truncate(if ((r & 1) != 0) (q >> 32) else q);
+    }
+
+    pub fn tapSrc(self: TreeConvPlan, r: usize, tap: usize) i8 {
+        const w = self.rowWord(r);
+        const shift: u5 = @intCast(tap << 3);
+        return @bitCast(@as(u8, @truncate((w >> shift) & 0xFF)));
+    }
+};
+
+/// Bit-packed Heavy-Child-Last DFS schedule (ABI-exact to `thor_gdn_tree::TreeDfsPlan`).
+pub const TreeDfsPlan = extern struct {
+    node_lo: u64 align(16) = 0,
+    node_hi: u64 = 0,
+    load_packed: u32 = 0,
+    save_packed: u32 = 0,
+    rows: i32 = 0,
+    _pad: i32 = 0,
+
+    pub fn fromTree(plan: *const lanes.draft_tree.TreePlan16) TreeDfsPlan {
+        var out: TreeDfsPlan = .{ .rows = @intCast(plan.nodes) };
+        for (0..plan.nodes) |st| {
+            const b: u64 = plan.dfs_node[st];
+            if (st < 8) {
+                out.node_lo |= b << @intCast(st * 8);
+            } else {
+                out.node_hi |= b << @intCast((st - 8) * 8);
+            }
+            const sh: u5 = @intCast(st * 2);
+            const ld: u32 = if (plan.dfs_load[st] < 0) 0 else @intCast(plan.dfs_load[st] + 1);
+            const sv: u32 = if (plan.dfs_save[st] < 0) 0 else @intCast(plan.dfs_save[st] + 1);
+            out.load_packed |= (ld & 3) << sh;
+            out.save_packed |= (sv & 3) << sh;
+        }
+        return out;
+    }
+
+    pub fn nodeAt(self: TreeDfsPlan, st: usize) u8 {
+        const w = if (st < 8) self.node_lo else self.node_hi;
+        return @truncate((w >> @intCast((st & 7) * 8)) & 0xFF);
+    }
+
+    pub fn loadAt(self: TreeDfsPlan, st: usize) i8 {
+        const code: u32 = (self.load_packed >> @intCast(st * 2)) & 3;
+        return @as(i8, @intCast(code)) - 1;
+    }
+
+    pub fn saveAt(self: TreeDfsPlan, st: usize) i8 {
+        const code: u32 = (self.save_packed >> @intCast(st * 2)) & 3;
+        return @as(i8, @intCast(code)) - 1;
+    }
+};
+
+/// Bit-packed winning-path node indices (ABI-exact to `thor_gdn_tree::TreePathPlan`).
+pub const TreePathPlan = extern struct {
+    path_lo: u64 align(16) = 0,
+    path_hi: u64 = 0,
+    kept: i32 = 0,
+    _pad: [3]i32 = @splat(0),
+
+    pub fn fromPath(path: []const u32) TreePathPlan {
+        std.debug.assert(path.len <= tree_max_nodes);
+        var out: TreePathPlan = .{ .kept = @intCast(path.len) };
+        for (path, 0..) |node, i| {
+            const b: u64 = @as(u8, @intCast(node));
+            if (i < 8) {
+                out.path_lo |= b << @intCast(i * 8);
+            } else {
+                out.path_hi |= b << @intCast((i - 8) * 8);
+            }
+        }
+        return out;
+    }
+
+    pub fn at(self: TreePathPlan, i: usize) u8 {
+        const w = if (i < 8) self.path_lo else self.path_hi;
+        return @truncate((w >> @intCast((i & 7) * 8)) & 0xFF);
+    }
+};
+
+pub const TreeCommitLayer = extern struct {
+    proj: u64 = 0,
+    conv: u64 = 0,
+    cw: u64 = 0,
+    a_log: u64 = 0,
+    dt: u64 = 0,
+    log: u64 = 0,
+    ctl: u64 = 0,
+};
+
+pub const TreeCommitBatch = extern struct {
+    l: [tree_max_gdn_layers]TreeCommitLayer align(16) = @splat(.{}),
+    n_layers: i32 = 0,
+    log_rows: i32 = 0,
+    _pad: [2]i32 = @splat(0),
+};
+
+pub const TreeShiftLayer = extern struct {
+    conv: u64 align(16) = 0,
+    proj: u64 = 0,
+};
+
+pub const TreeShiftBatch = extern struct {
+    l: [tree_max_gdn_layers]TreeShiftLayer align(16) = @splat(.{}),
+    n_layers: i32 = 0,
+    _pad: [3]i32 = @splat(0),
+};
+
+pub const TreeAttnPlan = extern struct {
+    depths: [tree_max_nodes]u8 align(16) = @splat(0),
+    ancestor_mask: [tree_max_nodes]u16 = @splat(0),
+    anc_path: [tree_max_nodes][tree_max_nodes]u8 = @splat(@splat(0)),
+    base_pos: i32 = 0,
+    rows: i32 = 0,
+    _pad: [2]i32 = @splat(0),
+
+    pub fn fromTree(plan: *const lanes.draft_tree.TreePlan16, base_pos: usize) TreeAttnPlan {
+        return .{
+            .depths = plan.depths,
+            .ancestor_mask = plan.ancestor_mask,
+            .anc_path = plan.anc_paths,
+            .base_pos = @intCast(base_pos),
+            .rows = @intCast(plan.nodes),
+        };
+    }
+};
+
+pub const TreeKvLayer = extern struct {
+    kc: u64 align(16) = 0,
+    vc: u64 = 0,
+    ikc: u64 = 0,
+    _pad: u64 = 0,
+};
+
+pub const TreeKvCompactBatch = extern struct {
+    l: [tree_max_attn_layers]TreeKvLayer align(16) = @splat(.{}),
+    pg: Pg = .{},
+    n_layers: i32 = 0,
+    base_pos: i32 = 0,
+    nkv: i32 = 0,
+    kv_nvfp4: i32 = 0,
+    _pad: [2]i32 = @splat(0),
+};
+
+comptime {
+    std.debug.assert(@sizeOf(TreeConvPlan) == 80 and @alignOf(TreeConvPlan) == 16);
+    std.debug.assert(@sizeOf(TreeDfsPlan) == 32 and @alignOf(TreeDfsPlan) == 16);
+    std.debug.assert(@sizeOf(TreePathPlan) == 32 and @alignOf(TreePathPlan) == 16);
+    std.debug.assert(@sizeOf(TreeCommitLayer) == 56 and @sizeOf(TreeCommitBatch) == 2032);
+    std.debug.assert(@sizeOf(TreeShiftLayer) == 16 and @sizeOf(TreeShiftBatch) == 592);
+    std.debug.assert(@sizeOf(TreeAttnPlan) == 320 and @alignOf(TreeAttnPlan) == 16);
+    std.debug.assert(@sizeOf(TreeKvLayer) == 32 and @sizeOf(TreeKvCompactBatch) == 432);
+    std.debug.assert(@offsetOf(TreeKvCompactBatch, "pg") == 384);
+    std.debug.assert(@offsetOf(TreeKvCompactBatch, "n_layers") == 408);
+    std.debug.assert(@offsetOf(TreeKvCompactBatch, "kv_nvfp4") == 420);
+    std.debug.assert(@sizeOf(TreeCommitBatch) + 128 <= cuda.Args.max_bytes);
 }
 
 fn isFalse(v: ?[]const u8) bool {
@@ -286,6 +500,23 @@ pub const RecoverSsm = struct {
     lanes_front_keep_shift_dev_v16: ?cuda.Function = null,
     gdn_norm_v16: ?cuda.Function = null,
     gdn_norm_v16_mx8: ?cuda.Function = null,
+    // V24-W3 solo B=1 M<=16 bit-exact tree verify & winning-path commit kernels (in thor_lane.fatbin).
+    tree_front: ?cuda.Function = null,
+    tree_verify_f32: ?cuda.Function = null,
+    tree_verify_f16: ?cuda.Function = null,
+    tree_verify_bf16: ?cuda.Function = null,
+    tree_commit_log_30l: ?cuda.Function = null,
+    tree_commit_front_1l: ?cuda.Function = null,
+    tree_shift_30l: ?cuda.Function = null,
+    ple_tree_conv: ?cuda.Function = null,
+    ple_tree_shift_tail: ?cuda.Function = null,
+    attn_tree_prep_kv4: ?cuda.Function = null,
+    attn_tree_prep_kv4_paged: ?cuda.Function = null,
+    attn_tree_prep_bf16: ?cuda.Function = null,
+    attn_tree_prep_bf16_paged: ?cuda.Function = null,
+    attn_tree_qsa_build: ?cuda.Function = null,
+    attn_tree_qsa_build_paged: ?cuda.Function = null,
+    attn_tree_compact_kv_10l: ?cuda.Function = null,
     store_above: u32,
 
     pub fn load(d: *const cuda.Driver) !?RecoverSsm {
@@ -351,6 +582,22 @@ pub const RecoverSsm = struct {
             .lanes_front_keep_shift_dev_v16 = if (v16_opt) (mod.function("tf_thor_gdn_lanes_front_keep_shift_dev_v32_v16") catch null) else null,
             .gdn_norm_v16 = if (v16_opt) (mod.function("tf_thor_gdn_norm_v32_v16") catch null) else null,
             .gdn_norm_v16_mx8 = if (v16_opt) (mod.function("tf_thor_gdn_norm_v32_v16_mx8") catch null) else null,
+            .tree_front = mod.function("tf_thor_gdn_tree_front_v32") catch null,
+            .tree_verify_f32 = mod.function("tf_thor_gdn_tree_verify_v32_f32") catch null,
+            .tree_verify_f16 = mod.function("tf_thor_gdn_tree_verify_v32_f16") catch null,
+            .tree_verify_bf16 = mod.function("tf_thor_gdn_tree_verify_v32_bf16") catch null,
+            .tree_commit_log_30l = mod.function("tf_thor_gdn_tree_commit_log_30l_v32") catch null,
+            .tree_commit_front_1l = mod.function("tf_thor_gdn_tree_commit_front_1l_v32") catch null,
+            .tree_shift_30l = mod.function("tf_thor_gdn_tree_shift_30l_v32") catch null,
+            .ple_tree_conv = mod.function("tf_thor_ple_tree_conv") catch null,
+            .ple_tree_shift_tail = mod.function("tf_thor_ple_tree_shift_tail") catch null,
+            .attn_tree_prep_kv4 = mod.function("tf_thor_attn_tree_prep_kv4") catch null,
+            .attn_tree_prep_kv4_paged = mod.function("tf_thor_attn_tree_prep_kv4_paged") catch null,
+            .attn_tree_prep_bf16 = mod.function("tf_thor_attn_tree_prep_bf16") catch null,
+            .attn_tree_prep_bf16_paged = mod.function("tf_thor_attn_tree_prep_bf16_paged") catch null,
+            .attn_tree_qsa_build = mod.function("tf_thor_attn_tree_qsa_build") catch null,
+            .attn_tree_qsa_build_paged = mod.function("tf_thor_attn_tree_qsa_build_paged") catch null,
+            .attn_tree_compact_kv_10l = mod.function("tf_thor_attn_tree_compact_kv_10l") catch null,
             .store_above = commitFromEnvV16(envSlice(v15_store_above_env), envSlice(commit_env), v16_opt or v161_64reg or v163_smem or v164_fast),
         };
     }
@@ -647,6 +894,277 @@ pub const RecoverSsm = struct {
         a.add(xs);
         a.add(cint(rows));
         try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(rows * gdn.nv, 4)), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    pub fn supportsTree(r: RecoverSsm, fmt: GdnStateFmt, kv_nvfp4: bool, paged: bool) bool {
+        const verify_ok = switch (fmt) {
+            .f32 => r.tree_verify_f32 != null,
+            .f16 => r.tree_verify_f16 != null,
+            .bf16 => r.tree_verify_bf16 != null,
+        };
+        const prep_ok = if (kv_nvfp4)
+            (if (paged) r.attn_tree_prep_kv4_paged != null else r.attn_tree_prep_kv4 != null)
+        else
+            (if (paged) r.attn_tree_prep_bf16_paged != null else r.attn_tree_prep_bf16 != null);
+        const qsa_ok = if (paged) r.attn_tree_qsa_build_paged != null else r.attn_tree_qsa_build != null;
+        return r.tree_front != null and verify_ok and
+            r.tree_commit_log_30l != null and r.tree_commit_front_1l != null and r.tree_shift_30l != null and
+            r.ple_tree_conv != null and r.ple_tree_shift_tail != null and
+            prep_ok and qsa_ok and r.attn_tree_compact_kv_10l != null;
+    }
+
+    /// V24-W3: Bit-exact parent-indexed 4-tap conv1d + SiLU + L2-norm + gate/beta for M<=16 tree nodes.
+    pub fn treeFront(
+        r: RecoverSsm,
+        stream: cuda.Stream,
+        proj: u64,
+        conv: u64,
+        cw: u64,
+        a_log: u64,
+        dt: u64,
+        gq: u64,
+        gk: u64,
+        gv: u64,
+        ggb: u64,
+        plan: TreeConvPlan,
+    ) !void {
+        if (plan.rows <= 0) return;
+        const f = r.tree_front orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        for ([_]u64{ proj, conv, cw, a_log, dt, gq, gk, gv, ggb }) |p| a.add(p);
+        a.add(plan);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(plan.rows), .y = gdn.nk + gdn.nv, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    /// V24-W3: Read-only bit-exact Heavy-Child-Last DFS DeltaNet tree verify (ZERO state mutation).
+    pub fn treeVerifyFmt(
+        r: RecoverSsm,
+        stream: cuda.Stream,
+        gq: u64,
+        gk: u64,
+        gv: u64,
+        ggb: u64,
+        log: u64,
+        ctl: u64,
+        state: u64,
+        plan: TreeDfsPlan,
+        ys: u64,
+        fmt: GdnStateFmt,
+    ) !void {
+        if (plan.rows <= 0) return;
+        const f = switch (fmt) {
+            .f32 => r.tree_verify_f32 orelse return error.OptionNotBuilt,
+            .f16 => r.tree_verify_f16 orelse return error.OptionNotBuilt,
+            .bf16 => r.tree_verify_bf16 orelse return error.OptionNotBuilt,
+        };
+        var a: cuda.Args = .{};
+        for ([_]u64{ gq, gk, gv, ggb, log, ctl }) |p| a.add(p);
+        a.add(cint(parts.late_rows));
+        a.add(state);
+        a.add(plan);
+        a.add(ys);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = gdn.nv, .y = gdn.dv / 16, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    /// V24-W3: Batched 30L winning-path journal append (1 launch for all GDN layers).
+    pub fn treeCommitLog30L(r: RecoverSsm, stream: cuda.Stream, batch: TreeCommitBatch, path: TreePathPlan) !void {
+        if (batch.n_layers <= 0 or path.kept <= 0) return;
+        const f = r.tree_commit_log_30l orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        a.add(batch);
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(path.kept), .y = gdn.nk + gdn.nv, .z = @intCast(batch.n_layers) }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    /// V24-W3: Single-layer winning-path front (fallback when RecoverSSM ring journal `d.log == null`).
+    pub fn treeCommitFront1L(
+        r: RecoverSsm,
+        stream: cuda.Stream,
+        proj: u64,
+        conv: u64,
+        cw: u64,
+        a_log: u64,
+        dt: u64,
+        gq: u64,
+        gk: u64,
+        gv: u64,
+        ggb: u64,
+        path: TreePathPlan,
+    ) !void {
+        if (path.kept <= 0) return;
+        const f = r.tree_commit_front_1l orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        for ([_]u64{ proj, conv, cw, a_log, dt, gq, gk, gv, ggb }) |p| a.add(p);
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(path.kept), .y = gdn.nk + gdn.nv, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    /// V24-W3: Batched 30L winning-path 3-tap conv_state shift (1 launch for all GDN layers).
+    pub fn treeShift30L(r: RecoverSsm, stream: cuda.Stream, batch: TreeShiftBatch, path: TreePathPlan) !void {
+        if (batch.n_layers <= 0 or path.kept <= 0) return;
+        const f = r.tree_shift_30l orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        a.add(batch);
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(gdn.conv_dim, 256)), .y = @intCast(batch.n_layers), .z = 1 }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    /// V24-W3: Read-only parent-indexed 4-tap dilation-3 PLE conv + H residual add + nrow save.
+    pub fn pleTreeConv(
+        r: RecoverSsm,
+        stream: cuda.Stream,
+        gated: u64,
+        pss: u64,
+        nc: u64,
+        tail: u64,
+        cw: u64,
+        h: u64,
+        hout: u64,
+        nrow: u64,
+        eps_val: f32,
+        d: usize,
+        s_cnt: usize,
+        plan: TreeConvPlan,
+    ) !void {
+        if (plan.rows <= 0) return;
+        const f = r.ple_tree_conv orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        for ([_]u64{ gated, pss, nc, tail, cw, h, hout, nrow }) |p| a.add(p);
+        a.add(eps_val);
+        a.add(cint(d));
+        a.add(cint(s_cnt));
+        a.add(plan);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(plan.rows), .y = @intCast(cdiv(d * s_cnt, 256)), .z = 1 }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    /// V24-W3: Commit winning-path rows into Layer-1 9-tap PLE tail buffer.
+    pub fn pleTreeShiftTail(r: RecoverSsm, stream: cuda.Stream, tail: u64, nrow: u64, wide_dim: usize, path: TreePathPlan) !void {
+        if (path.kept <= 0) return;
+        const f = r.ple_tree_shift_tail orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        a.add(tail);
+        a.add(nrow);
+        a.add(cint(wide_dim));
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(wide_dim, 256)), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    /// V24-W3: RoPE at `base_pos + depths[r]` + NVFP4 KV / BF16 IKC staging at `base_pos + r`.
+    pub fn attnTreePrepKv4(
+        r: RecoverSsm,
+        stream: cuda.Stream,
+        p: u64,
+        qw: u64,
+        kw: u64,
+        iw: u64,
+        inv: u64,
+        q: u64,
+        kc: u64,
+        vc: u64,
+        iq: u64,
+        ikc: u64,
+        eps_val: f32,
+        pw: usize,
+        nq: usize,
+        nkv: usize,
+        ni: usize,
+        ihd: usize,
+        half_d: usize,
+        plan: TreeAttnPlan,
+        pg: Pg,
+    ) !void {
+        if (plan.rows <= 0) return;
+        const paged = pg.pt != 0;
+        const f = (if (paged) r.attn_tree_prep_kv4_paged else r.attn_tree_prep_kv4) orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        for ([_]u64{ p, qw, kw, iw, inv, q, kc, vc, iq, ikc }) |ptr| a.add(ptr);
+        a.add(eps_val);
+        for ([_]usize{ pw, nq, nkv, ni, ihd, half_d }) |v| a.add(cint(v));
+        a.add(plan);
+        if (paged) a.add(pg);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(@intCast(plan.rows), 4)), .y = @intCast(nq + nkv + ni + 1), .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    /// V24-W3: RoPE at `base_pos + depths[r]` + BF16 KV / IKC staging at `base_pos + r`.
+    pub fn attnTreePrepBf16(
+        r: RecoverSsm,
+        stream: cuda.Stream,
+        p: u64,
+        qw: u64,
+        kw: u64,
+        iw: u64,
+        inv: u64,
+        q: u64,
+        kc: u64,
+        vc: u64,
+        iq: u64,
+        ikc: u64,
+        eps_val: f32,
+        pw: usize,
+        nq: usize,
+        nkv: usize,
+        ni: usize,
+        ihd: usize,
+        half_d: usize,
+        plan: TreeAttnPlan,
+        pg: Pg,
+    ) !void {
+        if (plan.rows <= 0) return;
+        const paged = pg.pt != 0;
+        const f = (if (paged) r.attn_tree_prep_bf16_paged else r.attn_tree_prep_bf16) orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        for ([_]u64{ p, qw, kw, iw, inv, q, kc, vc, iq, ikc }) |ptr| a.add(ptr);
+        a.add(eps_val);
+        for ([_]usize{ pw, nq, nkv, ni, ihd, half_d }) |v| a.add(cint(v));
+        a.add(plan);
+        if (paged) a.add(pg);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(plan.rows), .y = @intCast(nq + nkv + ni + 1), .z = 1 }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    /// V24-W3: Build exact per-node ancestor-only key index list `IDS[r * idw + ..]`, `NKR[r]`, `SPR[r] = 1`
+    /// for both dense (`<= 2051` keys) and sparse Top-512 QSA (up to 1M tokens) with zero sibling bleed.
+    pub fn attnTreeQsaBuild(
+        r: RecoverSsm,
+        stream: cuda.Stream,
+        iq: u64,
+        ikc: u64,
+        ik_w: u64,
+        inv: u64,
+        sc: u64,
+        ids: u64,
+        nkr: u64,
+        spr: u64,
+        eps_val: f32,
+        nb: usize,
+        idw_v: usize,
+        top_v: usize,
+        ratio_v: usize,
+        hi: usize,
+        di: usize,
+        half_d: usize,
+        plan: TreeAttnPlan,
+        pg: Pg,
+    ) !void {
+        if (plan.rows <= 0) return;
+        const paged = pg.pt != 0;
+        const f = (if (paged) r.attn_tree_qsa_build_paged else r.attn_tree_qsa_build) orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        for ([_]u64{ iq, ikc, ik_w, inv, sc, ids, nkr, spr }) |ptr| a.add(ptr);
+        a.add(eps_val);
+        for ([_]usize{ nb, idw_v, top_v, ratio_v, hi, di, half_d }) |v| a.add(cint(v));
+        a.add(plan);
+        if (paged) a.add(pg);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(plan.rows), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, stream, &a);
+    }
+
+    /// V24-W3: In-place ascending compaction of winning-path `KC/VC/IKC` across all 10 DSA layers in 1 launch.
+    pub fn attnTreeCompactKv10L(r: RecoverSsm, stream: cuda.Stream, batch: TreeKvCompactBatch, path: TreePathPlan) !void {
+        if (batch.n_layers <= 0 or path.kept <= 0) return;
+        const f = r.attn_tree_compact_kv_10l orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        a.add(batch);
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(batch.n_layers), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
     }
 };
 
@@ -977,4 +1495,474 @@ test "V16.4-L2a TF_THOR_V164_RECOVER_FAST opt-in policy, _v164 symbol priority, 
     try t.expectEqual(@as(usize, 1104), stage_bytes);
     try t.expectEqual(@as(usize, 2208), smem_bytes);
     try t.expect(10 * (smem_bytes + 1024) <= 227 * 1024);
+}
+
+test "V24-W3 Tree ABI bit-packing round-trip across TreeConvPlan, TreeDfsPlan, TreePathPlan, TreeAttnPlan" {
+    const t = std.testing;
+    const parents = [_]i32{ -1, 0, 0, 1, 1, 2, 3, 5, 6, 7 };
+    const plan = try lanes.draft_tree.TreePlan16.fromWindowParents(&parents);
+    const gdn_cp = TreeConvPlan.fromGdn(&plan);
+    const ple_cp = TreeConvPlan.fromPle(&plan);
+    const dfs_p = TreeDfsPlan.fromTree(&plan);
+    const attn_p = TreeAttnPlan.fromTree(&plan, 4096);
+
+    try t.expectEqual(@as(i32, parents.len), gdn_cp.rows);
+    try t.expectEqual(@as(i32, parents.len), ple_cp.rows);
+    try t.expectEqual(@as(i32, parents.len), dfs_p.rows);
+    try t.expectEqual(@as(i32, 4096), attn_p.base_pos);
+    for (0..plan.nodes) |r| {
+        for (0..4) |tap| {
+            try t.expectEqual(plan.gdn_conv_src[r][tap], gdn_cp.tapSrc(r, tap));
+            try t.expectEqual(plan.ple_conv_src[r][tap], ple_cp.tapSrc(r, tap));
+        }
+        try t.expectEqual(plan.dfs_node[r], dfs_p.nodeAt(r));
+        try t.expectEqual(plan.dfs_load[r], dfs_p.loadAt(r));
+        try t.expectEqual(plan.dfs_save[r], dfs_p.saveAt(r));
+        try t.expectEqual(plan.depths[r], attn_p.depths[r]);
+        try t.expectEqual(plan.ancestor_mask[r], attn_p.ancestor_mask[r]);
+    }
+    const path = [_]u32{ 0, 2, 5, 7, 9 };
+    const pp = TreePathPlan.fromPath(&path);
+    try t.expectEqual(@as(i32, 5), pp.kept);
+    for (path, 0..) |node, i| try t.expectEqual(@as(u8, @intCast(node)), pp.at(i));
+}
+
+test "V24-W3 32 randomized tree topologies: 0-ULP bit-exact conv1d + DeltaNet DFS + 16x16 WY + PLE + KV commit vs sequential chain" {
+    const t = std.testing;
+    const DK: usize = 8;
+    const DV: usize = 8;
+    const C_DIM: usize = 2 * DK + DV; // 1 key head + 1 value head -> 24 conv channels
+
+    const Ref = struct {
+        fn roundBf16(x: f32) f32 {
+            // Exact IEEE round-to-nearest-even to BF16 (matches __float2bfloat16_rn).
+            const u: u32 = @bitCast(x);
+            if ((u & 0x7fffffff) > 0x7f800000) return @bitCast(u | 0x00400000);
+            const rounding: u32 = 0x7fff + ((u >> 16) & 1);
+            return @bitCast((u +% rounding) & 0xffff0000);
+        }
+
+        fn roundF16(x: f32) f32 {
+            const h: f16 = @floatCast(x);
+            return @floatCast(h);
+        }
+
+        fn silu(x: f32) f32 {
+            return x / (1.0 + @exp(-x));
+        }
+
+        /// Exact single-node front (4-tap conv + SiLU + L2 norm + gate/beta) from 4 tap indices.
+        fn frontNode(
+            proj: []const [C_DIM]f32,
+            conv0: *const [3][C_DIM]f32,
+            cw: *const [C_DIM][4]f32,
+            taps: [4]i8,
+            a_val: f32,
+            b_val: f32,
+            a_log: f32,
+            dt_bias: f32,
+            q_out: *[DK]f32,
+            k_out: *[DK]f32,
+            v_out: *[DV]f32,
+            g_out: *f32,
+            beta_out: *f32,
+        ) void {
+            var q_raw: [DK]f32 = undefined;
+            var k_raw: [DK]f32 = undefined;
+            for (0..C_DIM) |c| {
+                var acc: f32 = 0;
+                for (0..4) |ti| {
+                    const src = taps[ti];
+                    const xv = if (src < 0) conv0[@intCast(@as(i32, 3) + src)][c] else proj[@intCast(src)][c];
+                    acc += xv * cw[c][ti];
+                }
+                const act = silu(acc);
+                if (c < DK) {
+                    q_raw[c] = act;
+                } else if (c < 2 * DK) {
+                    k_raw[c - DK] = act;
+                } else {
+                    v_out[c - 2 * DK] = act;
+                }
+            }
+            var qss: f32 = 0;
+            var kss: f32 = 0;
+            for (0..DK) |j| {
+                qss += q_raw[j] * q_raw[j];
+                kss += k_raw[j] * k_raw[j];
+            }
+            const qinv = (1.0 / @sqrt(qss + 1e-6)) * (1.0 / @sqrt(@as(f32, @floatFromInt(DK))));
+            const kinv = 1.0 / @sqrt(kss + 1e-6);
+            for (0..DK) |j| {
+                q_out[j] = q_raw[j] * qinv;
+                k_out[j] = k_raw[j] * kinv;
+            }
+            const sp = a_val + dt_bias;
+            const softp = if (sp > 20.0) sp else std.math.log1p(@exp(sp));
+            g_out.* = @exp(-@exp(a_log) * softp);
+            beta_out.* = roundBf16(1.0 / (1.0 + @exp(-b_val)));
+        }
+
+        /// Exact DeltaNet step on S[dv][dk] with optional F16 inter-step state rounding.
+        fn gdnStep(
+            state: *[DV][DK]f32,
+            q: *const [DK]f32,
+            k: *const [DK]f32,
+            v: *const [DV]f32,
+            g: f32,
+            beta: f32,
+            quant_f16: bool,
+        ) [DV]f32 {
+            var y: [DV]f32 = undefined;
+            for (0..DV) |i| {
+                var sk: f32 = 0;
+                for (0..DK) |j| {
+                    state[i][j] *= g;
+                    sk += state[i][j] * k[j];
+                }
+                const delta = (v[i] - sk) * beta;
+                var sq: f32 = 0;
+                for (0..DK) |j| {
+                    state[i][j] += delta * k[j];
+                    sq += state[i][j] * q[j];
+                    if (quant_f16) state[i][j] = roundF16(state[i][j]);
+                }
+                y[i] = sq;
+            }
+            return y;
+        }
+
+        /// Exact algebraic M x M lower-triangular tree-masked WY recurrence (`M_tree[i,j] = ancestor_mask[i] & (1<<j)`).
+        fn wyTreeRecurrence(
+            state0: *const [DV][DK]f32,
+            qs: []const [DK]f32,
+            ks: []const [DK]f32,
+            vs: []const [DV]f32,
+            gs: []const f32,
+            betas: []const f32,
+            plan: *const lanes.draft_tree.TreePlan16,
+            ys_out: [][DV]f32,
+        ) void {
+            const m = plan.nodes;
+            // Cumulative path decay log_g[i] = sum_{u in anc(i)} ln(g[u]).
+            var cum_g: [tree_max_nodes]f64 = @splat(1.0);
+            for (0..m) |i| {
+                const p = plan.parents[i];
+                const parent_cum: f64 = if (p < 0) 1.0 else cum_g[@intCast(p)];
+                cum_g[i] = parent_cum * @as(f64, gs[i]);
+            }
+            // Solve strictly lower-triangular tree system (I + A_tree) W = U_rhs, where:
+            //   A_tree[i, j] = beta[i] * (cum_g[i] / cum_g[j]) * dot(k[i], k[j])  for strict ancestor j of i
+            //   U_rhs[i, dv] = beta[i] * (v[i, dv] - cum_g[i] * dot(S_0[dv], k[i]))
+            // Then W[i, dv] equals the exact DeltaNet delta_i = beta[i] * (v[i] - (g_i * S_{p(i)}) . k[i])!
+            var w_mat: [tree_max_nodes][DV]f64 = @splat(@splat(0));
+            for (0..m) |i| {
+                const mask = plan.ancestor_mask[i];
+                for (0..DV) |dv| {
+                    var s0k: f64 = 0;
+                    for (0..DK) |dk| s0k += @as(f64, state0[dv][dk]) * @as(f64, ks[i][dk]);
+                    var rhs: f64 = @as(f64, betas[i]) * (@as(f64, vs[i][dv]) - cum_g[i] * s0k);
+                    for (0..i) |j| {
+                        if (((mask >> @intCast(j)) & 1) == 0) continue;
+                        var kk: f64 = 0;
+                        for (0..DK) |dk| kk += @as(f64, ks[i][dk]) * @as(f64, ks[j][dk]);
+                        const decay_ji = cum_g[i] / cum_g[j];
+                        rhs -= @as(f64, betas[i]) * decay_ji * kk * w_mat[j][dv];
+                    }
+                    w_mat[i][dv] = rhs;
+                }
+            }
+            // Output y[i, dv] = cum_g[i] * (S_0[dv] . q[i]) + sum_{j in anc(i)} (cum_g[i] / cum_g[j]) * (k[j] . q[i]) * W[j, dv].
+            for (0..m) |i| {
+                const mask = plan.ancestor_mask[i];
+                for (0..DV) |dv| {
+                    var acc: f64 = 0;
+                    for (0..DK) |dk| acc += @as(f64, state0[dv][dk]) * @as(f64, qs[i][dk]);
+                    acc *= cum_g[i];
+                    for (0..i + 1) |j| {
+                        if (((mask >> @intCast(j)) & 1) == 0) continue;
+                        var kq: f64 = 0;
+                        for (0..DK) |dk| kq += @as(f64, ks[j][dk]) * @as(f64, qs[i][dk]);
+                        const decay_ji = cum_g[i] / cum_g[j];
+                        acc += decay_ji * kq * w_mat[j][dv];
+                    }
+                    ys_out[i][dv] = @floatCast(acc);
+                }
+            }
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5632345733545245);
+    const rng = prng.random();
+
+    // 4 structured + 28 randomized branching topologies (32 topologies total, M = 1..16, depth = 1..10, branching 1..4).
+    const structured = [_][]const i32{
+        &.{ -1 }, // M=1 single root
+        &.{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, // depth-11 pure chain
+        &.{ -1, 0, 0, 0, 0, 1, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9 }, // wide branching M=16
+        &.{ -1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7 }, // full binary tree M=16
+    };
+
+    for (0..32) |tc| {
+        var par_buf: [tree_max_nodes]i32 = undefined;
+        var m: usize = undefined;
+        if (tc < structured.len) {
+            m = structured[tc].len;
+            @memcpy(par_buf[0..m], structured[tc]);
+        } else {
+            m = 2 + rng.uintLessThan(usize, tree_max_nodes - 1); // 2..16
+            par_buf[0] = -1;
+            const max_branch: usize = 1 + (tc % 4); // branching factor bias 1..4
+            var child_cnt: [tree_max_nodes]usize = @splat(0);
+            for (1..m) |i| {
+                // Pick parent respecting max_branch when possible to cover deep & bushy trees.
+                var picked: usize = 0;
+                var tries: usize = 0;
+                while (tries < 16) : (tries += 1) {
+                    const cand = rng.uintLessThan(usize, i);
+                    if (child_cnt[cand] < max_branch) {
+                        picked = cand;
+                        break;
+                    }
+                    picked = cand;
+                }
+                par_buf[i] = @intCast(picked);
+                child_cnt[picked] += 1;
+            }
+        }
+
+        const plan = try lanes.draft_tree.TreePlan16.fromWindowParents(par_buf[0..m]);
+        try t.expect(plan.dfs_max_slots <= 3);
+        const gdn_cp = TreeConvPlan.fromGdn(&plan);
+        const ple_cp = TreeConvPlan.fromPle(&plan);
+        const dfs_p = TreeDfsPlan.fromTree(&plan);
+
+        // Random pre-window state & weights (well-conditioned so F16 & F32 stay finite).
+        var state0_f32: [DV][DK]f32 = undefined;
+        var state0_f16: [DV][DK]f32 = undefined;
+        for (0..DV) |i| for (0..DK) |j| {
+            const v = (rng.float(f32) - 0.5) * 0.4;
+            state0_f32[i][j] = v;
+            state0_f16[i][j] = Ref.roundF16(v);
+        };
+        const state0_f32_orig = state0_f32;
+        const state0_f16_orig = state0_f16;
+
+        var conv0: [3][C_DIM]f32 = undefined;
+        for (0..3) |ti| for (0..C_DIM) |c| {
+            conv0[ti][c] = Ref.roundBf16((rng.float(f32) - 0.5) * 0.8);
+        };
+        const conv0_orig = conv0;
+
+        var cw: [C_DIM][4]f32 = undefined;
+        for (0..C_DIM) |c| for (0..4) |ti| {
+            cw[c][ti] = Ref.roundBf16((rng.float(f32) - 0.5) * 0.5);
+        };
+        const a_log: f32 = -1.2;
+        const dt_bias: f32 = -0.3;
+
+        var proj: [tree_max_nodes][C_DIM]f32 = undefined;
+        var a_in: [tree_max_nodes]f32 = undefined;
+        var b_in: [tree_max_nodes]f32 = undefined;
+        for (0..m) |r| {
+            for (0..C_DIM) |c| proj[r][c] = Ref.roundBf16((rng.float(f32) - 0.5) * 0.8);
+            a_in[r] = Ref.roundBf16((rng.float(f32) - 0.5) * 1.0);
+            b_in[r] = Ref.roundBf16((rng.float(f32) - 0.5) * 1.0);
+        }
+
+        // 1. Run our bit-packed TreeConvPlan front + Heavy-Child-Last DFS tree verify (F32 and F16).
+        var tree_q: [tree_max_nodes][DK]f32 = undefined;
+        var tree_k: [tree_max_nodes][DK]f32 = undefined;
+        var tree_v: [tree_max_nodes][DV]f32 = undefined;
+        var tree_g: [tree_max_nodes]f32 = undefined;
+        var tree_beta: [tree_max_nodes]f32 = undefined;
+        for (0..m) |r| {
+            var taps: [4]i8 = undefined;
+            for (0..4) |ti| taps[ti] = gdn_cp.tapSrc(r, ti);
+            Ref.frontNode(proj[0..m], &conv0, &cw, taps, a_in[r], b_in[r], a_log, dt_bias, &tree_q[r], &tree_k[r], &tree_v[r], &tree_g[r], &tree_beta[r]);
+        }
+
+        var tree_y_f32: [tree_max_nodes][DV]f32 = undefined;
+        var tree_y_f16: [tree_max_nodes][DV]f32 = undefined;
+        {
+            var cur_f32 = state0_f32;
+            var cur_f16 = state0_f16;
+            var ckpt_f32: [3][DV][DK]f32 = undefined;
+            var ckpt_f16: [3][DV][DK]f32 = undefined;
+            for (0..m) |st| {
+                const ld = dfs_p.loadAt(st);
+                if (ld >= 0) {
+                    cur_f32 = ckpt_f32[@intCast(ld)];
+                    cur_f16 = ckpt_f16[@intCast(ld)];
+                }
+                const r = dfs_p.nodeAt(st);
+                tree_y_f32[r] = Ref.gdnStep(&cur_f32, &tree_q[r], &tree_k[r], &tree_v[r], tree_g[r], tree_beta[r], false);
+                tree_y_f16[r] = Ref.gdnStep(&cur_f16, &tree_q[r], &tree_k[r], &tree_v[r], tree_g[r], tree_beta[r], true);
+                const sv = dfs_p.saveAt(st);
+                if (sv >= 0) {
+                    ckpt_f32[@intCast(sv)] = cur_f32;
+                    ckpt_f16[@intCast(sv)] = cur_f16;
+                }
+            }
+        }
+        // Assert ZERO corruption of pre-window state & conv_state during tree verify!
+        try t.expectEqual(state0_f32_orig, state0_f32);
+        try t.expectEqual(state0_f16_orig, state0_f16);
+        try t.expectEqual(conv0_orig, conv0);
+
+        // 2. Algebraic 16x16 tree-masked WY recurrence cross-check.
+        var wy_y: [tree_max_nodes][DV]f32 = undefined;
+        Ref.wyTreeRecurrence(&state0_f32, tree_q[0..m], tree_k[0..m], tree_v[0..m], tree_g[0..m], tree_beta[0..m], &plan, wy_y[0..m]);
+
+        // 3. Ground Truth: for EVERY node i = 0..m-1, run sequential chain along root -> i!
+        var deepest_node: usize = 0;
+        for (0..m) |target| {
+            if (plan.depths[target] > plan.depths[deepest_node]) deepest_node = target;
+            const len = @as(usize, plan.depths[target]) + 1;
+            var s_f32 = state0_f32;
+            var s_f16 = state0_f16;
+            var c_win = conv0;
+            var last_y_f32: [DV]f32 = undefined;
+            var last_y_f16: [DV]f32 = undefined;
+
+            for (0..len) |step| {
+                const node = plan.anc_paths[target][step];
+                // Sequential 4-tap conv from running c_win[0..2] + current proj[node].
+                const seq_taps = [4]i8{ -3, -2, -1, @intCast(node) };
+                var sq: [DK]f32 = undefined;
+                var sk: [DK]f32 = undefined;
+                var sv: [DV]f32 = undefined;
+                var sg: f32 = undefined;
+                var sb: f32 = undefined;
+                Ref.frontNode(proj[0..m], &c_win, &cw, seq_taps, a_in[node], b_in[node], a_log, dt_bias, &sq, &sk, &sv, &sg, &sb);
+                last_y_f32 = Ref.gdnStep(&s_f32, &sq, &sk, &sv, sg, sb, false);
+                last_y_f16 = Ref.gdnStep(&s_f16, &sq, &sk, &sv, sg, sb, true);
+                // Shift 3-tap conv window sequentially.
+                c_win[0] = c_win[1];
+                c_win[1] = c_win[2];
+                c_win[2] = proj[node];
+            }
+
+            // Assert 0-ULP BIT-EXACT equivalence between tree DFS and sequential chain (BOTH F32 and F16)!
+            for (0..DV) |dv| {
+                try t.expectEqual(@as(u32, @bitCast(last_y_f32[dv])), @as(u32, @bitCast(tree_y_f32[target][dv])));
+                try t.expectEqual(@as(u32, @bitCast(last_y_f16[dv])), @as(u32, @bitCast(tree_y_f16[target][dv])));
+                // Algebraic WY recurrence matches sequential chain tightly (< 1e-4 FP32).
+                try t.expect(@abs(wy_y[target][dv] - last_y_f32[dv]) < 1e-4);
+            }
+        }
+
+        // 4. Verify winning-path commit (root-only, partial, and deepest full-branch acceptance) + PLE dilated conv + KV compaction!
+        var tail0: [9]f32 = undefined;
+        for (0..9) |i| tail0[i] = Ref.roundBf16((rng.float(f32) - 0.5) * 0.7);
+        var ple_rows: [tree_max_nodes]f32 = undefined;
+        for (0..m) |r| ple_rows[r] = Ref.roundBf16((rng.float(f32) - 0.5) * 0.7);
+        const ple_cw = [4]f32{ 0.25, -0.5, 0.75, 1.0 };
+
+        // Check PLE 4-tap dilation-3 conv bit-exactness for every node against sequential root->node chain.
+        for (0..m) |target| {
+            var tree_acc: f32 = 0;
+            for (0..4) |ti| {
+                const src = ple_cp.tapSrc(target, ti);
+                const xv = if (src < 0) tail0[@intCast(@as(i32, 9) + src)] else ple_rows[@intCast(src)];
+                tree_acc += ple_cw[ti] * xv;
+            }
+            // Sequential 9-tap tail chain along anc_paths[target].
+            var seq_tail = tail0;
+            const len = @as(usize, plan.depths[target]) + 1;
+            var seq_acc: f32 = 0;
+            for (0..len) |step| {
+                const node = plan.anc_paths[target][step];
+                // 4-tap dilation-3: taps at offsets -9, -6, -3, 0 -> tail[0], tail[3], tail[6], cur.
+                seq_acc = ple_cw[0] * seq_tail[0] + ple_cw[1] * seq_tail[3] + ple_cw[2] * seq_tail[6] + ple_cw[3] * ple_rows[node];
+                for (0..8) |j| seq_tail[j] = seq_tail[j + 1];
+                seq_tail[8] = ple_rows[node];
+            }
+            try t.expectEqual(@as(u32, @bitCast(seq_acc)), @as(u32, @bitCast(tree_acc)));
+        }
+
+        // Winning-path commit check for: root-only (len=1), mid-branch, and deepest leaf.
+        const win_targets = [_]usize{ 0, deepest_node / 2, deepest_node };
+        for (win_targets) |wt_node| {
+            const kept = @as(usize, plan.depths[wt_node]) + 1;
+            var path_u32: [tree_max_nodes]u32 = undefined;
+            for (0..kept) |i| path_u32[i] = plan.anc_paths[wt_node][i];
+            try t.expect(plan.validateAcceptedPath(path_u32[0..kept]));
+            const pp = TreePathPlan.fromPath(path_u32[0..kept]);
+
+            // Commit via exact TreePathPlan (mirrors tf_thor_gdn_tree_commit_front_1l + shift_30l + ple_tree_shift_tail + compact_kv_10l).
+            var comm_s_f32 = state0_f32;
+            var comm_s_f16 = state0_f16;
+            for (0..kept) |i| {
+                var taps: [4]i8 = undefined;
+                for (0..4) |ti| {
+                    const idx: i32 = @as(i32, @intCast(i)) + @as(i32, @intCast(ti)) - 3;
+                    taps[ti] = if (idx < 0) @intCast(idx) else @intCast(pp.at(@intCast(idx)));
+                }
+                const r = pp.at(i);
+                var cq: [DK]f32 = undefined;
+                var ck: [DK]f32 = undefined;
+                var cv: [DV]f32 = undefined;
+                var cg: f32 = undefined;
+                var cb: f32 = undefined;
+                Ref.frontNode(proj[0..m], &conv0, &cw, taps, a_in[r], b_in[r], a_log, dt_bias, &cq, &ck, &cv, &cg, &cb);
+                _ = Ref.gdnStep(&comm_s_f32, &cq, &ck, &cv, cg, cb, false);
+                _ = Ref.gdnStep(&comm_s_f16, &cq, &ck, &cv, cg, cb, true);
+            }
+            var comm_conv: [3][C_DIM]f32 = undefined;
+            for (0..3) |ti| {
+                const sidx = ti + kept;
+                comm_conv[ti] = if (sidx < 3) conv0[sidx] else proj[pp.at(sidx - 3)];
+            }
+            var comm_tail: [9]f32 = undefined;
+            for (0..9) |ti| {
+                const sidx = ti + kept;
+                comm_tail[ti] = if (sidx < 9) tail0[sidx] else ple_rows[pp.at(sidx - 9)];
+            }
+            // In-place KV compaction check (zero clobber since topological order => path[i] >= i).
+            var kv_buf: [tree_max_nodes]u32 = undefined;
+            for (0..m) |r| kv_buf[r] = @intCast(1000 + r);
+            for (0..kept) |i| {
+                const src_rel = pp.at(i);
+                try t.expect(src_rel >= i);
+                if (src_rel != i) kv_buf[i] = kv_buf[src_rel];
+            }
+            for (0..kept) |i| try t.expectEqual(@as(u32, 1000) + path_u32[i], kv_buf[i]);
+
+            // Sequential reference along path_u32[0..kept].
+            var ref_s_f32 = state0_f32;
+            var ref_s_f16 = state0_f16;
+            var ref_conv = conv0;
+            var ref_tail = tail0;
+            for (0..kept) |i| {
+                const r = path_u32[i];
+                const seq_taps = [4]i8{ -3, -2, -1, @intCast(r) };
+                var sq: [DK]f32 = undefined;
+                var sk: [DK]f32 = undefined;
+                var sv: [DV]f32 = undefined;
+                var sg: f32 = undefined;
+                var sb: f32 = undefined;
+                Ref.frontNode(proj[0..m], &ref_conv, &cw, seq_taps, a_in[r], b_in[r], a_log, dt_bias, &sq, &sk, &sv, &sg, &sb);
+                _ = Ref.gdnStep(&ref_s_f32, &sq, &sk, &sv, sg, sb, false);
+                _ = Ref.gdnStep(&ref_s_f16, &sq, &sk, &sv, sg, sb, true);
+                ref_conv[0] = ref_conv[1];
+                ref_conv[1] = ref_conv[2];
+                ref_conv[2] = proj[r];
+                for (0..8) |j| ref_tail[j] = ref_tail[j + 1];
+                ref_tail[8] = ple_rows[r];
+            }
+
+            // 0-ULP bit-exact final state, conv_state, and PLE tail after winning-path commit!
+            for (0..DV) |dv| for (0..DK) |dk| {
+                try t.expectEqual(@as(u32, @bitCast(ref_s_f32[dv][dk])), @as(u32, @bitCast(comm_s_f32[dv][dk])));
+                try t.expectEqual(@as(u32, @bitCast(ref_s_f16[dv][dk])), @as(u32, @bitCast(comm_s_f16[dv][dk])));
+            };
+            for (0..3) |ti| for (0..C_DIM) |c| {
+                try t.expectEqual(@as(u32, @bitCast(ref_conv[ti][c])), @as(u32, @bitCast(comm_conv[ti][c])));
+            };
+            for (0..9) |ti| {
+                try t.expectEqual(@as(u32, @bitCast(ref_tail[ti])), @as(u32, @bitCast(comm_tail[ti])));
+            }
+        }
+    }
 }

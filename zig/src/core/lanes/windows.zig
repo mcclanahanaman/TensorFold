@@ -113,6 +113,24 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
         }
     }
     if (!p.context_copy and e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
+    if (v24TreeM16Enabled() and p.parents != null) {
+        if (!e.alone) {
+            // Solo-only V24 M <= 16 tree gate: keep multi-stream shared rounds on pure chain prefix.
+            if (p.held == 0 and p.tokens.len > 0) {
+                var chain_len: usize = 0;
+                while (chain_len < p.parents.?.len and p.parents.?[chain_len] == @as(i32, @intCast(chain_len)) - 1) : (chain_len += 1) {}
+                p.tokens = p.tokens[0..chain_len];
+                p.parents = null;
+                if (p.count() == 0) p.kind = .none;
+            }
+        } else if (p.held == 0 and p.tokens.len > 15) {
+            // Enforce exact M <= 16 node budget (1 pending root + <= 15 draft nodes) via topological sanitize.
+            const clamped = try accept.sanitizeTree(a, p.tokens, p.parents.?, 15);
+            p.tokens = clamped.tokens;
+            p.parents = if (accept.isChain(clamped.parents)) null else clamped.parents;
+            if (p.count() == 0) p.kind = .none;
+        }
+    }
     // a depth probe asked one draft past the priced width: this round verifies it, so its estimate can move
     if (s.depth) |*st| if (st.probe) |rows| {
         p.probe_rows = @intCast(@min(rows, @as(i64, @intCast(p.count()))));
@@ -794,4 +812,60 @@ pub fn tokens(e: *Engine, w: be.Window, o: be.Verified) ![]u32 {
     @memcpy(out[1 .. 1 + w.held], o.drafts[0..w.held]);
     @memcpy(out[1 + w.held ..], w.tokens);
     return out;
+}
+
+
+/// V24-W3: Solo B=1 M <= 16 branching tree verification gate (default OFF = bit-exact V23-Final).
+pub const v24_tree_m16_env = "TF_THOR_V24_TREE_M16";
+
+pub fn v24TreeM16EnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v24TreeM16Enabled() bool {
+    const raw = if (std.c.getenv(v24_tree_m16_env)) |v| std.mem.span(v) else null;
+    return v24TreeM16EnabledFor(raw);
+}
+
+/// True when a verify round is eligible for Thor's solo B=1 M <= 16 branching tree verification path.
+pub fn soloTreeWindowEligible(windows_len: usize, w: be.Window, tree_m16_on: bool) bool {
+    if (!tree_m16_on or windows_len != 1) return false;
+    if (w.held != 0 or w.parents == null) return false;
+    const rows = w.rows();
+    return rows >= 2 and rows <= 16;
+}
+
+test "V24-W3 TF_THOR_V24_TREE_M16 defaults OFF and gates solo B=1 M<=16 branching windows cleanly" {
+    const t = std.testing;
+    try t.expect(!v24TreeM16EnabledFor(null));
+    try t.expect(!v24TreeM16EnabledFor("0"));
+    try t.expect(!v24TreeM16EnabledFor("false"));
+    try t.expect(v24TreeM16EnabledFor("1"));
+    try t.expect(v24TreeM16EnabledFor(" true "));
+    try t.expect(v24TreeM16EnabledFor("ON"));
+
+    var s: Stream = undefined;
+    const parents_ok = [_]i32{ -1, 0, 1, 0 };
+    const toks_ok = [_]u32{ 10, 11, 12 };
+    const pos_ok = [_]u64{ 5, 6, 7, 6 };
+    const w_ok: be.Window = .{ .stream = &s, .pending = 9, .held = 0, .tokens = &toks_ok, .parents = &parents_ok, .positions = &pos_ok };
+    try t.expect(!soloTreeWindowEligible(1, w_ok, false));
+    try t.expect(soloTreeWindowEligible(1, w_ok, true));
+    try t.expect(!soloTreeWindowEligible(2, w_ok, true));
+
+    var w_chain = w_ok;
+    w_chain.parents = null;
+    try t.expect(!soloTreeWindowEligible(1, w_chain, true));
+
+    var w_held = w_ok;
+    w_held.held = 1;
+    try t.expect(!soloTreeWindowEligible(1, w_held, true));
+
+    const toks_16: [16]u32 = @splat(1);
+    const parents_17 = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0 };
+    const pos_17: [17]u64 = @splat(1);
+    const w_17: be.Window = .{ .stream = &s, .pending = 9, .held = 0, .tokens = &toks_16, .parents = &parents_17, .positions = &pos_17 };
+    try t.expect(!soloTreeWindowEligible(1, w_17, true));
 }
