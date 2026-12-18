@@ -509,3 +509,34 @@ tf_thor_down_w4a4_v23_fast_2cta(const uint8_t* __restrict__ XSF, int sf_stride, 
                                                   dyn_ctr, tpu_override, cg_only, band_only, act_q_ptr, act_q_stride,
                                                   discard_act, act_pin_flags);
 }
+
+// ==============================================================================================================
+// V24 Strike 2 (`TF_THOR_V24_MOE_DEC_SAT=1`, default OFF):
+//   20-SM wave-aligned saturated NVFP4 decode (`120`/`160` persistent CTAs, 128T, `dyn_ctr`, L2 evict-first).
+// ==============================================================================================================
+extern "C" __global__ void __launch_bounds__(128, 6)
+tf_thor_up_dec_v24(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint8_t* __restrict__ W_fp4,
+                   const uint8_t* __restrict__ W_sfa, const float* __restrict__ scale, int KG, int NB,
+                   const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+                   void* __restrict__ out, int N, float limit, int skip, int n_items, int* __restrict__ dyn_ctr) {
+  tf_thor_w4a4::body_up_dec_v24_impl(X, x_stride, slots, W_fp4, W_sfa, scale, KG, NB, items, counts, members, out, N,
+                                     limit, skip, n_items, dyn_ctr);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+tf_thor_down_dec_v24(const __nv_bfloat16* __restrict__ X, int x_stride, const uint8_t* __restrict__ W_fp4,
+                     const uint8_t* __restrict__ W_sfa, const float* __restrict__ scale, int KG, int NB,
+                     const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+                     void* __restrict__ out, int N, int skip, int n_items, int* __restrict__ dyn_ctr) {
+  tf_thor_w4a4::body_down_dec_v24_impl<false>(X, x_stride, W_fp4, W_sfa, scale, KG, NB, items, counts, members, out, N,
+                                              skip, n_items, dyn_ctr);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+tf_thor_down_dec16_v24(const __nv_bfloat16* __restrict__ X, int x_stride, const uint8_t* __restrict__ W_fp4,
+                       const uint8_t* __restrict__ W_sfa, const float* __restrict__ scale, int KG, int NB,
+                       const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+                       void* __restrict__ out, int N, int skip, int n_items, int* __restrict__ dyn_ctr) {
+  tf_thor_w4a4::body_down_dec_v24_impl<true>(X, x_stride, W_fp4, W_sfa, scale, KG, NB, items, counts, members, out, N,
+                                             skip, n_items, dyn_ctr);
+}

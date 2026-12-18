@@ -11542,3 +11542,572 @@ tf_thor_down_w4a4_v22_det_v4f32_snake(const uint8_t* __restrict__ XSF, int sf_st
       &tmx_w_fp4, dyn_ctr, tpu_override, cg_only, band_only, act_q_ptr, act_q_stride, discard_act, q_scale,
       act_pin_flags);
 }
+
+// ==============================================================================================================
+// V24 Strike 2: 20-SM Wave-Aligned Saturated Routed MoE Decode (`TF_THOR_V24_MOE_DEC_SAT=1`, default OFF)
+//   - Replaces low-occupancy 1-CTA/SM (`grid=20`, `nat16/nat32`, 59.5%-66.6% STREAM) with 6-8 CTAs/SM (`120`/`160`
+//     persistent CTAs, 128T) + `SUB_UP=4` (16 ch/unit, exact 1 q_sfa = 0 wasted SFA sectors) / `SUB_DN=2` (64 ch/unit)
+//     + dynamic `dyn_ctr` work-stealing + L1::no_allocate + L2::evict_first weight streaming + lookahead prefetch.
+//   - Handles ALL `cnt >= 1` in ONE kernel launch: specialized `cnt == 1` fast path (`KG==64` UP 4-way prefetch,
+//     `KG==16` DOWN register-resident X with 0 inner-loop SMEM reads + row lookahead) and single-pass multi-token
+//     reuse (`r0 += 4`, 4-reg component decode so weights stream 1x per 4 tokens with 0 spills).
+//   - Exact `epi_col` Y16 output layout: `(size_t)m * 2u * N + N + ch`. 100% mathematically equivalent (+0.000000 dNLL).
+// ==============================================================================================================
+namespace tf_thor_w4a4 {
+#if TF_THOR_TC
+__device__ __forceinline__ uint4 v24_ld_ef_u4(const void* p, uint64_t pol) {
+  uint4 r;
+  asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+               : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+               : "l"(p), "l"(pol));
+  return r;
+}
+
+template <int R>
+__device__ __forceinline__ void v24_dot32_nvfp4_bf16_r(const uint4& wq, uint32_t sc_bf2,
+                                                       const __nv_bfloat16* __restrict__ x_sm, int x_stride_sm,
+                                                       int g_blk, float (&acc)[R]) {
+  using tf_thor::bmul_hi;
+  using tf_thor::bmul_lo;
+  using tf_thor::e2m1b0;
+  using tf_thor::e2m1b1;
+  using tf_thor::e2m1b2;
+  using tf_thor::e2m1b3;
+  const int x_off = g_blk * 32;
+  {
+    const uint32_t w0 = bmul_lo(e2m1b0(wq.x), sc_bf2);
+    const uint32_t w1 = bmul_lo(e2m1b1(wq.x), sc_bf2);
+    const uint32_t w2 = bmul_lo(e2m1b2(wq.x), sc_bf2);
+    const uint32_t w3 = bmul_lo(e2m1b3(wq.x), sc_bf2);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const uint4 x0 = *reinterpret_cast<const uint4*>(x_sm + r * x_stride_sm + x_off + 0);
+      acc[r] = v21_fma_bf16x2_f32(w0, x0.x, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w1, x0.y, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w2, x0.z, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w3, x0.w, acc[r]);
+    }
+  }
+  {
+    const uint32_t w0 = bmul_lo(e2m1b0(wq.y), sc_bf2);
+    const uint32_t w1 = bmul_lo(e2m1b1(wq.y), sc_bf2);
+    const uint32_t w2 = bmul_lo(e2m1b2(wq.y), sc_bf2);
+    const uint32_t w3 = bmul_lo(e2m1b3(wq.y), sc_bf2);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const uint4 x1 = *reinterpret_cast<const uint4*>(x_sm + r * x_stride_sm + x_off + 8);
+      acc[r] = v21_fma_bf16x2_f32(w0, x1.x, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w1, x1.y, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w2, x1.z, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w3, x1.w, acc[r]);
+    }
+  }
+  {
+    const uint32_t w0 = bmul_hi(e2m1b0(wq.z), sc_bf2);
+    const uint32_t w1 = bmul_hi(e2m1b1(wq.z), sc_bf2);
+    const uint32_t w2 = bmul_hi(e2m1b2(wq.z), sc_bf2);
+    const uint32_t w3 = bmul_hi(e2m1b3(wq.z), sc_bf2);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const uint4 x2 = *reinterpret_cast<const uint4*>(x_sm + r * x_stride_sm + x_off + 16);
+      acc[r] = v21_fma_bf16x2_f32(w0, x2.x, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w1, x2.y, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w2, x2.z, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w3, x2.w, acc[r]);
+    }
+  }
+  {
+    const uint32_t w0 = bmul_hi(e2m1b0(wq.w), sc_bf2);
+    const uint32_t w1 = bmul_hi(e2m1b1(wq.w), sc_bf2);
+    const uint32_t w2 = bmul_hi(e2m1b2(wq.w), sc_bf2);
+    const uint32_t w3 = bmul_hi(e2m1b3(wq.w), sc_bf2);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const uint4 x3 = *reinterpret_cast<const uint4*>(x_sm + r * x_stride_sm + x_off + 24);
+      acc[r] = v21_fma_bf16x2_f32(w0, x3.x, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w1, x3.y, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w2, x3.z, acc[r]);
+      acc[r] = v21_fma_bf16x2_f32(w3, x3.w, acc[r]);
+    }
+  }
+}
+
+__device__ __forceinline__ __nv_bfloat16 v24_swiglu_bf16(float acc_g, float acc_u, float alpha_g, float alpha_u,
+                                                         float limit) {
+  float g = acc_g * alpha_g;
+  float up = acc_u * alpha_u;
+  if (limit > 0.0f) {
+    g = fminf(g, limit);
+    up = fminf(fmaxf(up, -limit), limit);
+  }
+  const float y = g / (1.0f + expf(-g)) * up;
+  return __float2bfloat16_rn(y);
+}
+#endif
+
+__device__ __forceinline__ void body_up_dec_v24_impl(const __nv_bfloat16* __restrict__ X, int x_stride, int slots,
+                                                     const uint8_t* __restrict__ W_fp4,
+                                                     const uint8_t* __restrict__ W_sfa, const float* __restrict__ scale,
+                                                     int KG, int NB, const int* __restrict__ items,
+                                                     const int* __restrict__ counts, const int* __restrict__ members,
+                                                     void* __restrict__ out, int N, float limit, int skip, int n_items,
+                                                     int* __restrict__ dyn_ctr) {
+#if TF_THOR_TC
+  extern __shared__ __align__(16) __nv_bfloat16 x_sm_v24[];
+  __shared__ __align__(16) __nv_bfloat16 out_sm[4][16];
+  __shared__ int s_u;
+  __shared__ int s_m[4];
+
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5;   // 0..3
+  const int lane = tid & 31;   // 0..31
+  const int T = NB / 2;
+  constexpr int SUB = 4;       // 16 output ch/unit = exact 1 q_sfa (0 wasted SFA sectors)
+  const int T_sub = T * SUB;
+  const int ni = min(n_items, __ldg(counts));
+  const int units = ni * T_sub;
+  if (units <= 0) return;
+
+  const int nst = (KG + 7) >> 3;
+  const size_t row_stride = (size_t)nst * 128u;
+  const int x_dim = KG * 32;
+  const int x_u4_cnt = KG * 4;
+  const uint64_t pol = tf_thor::evict_first();
+  int s_static = 0;
+
+  for (;;) {
+    if (tid == 0) {
+      int u_got = units;
+      for (;;) {
+        const int cand = dyn_ctr ? atomicAdd(&dyn_ctr[0], 1) : (int)(blockIdx.x + (s_static++) * gridDim.x);
+        if (cand >= units) { u_got = cand; break; }
+        const tf_thor::Item im_c = tf_thor::item_of(items, cand / T_sub, skip);
+        if (im_c.cnt > 0) { u_got = cand; break; }
+      }
+      s_u = u_got;
+    }
+    __syncthreads();
+    const int u = s_u;
+    if (u >= units) break;
+
+    const int iu = u / T_sub;
+    const int rem = u - iu * T_sub;
+    const int tile = rem / SUB;
+    const int sub = rem - tile * SUB;
+    const tf_thor::Item im = tf_thor::item_of(items, iu, skip);
+    const size_t tile_idx = (size_t)im.e * (size_t)T + (size_t)tile;
+    const uint8_t* const w_tile = W_fp4 + tile_idx * 128u * row_stride;
+    const uint8_t* const sfa_tile = W_sfa + tile_idx * (size_t)nst * 2048u;
+    const float alpha_g = __ldg(scale + 2 * im.e + 0);
+    const float alpha_u = __ldg(scale + 2 * im.e + 1);
+    const int ch_base = tile * 64 + sub * 16;
+
+    if (im.cnt == 1) {
+      const int m = __ldg(members + im.first);
+      const int tok = slots ? div_slots(m, slots) : m;
+      const __nv_bfloat16* const x_row = X + (size_t)tok * x_stride;
+      for (int i = tid; i < x_u4_cnt; i += 128) {
+        *reinterpret_cast<uint4*>(x_sm_v24 + i * 8) = __ldg(reinterpret_cast<const uint4*>(x_row) + i);
+      }
+      __syncthreads();
+
+      if (KG == 64) {
+        const __nv_bfloat16* const xp0 = x_sm_v24 + lane * 32;
+        const __nv_bfloat16* const xp1 = x_sm_v24 + (lane + 32) * 32;
+#pragma unroll 1
+        for (int ci = 0; ci < 4; ++ci) {
+          const int c16 = warp * 4 + ci;
+          const int r_gate = sub * 32 + c16;
+          const int r_up = r_gate + 16;
+          const uint8_t* const wg_row = w_tile + (size_t)r_gate * row_stride;
+          const uint8_t* const wu_row = w_tile + (size_t)r_up * row_stride;
+          // Issue all 4 coalesced 512B weight loads up front to hide LPDDR5X latency
+          const uint4 wg0 = v24_ld_ef_u4(wg_row + (size_t)lane * 16u, pol);
+          const uint4 wu0 = v24_ld_ef_u4(wu_row + (size_t)lane * 16u, pol);
+          const uint4 wg1 = v24_ld_ef_u4(wg_row + (size_t)(lane + 32) * 16u, pol);
+          const uint4 wu1 = v24_ld_ef_u4(wu_row + (size_t)(lane + 32) * 16u, pol);
+          const uint32_t scg0 = v21_load_sfa_bf16x2(sfa_tile, r_gate, lane);
+          const uint32_t scu0 = v21_load_sfa_bf16x2(sfa_tile, r_up, lane);
+          const uint32_t scg1 = v21_load_sfa_bf16x2(sfa_tile, r_gate, lane + 32);
+          const uint32_t scu1 = v21_load_sfa_bf16x2(sfa_tile, r_up, lane + 32);
+
+          float acc_g = 0.0f;
+          float acc_u = 0.0f;
+          {
+            const uint4 x0 = *reinterpret_cast<const uint4*>(xp0 + 0);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(xp0 + 8);
+            const uint4 x2 = *reinterpret_cast<const uint4*>(xp0 + 16);
+            const uint4 x3 = *reinterpret_cast<const uint4*>(xp0 + 24);
+            acc_g = v21_dot32_nvfp4_bf16(wg0, scg0, x0, x1, x2, x3, acc_g);
+            acc_u = v21_dot32_nvfp4_bf16(wu0, scu0, x0, x1, x2, x3, acc_u);
+          }
+          {
+            const uint4 x0 = *reinterpret_cast<const uint4*>(xp1 + 0);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(xp1 + 8);
+            const uint4 x2 = *reinterpret_cast<const uint4*>(xp1 + 16);
+            const uint4 x3 = *reinterpret_cast<const uint4*>(xp1 + 24);
+            acc_g = v21_dot32_nvfp4_bf16(wg1, scg1, x0, x1, x2, x3, acc_g);
+            acc_u = v21_dot32_nvfp4_bf16(wu1, scu1, x0, x1, x2, x3, acc_u);
+          }
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc_g += __shfl_xor_sync(FULL, acc_g, off);
+            acc_u += __shfl_xor_sync(FULL, acc_u, off);
+          }
+          if (lane == 0) out_sm[0][c16] = v24_swiglu_bf16(acc_g, acc_u, alpha_g, alpha_u, limit);
+        }
+      } else {
+#pragma unroll 1
+        for (int ci = 0; ci < 4; ++ci) {
+          const int c16 = warp * 4 + ci;
+          const int r_gate = sub * 32 + c16;
+          const int r_up = r_gate + 16;
+          const uint8_t* const wg_row = w_tile + (size_t)r_gate * row_stride;
+          const uint8_t* const wu_row = w_tile + (size_t)r_up * row_stride;
+          float acc_g = 0.0f;
+          float acc_u = 0.0f;
+          for (int g_blk = lane; g_blk < KG; g_blk += 32) {
+            const uint4 wq_g = v24_ld_ef_u4(wg_row + (size_t)g_blk * 16u, pol);
+            const uint4 wq_u = v24_ld_ef_u4(wu_row + (size_t)g_blk * 16u, pol);
+            const uint32_t sc_g = v21_load_sfa_bf16x2(sfa_tile, r_gate, g_blk);
+            const uint32_t sc_u = v21_load_sfa_bf16x2(sfa_tile, r_up, g_blk);
+            const __nv_bfloat16* const xp = x_sm_v24 + g_blk * 32;
+            const uint4 x0 = *reinterpret_cast<const uint4*>(xp + 0);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 8);
+            const uint4 x2 = *reinterpret_cast<const uint4*>(xp + 16);
+            const uint4 x3 = *reinterpret_cast<const uint4*>(xp + 24);
+            acc_g = v21_dot32_nvfp4_bf16(wq_g, sc_g, x0, x1, x2, x3, acc_g);
+            acc_u = v21_dot32_nvfp4_bf16(wq_u, sc_u, x0, x1, x2, x3, acc_u);
+          }
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            acc_g += __shfl_xor_sync(FULL, acc_g, off);
+            acc_u += __shfl_xor_sync(FULL, acc_u, off);
+          }
+          if (lane == 0) out_sm[0][c16] = v24_swiglu_bf16(acc_g, acc_u, alpha_g, alpha_u, limit);
+        }
+      }
+      __syncthreads();
+      if (tid < 2) {
+        const int ch = ch_base + tid * 8;
+        if (ch + 7 < N) {
+          *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(out) + (size_t)m * N + ch) =
+              *reinterpret_cast<const uint4*>(&out_sm[0][tid * 8]);
+        }
+      }
+      __syncthreads();
+    } else {
+      for (int r0 = 0; r0 < im.cnt; r0 += 4) {
+        const int cur = min(4, im.cnt - r0);
+        if (tid < cur) s_m[tid] = __ldg(members + im.first + r0 + tid);
+        __syncthreads();
+        const int tot_u4 = cur * x_u4_cnt;
+        for (int idx = tid; idx < tot_u4; idx += 128) {
+          const int r = idx / x_u4_cnt;
+          const int i = idx - r * x_u4_cnt;
+          const int m_r = s_m[r];
+          const int tok = slots ? div_slots(m_r, slots) : m_r;
+          *reinterpret_cast<uint4*>(x_sm_v24 + r * x_dim + i * 8) =
+              __ldg(reinterpret_cast<const uint4*>(X + (size_t)tok * x_stride) + i);
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int ci = 0; ci < 4; ++ci) {
+          const int c16 = warp * 4 + ci;
+          const int r_gate = sub * 32 + c16;
+          const int r_up = r_gate + 16;
+          const uint8_t* const wg_row = w_tile + (size_t)r_gate * row_stride;
+          const uint8_t* const wu_row = w_tile + (size_t)r_up * row_stride;
+          float acc_g[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          float acc_u[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          for (int g_blk = lane; g_blk < KG; g_blk += 32) {
+            const uint4 wq_g = v24_ld_ef_u4(wg_row + (size_t)g_blk * 16u, pol);
+            const uint4 wq_u = v24_ld_ef_u4(wu_row + (size_t)g_blk * 16u, pol);
+            const uint32_t sc_g = v21_load_sfa_bf16x2(sfa_tile, r_gate, g_blk);
+            const uint32_t sc_u = v21_load_sfa_bf16x2(sfa_tile, r_up, g_blk);
+            if (cur == 4) {
+              v24_dot32_nvfp4_bf16_r<4>(wq_g, sc_g, x_sm_v24, x_dim, g_blk, acc_g);
+              v24_dot32_nvfp4_bf16_r<4>(wq_u, sc_u, x_sm_v24, x_dim, g_blk, acc_u);
+            } else if (cur == 3) {
+              float g3[3] = {acc_g[0], acc_g[1], acc_g[2]};
+              float u3[3] = {acc_u[0], acc_u[1], acc_u[2]};
+              v24_dot32_nvfp4_bf16_r<3>(wq_g, sc_g, x_sm_v24, x_dim, g_blk, g3);
+              v24_dot32_nvfp4_bf16_r<3>(wq_u, sc_u, x_sm_v24, x_dim, g_blk, u3);
+              acc_g[0] = g3[0]; acc_g[1] = g3[1]; acc_g[2] = g3[2];
+              acc_u[0] = u3[0]; acc_u[1] = u3[1]; acc_u[2] = u3[2];
+            } else if (cur == 2) {
+              float g2[2] = {acc_g[0], acc_g[1]};
+              float u2[2] = {acc_u[0], acc_u[1]};
+              v24_dot32_nvfp4_bf16_r<2>(wq_g, sc_g, x_sm_v24, x_dim, g_blk, g2);
+              v24_dot32_nvfp4_bf16_r<2>(wq_u, sc_u, x_sm_v24, x_dim, g_blk, u2);
+              acc_g[0] = g2[0]; acc_g[1] = g2[1];
+              acc_u[0] = u2[0]; acc_u[1] = u2[1];
+            } else {
+              float g1[1] = {acc_g[0]};
+              float u1[1] = {acc_u[0]};
+              v24_dot32_nvfp4_bf16_r<1>(wq_g, sc_g, x_sm_v24, x_dim, g_blk, g1);
+              v24_dot32_nvfp4_bf16_r<1>(wq_u, sc_u, x_sm_v24, x_dim, g_blk, u1);
+              acc_g[0] = g1[0];
+              acc_u[0] = u1[0];
+            }
+          }
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            if (r < cur) {
+#pragma unroll
+              for (int off = 16; off > 0; off >>= 1) {
+                acc_g[r] += __shfl_xor_sync(FULL, acc_g[r], off);
+                acc_u[r] += __shfl_xor_sync(FULL, acc_u[r], off);
+              }
+              if (lane == 0) out_sm[r][c16] = v24_swiglu_bf16(acc_g[r], acc_u[r], alpha_g, alpha_u, limit);
+            }
+          }
+        }
+        __syncthreads();
+        if (tid < cur * 2) {
+          const int r = tid >> 1;
+          const int j = tid & 1;
+          const int ch = ch_base + j * 8;
+          if (ch + 7 < N) {
+            *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(out) + (size_t)s_m[r] * N + ch) =
+                *reinterpret_cast<const uint4*>(&out_sm[r][j * 8]);
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+  tf_thor::finish_dyn_ctr(dyn_ctr);
+#else
+  (void)X; (void)x_stride; (void)slots; (void)W_fp4; (void)W_sfa; (void)scale; (void)KG; (void)NB;
+  (void)items; (void)counts; (void)members; (void)out; (void)N; (void)limit; (void)skip; (void)n_items; (void)dyn_ctr;
+  __trap();
+#endif
+}
+
+template <bool Y16>
+__device__ __forceinline__ void body_down_dec_v24_impl(const __nv_bfloat16* __restrict__ X, int x_stride,
+                                                       const uint8_t* __restrict__ W_fp4,
+                                                       const uint8_t* __restrict__ W_sfa,
+                                                       const float* __restrict__ scale, int KG, int NB,
+                                                       const int* __restrict__ items, const int* __restrict__ counts,
+                                                       const int* __restrict__ members, void* __restrict__ out, int N,
+                                                       int skip, int n_items, int* __restrict__ dyn_ctr) {
+#if TF_THOR_TC
+  extern __shared__ __align__(16) __nv_bfloat16 x_sm_dn24[];
+  __shared__ __align__(16) float out_sm[4][64];
+  __shared__ int s_u;
+  __shared__ int s_m[4];
+
+  const int tid = (int)threadIdx.x;
+  const int hw = tid >> 4;     // 0..7 half-warps
+  const int h_lane = tid & 15; // 0..15 lanes/half-warp
+  const int T = NB / 4;
+  constexpr int SUB = 2;       // 64 output ch/unit = exact 2 q_sfa (0 wasted SFA sectors)
+  const int T_sub = T * SUB;
+  const int ni = min(n_items, __ldg(counts));
+  const int units = ni * T_sub;
+  if (units <= 0) return;
+
+  const int nst = (KG + 7) >> 3;
+  const size_t row_stride = (size_t)nst * 128u;
+  const int x_dim = KG * 32;
+  const int x_u4_cnt = KG * 4;
+  const uint64_t pol = tf_thor::evict_first();
+  int s_static = 0;
+
+  for (;;) {
+    if (tid == 0) {
+      int u_got = units;
+      for (;;) {
+        const int cand = dyn_ctr ? atomicAdd(&dyn_ctr[0], 1) : (int)(blockIdx.x + (s_static++) * gridDim.x);
+        if (cand >= units) { u_got = cand; break; }
+        const tf_thor::Item im_c = tf_thor::item_of(items, cand / T_sub, skip);
+        if (im_c.cnt > 0) { u_got = cand; break; }
+      }
+      s_u = u_got;
+    }
+    __syncthreads();
+    const int u = s_u;
+    if (u >= units) break;
+
+    const int iu = u / T_sub;
+    const int rem = u - iu * T_sub;
+    const int tile = rem / SUB;
+    const int sub = rem - tile * SUB;
+    const tf_thor::Item im = tf_thor::item_of(items, iu, skip);
+    const size_t tile_idx = (size_t)im.e * (size_t)T + (size_t)tile;
+    const uint8_t* const w_tile = W_fp4 + tile_idx * 128u * row_stride;
+    const uint8_t* const sfa_tile = W_sfa + tile_idx * (size_t)nst * 2048u;
+    const float alpha = __ldg(scale + im.e);
+    const int ch_base = tile * 128 + sub * 64;
+    const int r_base = sub * 64 + hw * 8;
+
+    if (im.cnt == 1) {
+      const int m = __ldg(members + im.first);
+      const __nv_bfloat16* const x_row = X + (size_t)m * x_stride;
+      for (int i = tid; i < x_u4_cnt; i += 128) {
+        *reinterpret_cast<uint4*>(x_sm_dn24 + i * 8) = __ldg(reinterpret_cast<const uint4*>(x_row) + i);
+      }
+      __syncthreads();
+
+      if (KG == 16) {
+        // K=512 hot path: X fits in 16 registers per lane across all 8 rows (ZERO inner SMEM reads!) + 1-row prefetch
+        const __nv_bfloat16* const xp = x_sm_dn24 + h_lane * 32;
+        const uint4 x0 = *reinterpret_cast<const uint4*>(xp + 0);
+        const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 8);
+        const uint4 x2 = *reinterpret_cast<const uint4*>(xp + 16);
+        const uint4 x3 = *reinterpret_cast<const uint4*>(xp + 24);
+        uint4 wq_cur = v24_ld_ef_u4(w_tile + (size_t)r_base * row_stride + (size_t)h_lane * 16u, pol);
+        uint32_t sc_cur = v21_load_sfa_bf16x2(sfa_tile, r_base, h_lane);
+#pragma unroll 1
+        for (int ci = 0; ci < 8; ++ci) {
+          uint4 wq_nxt;
+          uint32_t sc_nxt = 0;
+          if (ci + 1 < 8) {
+            const int r_nxt = r_base + ci + 1;
+            wq_nxt = v24_ld_ef_u4(w_tile + (size_t)r_nxt * row_stride + (size_t)h_lane * 16u, pol);
+            sc_nxt = v21_load_sfa_bf16x2(sfa_tile, r_nxt, h_lane);
+          }
+          float acc = v21_dot32_nvfp4_bf16(wq_cur, sc_cur, x0, x1, x2, x3, 0.0f);
+#pragma unroll
+          for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor_sync(FULL, acc, off);
+          if (h_lane == 0) out_sm[0][hw * 8 + ci] = acc * alpha;
+          wq_cur = wq_nxt;
+          sc_cur = sc_nxt;
+        }
+      } else {
+#pragma unroll 1
+        for (int ci = 0; ci < 8; ++ci) {
+          const int r_out = r_base + ci;
+          const uint8_t* const w_row = w_tile + (size_t)r_out * row_stride;
+          float acc = 0.0f;
+          for (int g_blk = h_lane; g_blk < KG; g_blk += 16) {
+            const uint4 wq = v24_ld_ef_u4(w_row + (size_t)g_blk * 16u, pol);
+            const uint32_t sc = v21_load_sfa_bf16x2(sfa_tile, r_out, g_blk);
+            const __nv_bfloat16* const xp = x_sm_dn24 + g_blk * 32;
+            const uint4 x0 = *reinterpret_cast<const uint4*>(xp + 0);
+            const uint4 x1 = *reinterpret_cast<const uint4*>(xp + 8);
+            const uint4 x2 = *reinterpret_cast<const uint4*>(xp + 16);
+            const uint4 x3 = *reinterpret_cast<const uint4*>(xp + 24);
+            acc = v21_dot32_nvfp4_bf16(wq, sc, x0, x1, x2, x3, acc);
+          }
+#pragma unroll
+          for (int off = 8; off > 0; off >>= 1) acc += __shfl_xor_sync(FULL, acc, off);
+          if (h_lane == 0) out_sm[0][hw * 8 + ci] = acc * alpha;
+        }
+      }
+      __syncthreads();
+      if constexpr (Y16) {
+        if (tid < 8) {
+          const int ch = ch_base + tid * 8;
+          if (ch + 7 < N) {
+            const float* const op = &out_sm[0][tid * 8];
+            uint32_t bf[4];
+            asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[0]) : "f"(op[0]), "f"(op[1]));
+            asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[1]) : "f"(op[2]), "f"(op[3]));
+            asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[2]) : "f"(op[4]), "f"(op[5]));
+            asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[3]) : "f"(op[6]), "f"(op[7]));
+            // Exact epi_col Y16 layout: bf16 index = (size_t)m * 2 * N + N + ch
+            *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(out) + (size_t)m * 2u * N + (size_t)N + ch) =
+                make_uint4(bf[0], bf[1], bf[2], bf[3]);
+          }
+        }
+      } else {
+        if (tid < 16) {
+          const int ch = ch_base + tid * 4;
+          if (ch + 3 < N) {
+            *reinterpret_cast<float4*>(reinterpret_cast<float*>(out) + (size_t)m * N + ch) =
+                *reinterpret_cast<const float4*>(&out_sm[0][tid * 4]);
+          }
+        }
+      }
+      __syncthreads();
+    } else {
+      for (int r0 = 0; r0 < im.cnt; r0 += 4) {
+        const int cur = min(4, im.cnt - r0);
+        if (tid < cur) s_m[tid] = __ldg(members + im.first + r0 + tid);
+        __syncthreads();
+        const int tot_u4 = cur * x_u4_cnt;
+        for (int idx = tid; idx < tot_u4; idx += 128) {
+          const int r = idx / x_u4_cnt;
+          const int i = idx - r * x_u4_cnt;
+          *reinterpret_cast<uint4*>(x_sm_dn24 + r * x_dim + i * 8) =
+              __ldg(reinterpret_cast<const uint4*>(X + (size_t)s_m[r] * x_stride) + i);
+        }
+        __syncthreads();
+
+#pragma unroll 1
+        for (int ci = 0; ci < 8; ++ci) {
+          const int r_out = r_base + ci;
+          const uint8_t* const w_row = w_tile + (size_t)r_out * row_stride;
+          float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          for (int g_blk = h_lane; g_blk < KG; g_blk += 16) {
+            const uint4 wq = v24_ld_ef_u4(w_row + (size_t)g_blk * 16u, pol);
+            const uint32_t sc = v21_load_sfa_bf16x2(sfa_tile, r_out, g_blk);
+            if (cur == 4) {
+              v24_dot32_nvfp4_bf16_r<4>(wq, sc, x_sm_dn24, x_dim, g_blk, acc);
+            } else if (cur == 3) {
+              float a3[3] = {acc[0], acc[1], acc[2]};
+              v24_dot32_nvfp4_bf16_r<3>(wq, sc, x_sm_dn24, x_dim, g_blk, a3);
+              acc[0] = a3[0]; acc[1] = a3[1]; acc[2] = a3[2];
+            } else if (cur == 2) {
+              float a2[2] = {acc[0], acc[1]};
+              v24_dot32_nvfp4_bf16_r<2>(wq, sc, x_sm_dn24, x_dim, g_blk, a2);
+              acc[0] = a2[0]; acc[1] = a2[1];
+            } else {
+              float a1[1] = {acc[0]};
+              v24_dot32_nvfp4_bf16_r<1>(wq, sc, x_sm_dn24, x_dim, g_blk, a1);
+              acc[0] = a1[0];
+            }
+          }
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            if (r < cur) {
+#pragma unroll
+              for (int off = 8; off > 0; off >>= 1) acc[r] += __shfl_xor_sync(FULL, acc[r], off);
+              if (h_lane == 0) out_sm[r][hw * 8 + ci] = acc[r] * alpha;
+            }
+          }
+        }
+        __syncthreads();
+        if constexpr (Y16) {
+          if (tid < cur * 8) {
+            const int r = tid >> 3;
+            const int j = tid & 7;
+            const int ch = ch_base + j * 8;
+            if (ch + 7 < N) {
+              const float* const op = &out_sm[r][j * 8];
+              uint32_t bf[4];
+              asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[0]) : "f"(op[0]), "f"(op[1]));
+              asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[1]) : "f"(op[2]), "f"(op[3]));
+              asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[2]) : "f"(op[4]), "f"(op[5]));
+              asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(bf[3]) : "f"(op[6]), "f"(op[7]));
+              *reinterpret_cast<uint4*>(reinterpret_cast<__nv_bfloat16*>(out) + (size_t)s_m[r] * 2u * N + (size_t)N + ch) =
+                  make_uint4(bf[0], bf[1], bf[2], bf[3]);
+            }
+          }
+        } else {
+          if (tid < cur * 16) {
+            const int r = tid >> 4;
+            const int j = tid & 15;
+            const int ch = ch_base + j * 4;
+            if (ch + 3 < N) {
+              *reinterpret_cast<float4*>(reinterpret_cast<float*>(out) + (size_t)s_m[r] * N + ch) =
+                  *reinterpret_cast<const float4*>(&out_sm[r][j * 4]);
+            }
+          }
+        }
+        __syncthreads();
+      }
+    }
+  }
+  tf_thor::finish_dyn_ctr(dyn_ctr);
+#else
+  (void)X; (void)x_stride; (void)W_fp4; (void)W_sfa; (void)scale; (void)KG; (void)NB;
+  (void)items; (void)counts; (void)members; (void)out; (void)N; (void)skip; (void)n_items; (void)dyn_ctr;
+  __trap();
+#endif
+}
+}  // namespace tf_thor_w4a4

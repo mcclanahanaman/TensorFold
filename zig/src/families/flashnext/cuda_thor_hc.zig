@@ -217,6 +217,14 @@ pub fn graphV21Tag(s640_n2: bool, l2fit: bool, cross_stage: u8, skip_dead_bf16: 
 /// V22 Strike H1: 2-CTA/SM upmix saturation on Split-N=2 (`TF_THOR_V22_HC_UPMIX_2CTA=0|1|2`, default OFF=0).
 ///   1 = 320-thr 2-CTA/SM `upmix_256_v22` (Grid=(tiles128,8)=40 @ S=640, jt4-major, do_xsm guard, 215+ GB/s).
 ///   2 = 576-thr 2-CTA/SM `upmix_256_576_fs1_v22` (36 warps/SM = 75% occ, 56 regs, 0 spills, ld8!).
+pub const v24_dec_fuse_env = "TF_THOR_V24_DEC_FUSE";
+
+pub fn v24DecFuseWanted(v: ?[]const u8) bool {
+    const raw = v orelse return false;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
 pub const v22_hc_upmix_2cta_env = "TF_THOR_V22_HC_UPMIX_2CTA";
 /// V22 Strike H2: 0-BC packed-SFA Split-N=2 down saturation (`TF_THOR_V22_HC_DOWN_V22=0|1|2`, default OFF=0).
 ///   1 = 4-stage `down_d8_mx8_64_n2_s4_v22` (214.15 KiB SMEM, 48 regs, 0-BC packed SFA, nb-inner, exact bsilu/bsig).
@@ -1276,6 +1284,8 @@ pub const ThorHc = struct {
     v22_hc_upmix_2cta: u8 = 0,
     v22_hc_down_v22: u8 = 0,
     v22_hc_i8_n2: bool = false,
+    dec_upmix_mx8_v24: ?cuda.Function = null,
+    v24_dec_fuse: bool = false,
     /// The write-backs skip the shared rows' scatter and the zero slice's reads; off: TF_THOR_HC_LEAN=0.
     lean: bool,
     /// The MoE combine's routed slots (TF_THOR_MOE_SLOTS): bf16 when the experts' down call can store them (Thor.useY16).
@@ -1503,6 +1513,8 @@ pub const ThorHc = struct {
         var v22_hc_upmix_2cta: u8 = 0;
         var v22_hc_down_v22: u8 = 0;
         var v22_hc_i8_n2 = false;
+        var dec_upmix_mx8_v24: ?cuda.Function = null;
+        var v24_dec_fuse = false;
         var bf16_br = false;
         var l2_pin = false;
         if (is_d8) {
@@ -1871,6 +1883,10 @@ pub const ThorHc = struct {
                         entry[0][vi] = f;
                     } else |_| {}
                 }
+            }
+            if (v24DecFuseWanted(if (std.c.getenv(v24_dec_fuse_env)) |v| std.mem.span(v) else null)) {
+                dec_upmix_mx8_v24 = mod.function("tf_thor_hc_dec_upmix_mx8_v24") catch null;
+                v24_dec_fuse = dec_upmix_mx8_v24 != null;
             }
             sh16_scatter = mod.function("tf_thor_hc_sh16_scatter_d8") catch null;
             tile_mx8_fp8 = mod.function("tf_thor_hc_tile_d8_mx8_fp8") catch null;
@@ -2292,6 +2308,8 @@ pub const ThorHc = struct {
             .v22_hc_upmix_2cta = v22_hc_upmix_2cta,
             .v22_hc_down_v22 = v22_hc_down_v22,
             .v22_hc_i8_n2 = v22_hc_i8_n2,
+            .dec_upmix_mx8_v24 = dec_upmix_mx8_v24,
+            .v24_dec_fuse = v24_dec_fuse,
             .lean = wanted(if (std.c.getenv(lean_env)) |v| std.mem.span(v) else null),
             .slots = try slotsFrom(if (std.c.getenv(slots_env)) |v| std.mem.span(v) else null),
         };
@@ -2303,6 +2321,44 @@ pub const ThorHc = struct {
             t.state = null;
         }
         t.mod.unload();
+    }
+
+    /// V24 Strike 4C: true when fused decode `reduce_act + MXFP8 hc_up + dense_mix_vec` is enabled and loaded.
+    pub fn canDecodeUpmixMx8V24(t: *const ThorHc) bool {
+        return is_d8 and t.v24_dec_fuse and t.dec_upmix_mx8_v24 != null;
+    }
+
+    /// V24 Strike 4C: 1-launch 64-CTA 20-SM fused HC decode `reduce_act + MXFP8 hc_up + dense_mix_vec` (`M <= 16`).
+    pub fn readoutDecodeMx8V24(
+        t: *const ThorHc,
+        st: cuda.Stream,
+        part: u64,
+        inj: u64,
+        w_up: u64,
+        bs_up: u64,
+        normed: u64,
+        mixed: u64,
+        xsm: u64,
+        sk: usize,
+        rows: usize,
+        ndn: usize,
+        has_inj: usize,
+    ) !void {
+        const f = t.dec_upmix_mx8_v24 orelse return error.OptionNotBuilt;
+        if (!is_d8 or rows == 0 or rows > 16) return error.UnexpectedTensor;
+        var a: cuda.Args = .{};
+        a.add(part);
+        a.add(inj);
+        a.add(w_up);
+        a.add(bs_up);
+        a.add(normed);
+        a.add(mixed);
+        a.add(xsm);
+        a.add(@as(i32, @intCast(sk)));
+        a.add(@as(i32, @intCast(rows)));
+        a.add(@as(i32, @intCast(ndn)));
+        a.add(@as(i32, @intCast(has_inj)));
+        try cuda.launch.launch(f, .{ .grid = .{ .x = 64, .y = 1, .z = 1 }, .block = .{ .x = 128 } }, st, &a);
     }
 
     /// Whether a call of `rows` rows takes this path: enough rows, and the scratch (`room` bytes) holds the tiles.
@@ -5388,4 +5444,18 @@ test "V22 Breakthrough #2: flags default OFF, 2-CTA/SM & 4-stage SMEM budgets ho
     try t.expect(!std.meta.eql(k_h1, k_h1_576));
     try t.expect(!std.meta.eql(k_h1, k_h12));
     try t.expect(!std.meta.eql(k_h12, k_h3));
+}
+
+test "V24 Strike 4C fused HC decode upmix: default OFF and flag parsing" {
+    const t = std.testing;
+    try t.expect(!v24DecFuseWanted(null));
+    try t.expect(!v24DecFuseWanted("0"));
+    try t.expect(!v24DecFuseWanted("off"));
+    try t.expect(v24DecFuseWanted("1"));
+    try t.expect(v24DecFuseWanted("true"));
+    try t.expect(v24DecFuseWanted("on"));
+    var th: ThorHc = undefined;
+    th.v24_dec_fuse = false;
+    th.dec_upmix_mx8_v24 = null;
+    try t.expect(!th.canDecodeUpmixMx8V24());
 }

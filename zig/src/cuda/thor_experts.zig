@@ -179,6 +179,9 @@ pub const Thor = struct {
     v23_fast_scatter: u8 = 0,
     /// Optional explicit CG override for `TF_THOR_V23_MOE_FAST_SCATTER` (`TF_THOR_V23_MOE_FAST_CG`, 0=auto).
     v23_fast_cg: usize = 0,
+    /// V24 Strike 2 opt-in 20-SM wave-aligned saturated NVFP4 decode (`TF_THOR_V24_MOE_DEC_SAT`: 0=off, 1=tile 16&32, 2=tile 16 only).
+    v24_moe_dec_sat: u8 = 0,
+    dec_v24: ?DecodeV24 = null,
 
     pub const Exp = struct { up: Function, down: Function, down16: Function };
     pub const B36 = struct { up: Function, down: Function, down16: Function };
@@ -253,6 +256,11 @@ pub const Thor = struct {
     };
     pub const SingletonV21 = struct {
         split: Function,
+        up: Function,
+        down: Function,
+        down16: Function,
+    };
+    pub const DecodeV24 = struct {
         up: Function,
         down: Function,
         down16: Function,
@@ -581,6 +589,13 @@ pub const Thor = struct {
     pub const v22_moe_s2_plan_env = "TF_THOR_V22_MOE_S2_PLAN";
     pub const v23_moe_fast_scatter_env = "TF_THOR_V23_MOE_FAST_SCATTER";
     pub const v23_moe_fast_cg_env = "TF_THOR_V23_MOE_FAST_CG";
+    pub const v24_moe_dec_sat_env = "TF_THOR_V24_MOE_DEC_SAT";
+    pub const dec_v24_threads: u32 = 128;
+    pub const dec_v24_up_ctas_per_sm: usize = 6;
+    pub const dec_v24_dn_ctas_per_sm: usize = 8;
+    pub const dec_v24_up_sub: usize = 4;
+    pub const dec_v24_dn_sub: usize = 2;
+    pub const dec_v24_max_kg: usize = 128;
     pub const v22_pair_meta_max_pairs: usize = 589824; // up to 65,536 rows x 9 slots (4.5 MiB, allocated only when V22_MOE_DOWN_OPT>0)
     pub const v22_pair_meta_buf_bytes: usize = v22_pair_meta_max_pairs * 8;
     pub const v18_s2_default_tile_mb: usize = 24;
@@ -1430,6 +1445,27 @@ pub const Thor = struct {
         return 0;
     }
 
+    /// Parse `TF_THOR_V24_MOE_DEC_SAT` (default OFF=0):
+    ///   - 0 / off / false: exact V23-Final `nat16`/`nat32`
+    ///   - 1 / on / true / all: 20-SM wave-aligned saturated decode for `tile == 16` and `tile == 32` (`M = 1..32`)
+    ///   - 2 / t16 / m16: `tile == 16` only
+    pub fn v24MoeDecSatFrom(v: ?[]const u8) u8 {
+        const raw = v orelse return 0;
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "all")) return 1;
+        if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "t16") or std.ascii.eqlIgnoreCase(t, "m16")) return 2;
+        return 0;
+    }
+
+    pub fn usesV24Decode(mode: u8, tile: usize, kg: usize, has_fn: bool) bool {
+        if (!has_fn or kg == 0 or kg > dec_v24_max_kg) return false;
+        return switch (mode) {
+            1 => tile == 16 or tile == 32,
+            2 => tile == 16,
+            else => false,
+        };
+    }
+
     /// L2-hot BF16 direct-REDG 2-CTA schedule for V23 Track 1B (`TF_THOR_V23_MOE_FAST_SCATTER=1`, 0 scratch, 0 fold):
     /// 16 MiB cap: 4K -> B1/CG1, 8K -> B1/CG2, 16K -> B1/CG4 (16 MiB W-res), 32K -> B2/CG4 (16 MiB), 64K -> B4/CG4.
     pub fn v23FastScatterPlan(n: usize, dims: usize, req_cg: usize) L2SumPlan {
@@ -1719,6 +1755,7 @@ pub const Thor = struct {
                                         t.v22_moe_s2_plan = v22MoeS2PlanFrom(if (std.c.getenv(v22_moe_s2_plan_env)) |lx| std.mem.span(lx) else null);
                                         t.v23_fast_scatter = v23FastScatterFrom(if (std.c.getenv(v23_moe_fast_scatter_env)) |lx| std.mem.span(lx) else null);
                                         t.v23_fast_cg = v17L2MoeCgFrom(if (std.c.getenv(v23_moe_fast_cg_env)) |lx| std.mem.span(lx) else null);
+                                        t.v24_moe_dec_sat = v24MoeDecSatFrom(if (std.c.getenv(v24_moe_dec_sat_env)) |lx| std.mem.span(lx) else null);
                                         if (t.v23_fast_scatter > 0) t.v18_s2_det_on = true;
                                         if (moeV13Wanted()) {
                                             if (t.mod.function("tf_thor_up_w4a4_v13")) |up13| {
@@ -1933,6 +1970,19 @@ pub const Thor = struct {
                                                                                 .down16 = f_dn16,
                                                                             };
                                                                         } else |_| {}
+                                                                    } else |_| {}
+                                                                } else |_| {}
+                                                            } else |_| {}
+                                                        }
+                                                        if (t.v24_moe_dec_sat > 0) {
+                                                            if (t.mod.function("tf_thor_up_dec_v24")) |f_up| {
+                                                                if (t.mod.function("tf_thor_down_dec_v24")) |f_dn| {
+                                                                    if (t.mod.function("tf_thor_down_dec16_v24")) |f_dn16| {
+                                                                        t.dec_v24 = .{
+                                                                            .up = f_up,
+                                                                            .down = f_dn,
+                                                                            .down16 = f_dn16,
+                                                                        };
                                                                     } else |_| {}
                                                                 } else |_| {}
                                                             } else |_| {}
@@ -4672,6 +4722,36 @@ pub const Thor = struct {
         // Unified native pre-packed decode path: when the layer is already pre-packed in NativeCache (including after
         // freeing the duplicate 17.3 GiB legacy BLK=576 up/down buffers!), run 100% bit-exact native W4A16 directly!
         if (t.nat_decode) |nd| if (t.native_cache) |cache| if (cache.findLayer(l)) |nat| {
+            if (usesV24Decode(t.v24_moe_dec_sat, tile, kg, t.dec_v24 != null)) {
+                const dv = t.dec_v24.?;
+                const sub: usize = if (gate) dec_v24_up_sub else dec_v24_dn_sub;
+                const units_v24 = items * tiles * sub;
+                if (units_v24 == 0) return;
+                const max_ctas = t.sms * (if (gate) dec_v24_up_ctas_per_sm else dec_v24_dn_ctas_per_sm);
+                const grid_v24: u32 = @intCast(@min(units_v24, max_ctas));
+                const smem_v24: u32 = @intCast(4 * kg * 64);
+                const ctr_ptr = if (t.dyn_ctr) |c| c.ptr else @as(u64, 0);
+                var va: launch_.Args = .{};
+                va.add(in.x);
+                va.add(@as(i32, @intCast(in.stride)));
+                if (gate) va.add(@as(i32, @intCast(in.slots)));
+                va.add(if (gate) nat.w_up_fp4.ptr else nat.w_dn_fp4.ptr);
+                va.add(if (gate) nat.w_up_sfa.ptr else nat.w_dn_sfa.ptr);
+                va.add(if (gate) l.up_scale else l.down_scale);
+                va.add(@as(i32, @intCast(kg)));
+                va.add(@as(i32, @intCast(nb)));
+                va.add(p.items);
+                va.add(p.counts);
+                va.add(p.members);
+                va.add(out);
+                va.add(@as(i32, @intCast(if (gate) l.width else l.dims)));
+                if (gate) va.add(@as(f32, 0.0));
+                va.add(skip);
+                va.add(@as(i32, @intCast(items)));
+                va.add(ctr_ptr);
+                const f = if (gate) dv.up else if (y16) dv.down16 else dv.down;
+                return launch_.launch(f, .{ .grid = .{ .x = grid_v24, .y = 1, .z = 1 }, .block = .{ .x = dec_v24_threads, .y = 1, .z = 1 }, .shared = smem_v24 }, s, &va);
+            }
             const units_nat = items * tiles;
             if (units_nat == 0) return;
             var na: launch_.Args = .{};
@@ -5515,4 +5595,26 @@ test "V23 Track 1B TF_THOR_V23_MOE_FAST_SCATTER default-OFF invariance and 2-CTA
     try t.expectEqual(@as(usize, 4), p64k.num_cgs);
     try t.expectEqual(@as(usize, 16 << 20), p64k.tile_bytes);
     try t.expect(p64k.fits_l2);
+}
+
+test "v24 saturated MoE decode: env parsing, tile gating, and SMEM/CTA geometry" {
+    try std.testing.expectEqual(@as(u8, 0), Thor.v24MoeDecSatFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), Thor.v24MoeDecSatFrom("0"));
+    try std.testing.expectEqual(@as(u8, 0), Thor.v24MoeDecSatFrom("off"));
+    try std.testing.expectEqual(@as(u8, 1), Thor.v24MoeDecSatFrom("1"));
+    try std.testing.expectEqual(@as(u8, 1), Thor.v24MoeDecSatFrom("on"));
+    try std.testing.expectEqual(@as(u8, 1), Thor.v24MoeDecSatFrom("all"));
+    try std.testing.expectEqual(@as(u8, 2), Thor.v24MoeDecSatFrom("2"));
+    try std.testing.expectEqual(@as(u8, 2), Thor.v24MoeDecSatFrom("t16"));
+
+    try std.testing.expect(!Thor.usesV24Decode(0, 16, 64, true));
+    try std.testing.expect(!Thor.usesV24Decode(1, 16, 64, false));
+    try std.testing.expect(Thor.usesV24Decode(1, 16, 64, true));
+    try std.testing.expect(Thor.usesV24Decode(1, 32, 16, true));
+    try std.testing.expect(!Thor.usesV24Decode(1, 64, 64, true));
+    try std.testing.expect(Thor.usesV24Decode(2, 16, 64, true));
+    try std.testing.expect(!Thor.usesV24Decode(2, 32, 64, true));
+    try std.testing.expect(!Thor.usesV24Decode(1, 16, Thor.dec_v24_max_kg + 1, true));
+    try std.testing.expectEqual(@as(u32, 16384), 4 * 64 * 64);
+    try std.testing.expectEqual(@as(u32, 4096), 4 * 16 * 64);
 }

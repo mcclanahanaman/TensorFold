@@ -31,7 +31,7 @@ extern "C" __global__ void __launch_bounds__(128)
     *reinterpret_cast<uint32_t*>(out + static_cast<size_t>(r) * K + g * 64 + lane * 2) = out2;
 }
 
-template <int BM, int BN, bool F32, bool CLUSTER, bool FUSE, bool STRIDED = false, int WM = 1>
+template <int BM, int BN, bool F32, bool CLUSTER, bool FUSE, bool STRIDED = false, int WM = 1, bool INLINE_XFORM = false>
 __device__ __forceinline__ void qmmf_rht4_body(
         const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
         const float* __restrict__ row_scale, void* __restrict__ out, float* __restrict__ part,
@@ -50,11 +50,35 @@ __device__ __forceinline__ void qmmf_rht4_body(
     auto load = [&](int s, int g, int what = 3) {
         unsigned char* p = stage(s);
         if (what & 1) {
-            for (int c = tid; c < BM * T::CHUNKS; c += T::THREADS) {
-                const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
-                const int row = min(m0 + r, M - 1);
-                cp16z(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16,
-                      x + static_cast<size_t>(row) * ldx + g * GS + ch * 8, m0 + r < M);
+            if constexpr (INLINE_XFORM) {
+                // V24 Strike 4A (`TF_THOR_V24_DEC_FUSE=1`): bit-exact inline Block-64 RHT directly into swizzled SMEM
+                // stage `p` (eliminates 180x `tf_rht4_xform_x` launches + global x_rot round-trip for M <= 16!).
+                const uint32_t m0_s = tf_rht4::sign_mask32(static_cast<uint32_t>(g * 2));
+                const uint32_t m1_s = tf_rht4::sign_mask32(static_cast<uint32_t>(g * 2 + 1));
+                const uint32_t smask = (lane < 16) ? m0_s : m1_s;
+                const int b0 = (lane & 15) * 2;
+                const uint32_t flip0 = ((smask >> b0) & 1u) << 31;
+                const uint32_t flip1 = ((smask >> (b0 + 1)) & 1u) << 31;
+                const int ch = lane >> 2;
+                const int sub4 = lane & 3;
+                constexpr int WARPS = T::THREADS / 32;
+#pragma unroll 1
+                for (int r = warp; r < BM; r += WARPS) {
+                    uint32_t out2 = 0u;
+                    if (m0 + r < M) {
+                        const uint32_t raw2 = *reinterpret_cast<const uint32_t*>(
+                            x + static_cast<size_t>(m0 + r) * ldx + g * GS + lane * 2);
+                        out2 = tf_rht4::fwht64_warp32_bf16x2(raw2, flip0, flip1, lane);
+                    }
+                    *reinterpret_cast<uint32_t*>(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16 + sub4 * 4) = out2;
+                }
+            } else {
+                for (int c = tid; c < BM * T::CHUNKS; c += T::THREADS) {
+                    const int r = c / T::CHUNKS, ch = c % T::CHUNKS;
+                    const int row = min(m0 + r, M - 1);
+                    cp16z(p + r * T::ROW + swz<T::CHUNKS>(r, ch) * 16,
+                          x + static_cast<size_t>(row) * ldx + g * GS + ch * 8, m0 + r < M);
+                }
             }
         }
         if (!(what & 2)) return;
@@ -326,3 +350,41 @@ TF_RHT4_PAIR(tf_qmmf_rht4_pair_64, 64, 64)
 TF_RHT4_PAIR_WM(tf_qmmf_rht4_pair_128, 128, 64, 2)
 #undef TF_RHT4_PAIR
 #undef TF_RHT4_PAIR_WM
+
+// V24 Strike 4A (`TF_THOR_V24_DEC_FUSE=1`, default OFF): BM=16 inline-RHT4 entries (0 `tf_rht4_xform_x` launches!)
+#define TF_RHT4_ENTRY_IX(NAME, BM, BN, F32, FUSE) \
+extern "C" __global__ void __launch_bounds__(128, 4) NAME( \
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs, \
+        const float* __restrict__ row_scale, void* __restrict__ out, float* __restrict__ part, \
+        int M, int N, int K, int SK, int npad, int ldx, int group) { \
+    qmmf_rht4_body<BM, BN, F32, false, FUSE, false, 1, true>(x, w, bs, row_scale, out, part, M, N, K, SK, npad, ldx, group, N, int(blockIdx.x)); \
+}
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16_bf16_ix,      16, 64, false, false)
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16f_bf16_ix,     16, 64, false, true)
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16_half_bf16_ix, 16, 32, false, false)
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16f_half_bf16_ix,16, 32, false, true)
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16_f32_ix,       16, 64, true,  false)
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16f_f32_ix,      16, 64, true,  true)
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16_half_f32_ix,  16, 32, true,  false)
+TF_RHT4_ENTRY_IX(tf_qmmf_rht4_16f_half_f32_ix, 16, 32, true,  true)
+#undef TF_RHT4_ENTRY_IX
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_qmmf_shared_rht4_16_ix(
+        const __nv_bfloat16* __restrict__ x, const unsigned char* __restrict__ w, const uint8_t* __restrict__ bs,
+        const float* __restrict__ row_scale, float* __restrict__ out,
+        int M, int N, int K, int npad, int ldx, int group, int ldy) {
+    qmmf_rht4_body<16, 64, true, false, false, true, 1, true>(x, w, bs, row_scale, out, nullptr, M, N, K, 1, npad, ldx, group, ldy, int(blockIdx.x));
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_qmmf_rht4_pair_16_ix(
+        const __nv_bfloat16* __restrict__ x,
+        const unsigned char* __restrict__ w0, const uint8_t* __restrict__ bs0, const float* __restrict__ rs0, void* __restrict__ out0,
+        const unsigned char* __restrict__ w1, const uint8_t* __restrict__ bs1, const float* __restrict__ rs1, void* __restrict__ out1,
+        int M, int N, int K, int SK, int npad, int ldx, int group, int half_blocks) {
+    (void)SK;
+    const int bx = int(blockIdx.x);
+    const bool second = bx >= half_blocks;
+    qmmf_rht4_body<16, 32, false, false, false, false, 1, true>(
+        x, second ? w1 : w0, second ? bs1 : bs0, second ? rs1 : rs0, second ? out1 : out0, nullptr,
+        M, N, K, 1, npad, ldx, group, N, second ? (bx - half_blocks) : bx);
+}
