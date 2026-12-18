@@ -380,6 +380,10 @@ pub const v191_prose_mtp_depth_env = "TF_THOR_V191_PROSE_MTP_DEPTH";
 pub const v191_prose_mtp_hard_env = "TF_THOR_V191_PROSE_MTP_HARD";
 pub const v191_prose_mtp_min_rounds_env = "TF_THOR_V191_PROSE_MTP_MIN_ROUNDS";
 pub const v191_prose_mtp_warm_guard_env = "TF_THOR_V191_PROSE_MTP_WARM_GUARD";
+// V24 opt-in Decode-Saturation levers (ALL strictly default OFF = 0 -> bit-exact V23-Final invariance):
+pub const v24_fix_warm_sink_env = "TF_THOR_V24_FIX_WARM_SINK";
+pub const v24_dspark24_all_graph_env = "TF_THOR_V24_DSPARK24_ALL_GRAPH";
+pub const v24_tree_m16_env = "TF_THOR_V24_TREE_M16";
 
 pub fn parseBoolEnv(raw: ?[]const u8) bool {
     const s = raw orelse return false;
@@ -416,9 +420,43 @@ pub fn v19TreeMFor(raw: ?[]const u8) u32 {
     return if (v >= 8) @min(@as(u32, 16), v) else 0;
 }
 
+pub fn v24FixWarmSinkEnabledFor(raw: ?[]const u8) bool {
+    return parseBoolEnv(raw);
+}
+
+pub fn v24FixWarmSinkEnabled() bool {
+    const raw = if (std.c.getenv(v24_fix_warm_sink_env)) |v| std.mem.span(v) else null;
+    return v24FixWarmSinkEnabledFor(raw);
+}
+
+pub fn v24Dspark24AllGraphEnabledFor(raw: ?[]const u8) bool {
+    return parseBoolEnv(raw);
+}
+
+pub fn v24Dspark24AllGraphEnabled() bool {
+    const raw = if (std.c.getenv(v24_dspark24_all_graph_env)) |v| std.mem.span(v) else null;
+    return v24Dspark24AllGraphEnabledFor(raw);
+}
+
+pub fn v24TreeM16EnabledFor(raw: ?[]const u8) bool {
+    return parseBoolEnv(raw);
+}
+
+pub fn v24TreeM16Enabled() bool {
+    const raw = if (std.c.getenv(v24_tree_m16_env)) |v| std.mem.span(v) else null;
+    return v24TreeM16EnabledFor(raw);
+}
+
+pub fn resolveTreeM(v19_raw: ?[]const u8, v24_m16_raw: ?[]const u8) u32 {
+    const m19 = v19TreeMFor(v19_raw);
+    if (m19 > 0) return m19;
+    return if (v24TreeM16EnabledFor(v24_m16_raw)) 16 else 0;
+}
+
 pub fn v19TreeM() u32 {
-    const raw = if (std.c.getenv(v19_tree_m_env)) |v| std.mem.span(v) else null;
-    return v19TreeMFor(raw);
+    const raw19 = if (std.c.getenv(v19_tree_m_env)) |v| std.mem.span(v) else null;
+    const raw24 = if (std.c.getenv(v24_tree_m16_env)) |v| std.mem.span(v) else null;
+    return resolveTreeM(raw19, raw24);
 }
 
 /// ALDRISE DSpark-24 4-Specialist Pool Domain Routing (credit: ALDRISE @robertjala, dspark_pool_classify.h).
@@ -592,6 +630,7 @@ pub const TreeProposal16 = struct {
             var best_score: f32 = 0.02;
             var best_parent: u8 = 0;
             var best_tok: u32 = 0;
+            var found_sib = false;
             var sp_cum: f32 = 1.0;
             for (0..spine_len) |s| {
                 const par: u8 = if (s == 0) 0 else spine_ids[s - 1];
@@ -611,11 +650,12 @@ pub const TreeProposal16 = struct {
                         best_score = sc;
                         best_parent = par;
                         best_tok = tok;
+                        found_sib = true;
                     }
                 }
                 sp_cum *= top_probs[s][0];
             }
-            if (best_tok == 0) break;
+            if (!found_sib) break;
             const idx = t.nodes;
             t.tokens[idx] = best_tok;
             t.parents[idx] = @intCast(best_parent);
@@ -624,6 +664,25 @@ pub const TreeProposal16 = struct {
             t.nodes += 1;
         }
         return t;
+    }
+
+    /// Verify strict topological DAG, root invariant, depth consistency, ancestor bitmasks, and unique siblings.
+    pub fn validate(t: *const TreeProposal16) bool {
+        if (t.nodes == 0 or t.nodes > 16) return false;
+        if (t.parents[0] != -1 or t.depths[0] != 0 or t.tree_mask[0] != 1) return false;
+        for (1..t.nodes) |ni| {
+            const p_i8 = t.parents[ni];
+            if (p_i8 < 0) return false;
+            const p: usize = @intCast(p_i8);
+            if (p >= ni) return false;
+            if (t.depths[ni] != t.depths[p] + 1) return false;
+            const want_mask: u16 = t.tree_mask[p] | (@as(u16, 1) << @intCast(ni));
+            if (t.tree_mask[ni] != want_mask) return false;
+            for (1..ni) |prev| {
+                if (t.parents[prev] == p_i8 and t.tokens[prev] == t.tokens[ni]) return false;
+            }
+        }
+        return true;
     }
 };
 
@@ -867,6 +926,21 @@ pub fn allowSoloProseMtpLatch(
         if (mean_kept < ema_thresh) return true;
     }
     return false;
+}
+
+/// V24 SG-1 (`TF_THOR_V24_FIX_WARM_SINK=1`): determines whether DSpark's KV ring has enough prompt
+/// context to allow `PROSE_MTP` auto-latching under `WARM_GUARD=1` (prevents `cached=15` chat-template
+/// deadlock while still guarding un-restored warm code repeats where DSpark saw only a few tail tokens).
+pub fn isDsparkPromptKvWarm(
+    sink_pins_valid: bool,
+    v24_fix_warm_sink: bool,
+    prompt_absorbed_rows: u32,
+    prompt_len: usize,
+) bool {
+    if (sink_pins_valid) return true;
+    if (!v24_fix_warm_sink) return false;
+    if (prompt_absorbed_rows >= 32) return true;
+    return prompt_len > 0 and @as(usize, prompt_absorbed_rows) * 2 >= prompt_len;
 }
 
 pub fn chooseSoloDraftDepth(req_depth: u32, adapt_on: bool, ema_chosen_m: f64, last_chosen_m: u32) u32 {
@@ -1326,11 +1400,160 @@ pub const HoldGraphKey = struct {
     n_splits: u8,
     scratch_gen: u32,
     solo_shortlist: bool = false,
+    /// V24 SG-3: 4 per-specialist solo graph slots (0=deep, 1=think, 2=webpy, 3=go).
+    specialist_idx: u8 = 0,
+    /// V24 SG-1/SG-3: separate captured graph when PHOTON `sink_pins=32` attention is active.
+    use_sink: bool = false,
 };
+
+pub fn canUseSoloHoldGraph(
+    solo_hold_graph: bool,
+    solo_shortlist_graph: bool,
+    v24_all_graph: bool,
+    specialist_idx: u8,
+    holds_len: usize,
+) bool {
+    if (holds_len != 1) return false;
+    if (v24_all_graph) return specialist_idx < 4;
+    return (solo_hold_graph or solo_shortlist_graph) and specialist_idx == 0;
+}
 
 pub fn canUseSoloShortlistGraph(enabled: bool, b_cnt: usize, temp: f32, shortlist_k: u32, has_kernels: bool) bool {
     return enabled and b_cnt == 1 and temp == 0.0 and shortlist_k > 0 and has_kernels;
 }
+
+// ---- V24 SG-1 In-Drafter DSpark KV-Ring & PHOTON Sink-Pin Prefix Cache -------------------------
+
+pub const max_kv_prefix_entries: usize = 8;
+pub const max_kv_prefix_tokens: usize = 131072;
+
+pub const KvPrefixRestoreKind = enum(u8) {
+    none = 0,
+    full_ring = 1,
+    prefix_rows = 2,
+    sinks_only = 3,
+};
+
+pub const KvPrefixMatch = struct {
+    entry_idx: usize = 0,
+    kind: KvPrefixRestoreKind = .none,
+    copy_rows: usize = 0,
+    ctx_min_pos: i64 = -1,
+    sink_pins_valid: bool = false,
+    restored_rows: u32 = 0,
+};
+
+pub const KvPrefixMeta = struct {
+    tokens: []const u32 = &.{},
+    absorbed_end: usize = 0,
+    ctx_min_pos: i64 = -1,
+    sink_pins_valid: bool = false,
+    sink_pins: u32 = 0,
+    specialist_idx: u8 = 0,
+    last_used_seq: u64 = 0,
+};
+
+/// Pure prefix matcher for DSpark KV-ring & PHOTON sink-pin restoration on warm prefix resume (`resumed > 0`).
+/// Guarantees ring-layout equality (`specialist_idx` and `sink_pins`) and never exposes overwritten ring positions.
+pub fn selectKvPrefixMatch(
+    entries: []const KvPrefixMeta,
+    specialist_idx: u8,
+    want_sink_pins: u32,
+    prompt_ids: []const u32,
+    resumed: usize,
+) KvPrefixMatch {
+    if (resumed == 0 or resumed > prompt_ids.len) return .{};
+    var best: KvPrefixMatch = .{};
+    var best_seq: u64 = 0;
+
+    for (entries, 0..) |e, idx| {
+        if (e.absorbed_end == 0 or e.specialist_idx != specialist_idx or e.sink_pins != want_sink_pins) continue;
+        const sp: usize = @intCast(e.sink_pins);
+        const w_loc: usize = ring_cap - sp;
+        const min_pos_u: usize = if (e.ctx_min_pos > 0) @intCast(e.ctx_min_pos) else 0;
+        const valid_tail_lo: usize = @max(min_pos_u, e.absorbed_end -| w_loc);
+
+        var cand: KvPrefixMatch = .{};
+        const prefix_exact = resumed <= e.absorbed_end and resumed <= e.tokens.len and std.mem.eql(u32, e.tokens[0..resumed], prompt_ids[0..resumed]);
+        if (prefix_exact) {
+            const pinned_prefix = sp > 0 and e.sink_pins_valid and resumed <= sp;
+            const small_unwrapped = min_pos_u == 0 and e.absorbed_end <= ring_cap and resumed <= 64;
+            if (pinned_prefix or small_unwrapped) {
+                cand = .{
+                    .entry_idx = idx,
+                    .kind = .prefix_rows,
+                    .copy_rows = resumed,
+                    .ctx_min_pos = 0,
+                    .sink_pins_valid = e.sink_pins_valid or min_pos_u == 0,
+                    .restored_rows = @intCast(resumed),
+                };
+            } else if (resumed >= valid_tail_lo) {
+                const tail_rows = @min(w_loc, resumed - valid_tail_lo);
+                const sink_bonus: usize = if (sp > 0 and e.sink_pins_valid and valid_tail_lo > sp) sp else 0;
+                cand = .{
+                    .entry_idx = idx,
+                    .kind = .full_ring,
+                    .copy_rows = ring_cap,
+                    .ctx_min_pos = @intCast(valid_tail_lo),
+                    .sink_pins_valid = e.sink_pins_valid,
+                    .restored_rows = @intCast(@min(ring_cap, tail_rows + sink_bonus)),
+                };
+            }
+        }
+        if (cand.kind == .none and sp > 0 and e.sink_pins_valid and resumed >= sp and e.tokens.len >= sp and prompt_ids.len >= sp and std.mem.eql(u32, e.tokens[0..sp], prompt_ids[0..sp])) {
+            cand = .{
+                .entry_idx = idx,
+                .kind = .sinks_only,
+                .copy_rows = sp,
+                .ctx_min_pos = -1,
+                .sink_pins_valid = true,
+                .restored_rows = e.sink_pins,
+            };
+        }
+        if (cand.kind == .none) continue;
+
+        const better = best.kind == .none or
+            (cand.kind != .sinks_only and best.kind == .sinks_only) or
+            ((cand.kind == .sinks_only) == (best.kind == .sinks_only) and
+            (cand.restored_rows > best.restored_rows or
+                (cand.restored_rows == best.restored_rows and e.last_used_seq > best_seq)));
+        if (better) {
+            best = cand;
+            best_seq = e.last_used_seq;
+        }
+    }
+    return best;
+}
+
+const KvPrefixEntry = struct {
+    kv_ring: cuda.DeviceBuffer,
+    tokens: []u32 = &.{},
+    absorbed_end: usize = 0,
+    ctx_min_pos: i64 = -1,
+    sink_pins_valid: bool = false,
+    sink_pins: u32 = 0,
+    specialist_idx: u8 = 0,
+    last_used_seq: u64 = 0,
+
+    fn meta(self: *const KvPrefixEntry) KvPrefixMeta {
+        return .{
+            .tokens = self.tokens,
+            .absorbed_end = self.absorbed_end,
+            .ctx_min_pos = self.ctx_min_pos,
+            .sink_pins_valid = self.sink_pins_valid,
+            .sink_pins = self.sink_pins,
+            .specialist_idx = self.specialist_idx,
+            .last_used_seq = self.last_used_seq,
+        };
+    }
+
+    fn free(self: *KvPrefixEntry, gpa: std.mem.Allocator) void {
+        if (self.tokens.len > 0) gpa.free(self.tokens);
+        self.tokens = &.{};
+        self.kv_ring.free();
+        self.absorbed_end = 0;
+    }
+};
 
 pub fn isHoldGraphCanonicalB(b_cnt: usize) bool {
     return b_cnt == 1 or b_cnt == 2 or b_cnt == 4 or b_cnt == 8 or b_cnt == 16 or b_cnt == 24 or b_cnt == 32 or b_cnt == 48 or b_cnt == 64 or b_cnt == 96 or b_cnt == 128;
@@ -1633,6 +1856,8 @@ const BatchKernels = struct {
     dp4a_score_topk_batch_t8: ?cuda.Function = null,
     // V16.5 optional INT8 MMA Top-8 + LSE kernel (opt-in behind TF_THOR_V165_DSPARK_MMA_TOPK=1)
     dp4a_score_topk_batch_v165: ?cuda.Function = null,
+    // V24 SG-1/SG-3 optional PHOTON sink-pinned batched Split-K attention for 100% graphed DSpark-24
+    attn_splitk_ring_batch_sink: ?cuda.Function = null,
 
     fn resolveOptional(m: cuda.Module) ?BatchKernels {
         return .{
@@ -1655,6 +1880,7 @@ const BatchKernels = struct {
             .quant_h2_mxfp8 = m.function("tf_dspark16_quant_h2_mxfp8") catch null,
             .dp4a_score_topk_batch_t8 = m.function("tf_dspark16_dp4a_score_topk_batch_t8") catch null,
             .dp4a_score_topk_batch_v165 = m.function("tf_dspark16_dp4a_score_topk_batch_v165") catch null,
+            .attn_splitk_ring_batch_sink = m.function("tf_dspark16_attn_splitk_ring_batch_sink") catch null,
         };
     }
 };
@@ -2516,6 +2742,10 @@ const StreamState = struct {
     solo_dspark_kept_sum: u64 = 0,
     solo_ema_kept: f64 = 2.5,
     use_mtp_solo: bool = false,
+    /// V24 SG-1 per-stream warm KV-prefix restoration & absorbed-row tracking.
+    kv_prefix_checked: bool = false,
+    prompt_absorbed_rows: u32 = 0,
+    ring_sink_pins_used: u32 = 0,
 };
 
 const Stats = struct {
@@ -2703,6 +2933,11 @@ pub const DSpark16 = struct {
     v191_prose_mtp_hard: bool = false,
     v191_prose_mtp_min_rounds: u32 = 8,
     v191_prose_mtp_warm_guard: bool = false,
+    // V24 opt-in Decode-Saturation levers (default OFF -> bit-exact V23-Final invariance)
+    v24_fix_warm_sink: bool = false,
+    v24_dspark24_all_graph: bool = false,
+    kv_prefix_cache: [max_kv_prefix_entries]?KvPrefixEntry = @splat(null),
+    kv_prefix_seq: u64 = 0,
     stats: Stats = .{},
     vtable: lanes.drafter.Drafter.VTable = undefined,
 
@@ -2774,7 +3009,182 @@ pub const DSpark16 = struct {
     pub fn lastTreeProposal(p: *anyopaque, s: *lanes.Stream) ?TreeProposal16 {
         const self = of(p);
         const st = self.streams.getPtr(s) orelse return null;
-        return if (st.held_tree.nodes > 0) st.held_tree else null;
+        return if (st.held_tree.nodes > 0 and st.held_tree.validate()) st.held_tree else null;
+    }
+
+    pub fn treeM(p: *const anyopaque) u32 {
+        const self: *const DSpark16 = @ptrCast(@alignCast(p));
+        return self.v19_tree_m;
+    }
+
+    fn copyKvRingPrefixRows(self: *DSpark16, dst_ring: u64, src_ring: u64, n_rows: usize) !void {
+        if (n_rows == 0) return;
+        const row_bytes: usize = @as(usize, self.cfg.num_kv_heads) * @as(usize, self.cfg.head_dim) * 2;
+        const copy_bytes: usize = @min(n_rows, ring_cap) * row_bytes;
+        const layer_kv_bytes = self.layerKvBytes();
+        for (0..self.cfg.num_layers) |dl| {
+            for (0..2) |kv| {
+                const off = (dl * 2 + kv) * layer_kv_bytes;
+                try self.d.check(
+                    self.d.api.cuMemcpyDtoDAsync_v2(dst_ring + off, src_ring + off, copy_bytes, self.stream.handle),
+                    "cuMemcpyDtoDAsync",
+                );
+            }
+        }
+    }
+
+    fn tryRestoreKvPrefix(self: *DSpark16, st: *StreamState, w: WeightView, it: lanes.drafter.Absorb) !void {
+        if (!self.v24_fix_warm_sink or !it.prompt or st.kv_prefix_checked or it.start == 0) return;
+        st.kv_prefix_checked = true;
+        if (st.kv_ring.ptr == 0 or st.kv_ring.len == 0) return;
+        const prompt_ids = it.stream.prompt();
+        const resumed: usize = @intCast(it.start);
+        if (resumed == 0 or resumed > prompt_ids.len) return;
+
+        var metas: [max_kv_prefix_entries]KvPrefixMeta = @splat(.{});
+        var n_metas: usize = 0;
+        var slot_map: [max_kv_prefix_entries]usize = undefined;
+        for (&self.kv_prefix_cache, 0..) |*slot, i| {
+            if (slot.*) |*e| {
+                metas[n_metas] = e.meta();
+                slot_map[n_metas] = i;
+                n_metas += 1;
+            }
+        }
+        if (n_metas == 0) return;
+
+        const want_sink_pins: u32 = if (w.photon_sink_pins > 0 and self.k.prep_qkv_rope_ring_sink != null) w.photon_sink_pins else 0;
+        var m = selectKvPrefixMatch(metas[0..n_metas], st.specialist_idx, want_sink_pins, prompt_ids, resumed);
+        if (m.kind == .none and want_sink_pins > 0 and self.v191_fix_sink) {
+            m = selectKvPrefixMatch(metas[0..n_metas], st.specialist_idx, 0, prompt_ids, resumed);
+        }
+        if (m.kind == .none) return;
+
+        const slot_idx = slot_map[m.entry_idx];
+        const entry = &(self.kv_prefix_cache[slot_idx].?);
+        self.kv_prefix_seq += 1;
+        entry.last_used_seq = self.kv_prefix_seq;
+
+        switch (m.kind) {
+            .none => return,
+            .full_ring => {
+                const bytes = @min(st.kv_ring.len, entry.kv_ring.len);
+                try self.d.check(
+                    self.d.api.cuMemcpyDtoDAsync_v2(st.kv_ring.ptr, entry.kv_ring.ptr, bytes, self.stream.handle),
+                    "cuMemcpyDtoDAsync",
+                );
+                st.sync.ctx_min_pos = m.ctx_min_pos;
+                st.sync.dspark_synced = true;
+                st.sync.mtp_synced = false;
+                st.sink_pins_valid = m.sink_pins_valid;
+                st.ring_sink_pins_used = entry.sink_pins;
+                st.prompt_absorbed_rows = @max(st.prompt_absorbed_rows, m.restored_rows);
+            },
+            .prefix_rows => {
+                try self.copyKvRingPrefixRows(st.kv_ring.ptr, entry.kv_ring.ptr, m.copy_rows);
+                st.sync.ctx_min_pos = 0;
+                st.sync.dspark_synced = true;
+                st.sync.mtp_synced = false;
+                st.sink_pins_valid = m.sink_pins_valid;
+                st.ring_sink_pins_used = entry.sink_pins;
+                st.prompt_absorbed_rows = @max(st.prompt_absorbed_rows, m.restored_rows);
+            },
+            .sinks_only => {
+                try self.copyKvRingPrefixRows(st.kv_ring.ptr, entry.kv_ring.ptr, m.copy_rows);
+                st.sink_pins_valid = true;
+                st.ring_sink_pins_used = entry.sink_pins;
+                st.prompt_absorbed_rows = @max(st.prompt_absorbed_rows, m.restored_rows);
+            },
+        }
+    }
+
+    fn saveKvPrefix(self: *DSpark16, st: *const StreamState, it: lanes.drafter.Absorb, total: usize) void {
+        if (!self.v24_fix_warm_sink or !it.prompt or it.rows != null) return;
+        if (st.kv_ring.ptr == 0 or st.kv_ring.len == 0) return;
+        const prompt_ids = it.stream.prompt();
+        if (prompt_ids.len < 8 or prompt_ids.len > max_kv_prefix_tokens) return;
+        if (it.start + total < prompt_ids.len) return;
+        if (st.prompt_absorbed_rows < 8 and !st.sink_pins_valid) return;
+
+        var target_idx: ?usize = null;
+        var oldest_idx: usize = 0;
+        var oldest_seq: u64 = std.math.maxInt(u64);
+        for (&self.kv_prefix_cache, 0..) |*slot, i| {
+            if (slot.*) |*e| {
+                if (e.specialist_idx == st.specialist_idx and
+                    e.sink_pins == st.ring_sink_pins_used and
+                    e.absorbed_end == prompt_ids.len and
+                    e.tokens.len == prompt_ids.len and
+                    std.mem.eql(u32, e.tokens, prompt_ids))
+                {
+                    if (e.sink_pins_valid == st.sink_pins_valid and e.ctx_min_pos == st.sync.ctx_min_pos) {
+                        self.kv_prefix_seq += 1;
+                        e.last_used_seq = self.kv_prefix_seq;
+                        return;
+                    }
+                    target_idx = i;
+                    break;
+                }
+                if (e.last_used_seq < oldest_seq) {
+                    oldest_seq = e.last_used_seq;
+                    oldest_idx = i;
+                }
+            } else if (target_idx == null) {
+                target_idx = i;
+            }
+        }
+        const idx = target_idx orelse oldest_idx;
+        const tok_copy = self.gpa.dupe(u32, prompt_ids) catch return;
+        const want_bytes = self.streamKvBytes();
+
+        if (self.kv_prefix_cache[idx]) |*existing| {
+            if (existing.kv_ring.len != want_bytes) {
+                existing.free(self.gpa);
+                self.kv_prefix_cache[idx] = null;
+            } else {
+                self.d.check(
+                    self.d.api.cuMemcpyDtoDAsync_v2(existing.kv_ring.ptr, st.kv_ring.ptr, want_bytes, self.stream.handle),
+                    "cuMemcpyDtoDAsync",
+                ) catch {
+                    self.gpa.free(tok_copy);
+                    return;
+                };
+                if (existing.tokens.len > 0) self.gpa.free(existing.tokens);
+                self.kv_prefix_seq += 1;
+                existing.tokens = tok_copy;
+                existing.absorbed_end = prompt_ids.len;
+                existing.ctx_min_pos = st.sync.ctx_min_pos;
+                existing.sink_pins_valid = st.sink_pins_valid;
+                existing.sink_pins = st.ring_sink_pins_used;
+                existing.specialist_idx = st.specialist_idx;
+                existing.last_used_seq = self.kv_prefix_seq;
+                return;
+            }
+        }
+
+        var ring_buf = cuda.DeviceBuffer.alloc(self.d, want_bytes) catch {
+            self.gpa.free(tok_copy);
+            return;
+        };
+        self.d.check(
+            self.d.api.cuMemcpyDtoDAsync_v2(ring_buf.ptr, st.kv_ring.ptr, want_bytes, self.stream.handle),
+            "cuMemcpyDtoDAsync",
+        ) catch {
+            ring_buf.free();
+            self.gpa.free(tok_copy);
+            return;
+        };
+        self.kv_prefix_seq += 1;
+        self.kv_prefix_cache[idx] = .{
+            .kv_ring = ring_buf,
+            .tokens = tok_copy,
+            .absorbed_end = prompt_ids.len,
+            .ctx_min_pos = st.sync.ctx_min_pos,
+            .sink_pins_valid = st.sink_pins_valid,
+            .sink_pins = st.ring_sink_pins_used,
+            .specialist_idx = st.specialist_idx,
+            .last_used_seq = self.kv_prefix_seq,
+        };
     }
 
     fn layerKvBytes(self: *const DSpark16) usize {
@@ -3263,7 +3673,14 @@ pub const DSpark16 = struct {
         const total: usize = if (it.rows) |r| r.len else it.features.rows;
         if (total == 0) return;
         const w = self.weightsFor(st.specialist_idx);
-        if (it.start == 0) st.sink_pins_valid = true;
+        if (it.start == 0) {
+            st.sink_pins_valid = true;
+            st.kv_prefix_checked = true;
+        } else {
+            try self.tryRestoreKvPrefix(st, w, it);
+        }
+        const use_sink_here = w.photon_sink_pins > 0 and self.k.prep_qkv_rope_ring_sink != null and (!self.v191_fix_sink or st.sink_pins_valid);
+        st.ring_sink_pins_used = if (use_sink_here) w.photon_sink_pins else 0;
 
         // PHOTON R-pinned ring (R=32): on long prompt chunks starting below R, pin [0..R) first,
         // then absorb only the final W_loc = ring_cap - R rows (zero intra-ring overwrite of sink slots!).
@@ -3276,6 +3693,10 @@ pub const DSpark16 = struct {
             st.sync.onEnterDsparkAbsorb(@intCast(it.start + (if (prefix_n > 0) @as(usize, 0) else tail_skip)));
             if (prefix_n > 0) try self.absorbOneRange(st, w, it, 0, prefix_n);
             try self.absorbOneRange(st, w, it, tail_skip, tail_n);
+            if (it.prompt) {
+                st.prompt_absorbed_rows = @intCast(@min(ring_cap, @as(usize, st.prompt_absorbed_rows) + prefix_n + tail_n));
+                self.saveKvPrefix(st, it, total);
+            }
             return;
         }
 
@@ -3285,6 +3706,10 @@ pub const DSpark16 = struct {
         const first_pos: i64 = @intCast(it.start + skip);
         st.sync.onEnterDsparkAbsorb(first_pos);
         try self.absorbOneRange(st, w, it, skip, effective);
+        if (it.prompt) {
+            st.prompt_absorbed_rows = @intCast(@min(ring_cap, @as(usize, st.prompt_absorbed_rows) + effective));
+            self.saveKvPrefix(st, it, total);
+        }
     }
 
     fn runBackbone(self: *DSpark16, st: *const StreamState, w: WeightView, anchor_pos: i64, bs: usize) !void {
@@ -4021,9 +4446,22 @@ pub const DSpark16 = struct {
             const st = self.streams.getPtr(it.stream) orelse return error.UnknownStream;
             const total: usize = if (it.rows) |r| r.len else it.features.rows;
             if (total == 0) continue;
+            if (self.v24_fix_warm_sink) {
+                if (it.start == 0) {
+                    st.sink_pins_valid = true;
+                    st.kv_prefix_checked = true;
+                } else if (it.prompt and items.len == 1) {
+                    const w0 = self.weightsFor(st.specialist_idx);
+                    try self.tryRestoreKvPrefix(st, w0, it);
+                }
+                st.ring_sink_pins_used = 0;
+            }
             const skip: usize = if (it.rows == null and total > ring_cap) total - ring_cap else 0;
             const first_pos: i64 = @intCast(it.start + skip);
             st.sync.onEnterDsparkAbsorb(first_pos);
+            if (it.prompt) {
+                st.prompt_absorbed_rows = @intCast(@min(ring_cap, @as(usize, st.prompt_absorbed_rows) + (total - skip)));
+            }
 
             const norm_opt = if (self.fc_hc4 != null) it.features.normalized else null;
             var idx: usize = skip;
@@ -4062,6 +4500,13 @@ pub const DSpark16 = struct {
         if (m_cur > 0) {
             try self.flushAbsorbBatchTile(bk, bs, m_cur, any_hc4);
         }
+        if (self.v24_fix_warm_sink and items.len == 1) {
+            const it0 = items[0];
+            if (it0.prompt) if (self.streams.getPtr(it0.stream)) |st0| {
+                const tot0: usize = if (it0.rows) |r| r.len else it0.features.rows;
+                self.saveKvPrefix(st0, it0, tot0);
+            };
+        }
     }
 
     fn launchHoldBatchBody(
@@ -4076,6 +4521,8 @@ pub const DSpark16 = struct {
         t_tiles: usize,
         n_splits: usize,
         solo_shortlist: bool,
+        specialist_idx: u8,
+        use_sink: bool,
     ) !void {
         const h_dim: usize = self.cfg.hidden_size;
         const inter: usize = self.cfg.intermediate_size;
@@ -4083,21 +4530,23 @@ pub const DSpark16 = struct {
         const hkv: usize = self.cfg.num_kv_heads;
         const qkv_dim: usize = (hq + 2 * hkv) * self.cfg.head_dim;
         const layer_kv_bytes = self.layerKvBytes();
+        const w = self.weightsFor(specialist_idx);
+        const allow_mx8 = specialist_idx == 0 and !(self.v24_dspark24_all_graph and b_cnt == 1);
 
         // 2. Batched Embed + Layer-0 RMSNorm
         try self.run(self.k.embed_rmsnorm, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, .{
             self.embed_table,
             bs.d_tok_ids.ptr,
-            self.layers[0].input_ln_w.ptr,
+            w.layers[0].input_ln_w.ptr,
             bs.dr_x.ptr,
             bs.dr_norm.ptr,
             @as(c_int, @intCast(m_tot)),
             self.cfg.rms_norm_eps,
         });
 
-        // 3. Batched 5-layer Had-32 backbone — V15-C3 MXFP8 tcgen05 when m_tot >= min_m, else Q3!
+        // 3. Batched 5-layer Had-32 backbone — V15-C3 MXFP8 tcgen05 when allow_mx8 and m_tot >= min_m, else Q3!
         for (0..self.cfg.num_layers) |dl| {
-            const ly = &self.layers[dl];
+            const ly = &w.layers[dl];
             try self.convProjBatch(bs.dr_norm.ptr, ly.attn_conv_proj.ptr, bs.dr_conv_dyn.ptr, m_tot);
             try self.run(bk.conv_prepare_batch, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, .{
                 bs.dr_norm.ptr,
@@ -4108,10 +4557,10 @@ pub const DSpark16 = struct {
                 @as(c_int, @intCast(bs_stride)),
                 @as(c_int, @intCast(m_tot)),
             });
-            const used_qkv_mx8 = if (self.mx8) |*mx|
+            const used_qkv_mx8 = if (allow_mx8) (if (self.mx8) |*mx|
                 try self.tryGemmMx8Batch(bk, bs.dr_conv_h2.ptr, bs.dr_conv_sc.ptr, mx.layers[dl].w_qkv.qPtr(), mx.layers[dl].w_qkv.sfPtr(), bs.dr_qkv.ptr, m_tot, qkv_dim, h_dim)
             else
-                false;
+                false) else false;
             if (!used_qkv_mx8) {
                 try self.gemmQ3Batch(
                     bk,
@@ -4144,23 +4593,44 @@ pub const DSpark16 = struct {
                 @as(c_int, @intCast(hkv)),
             });
             const layer_kv_off: u64 = @intCast(dl * 2 * layer_kv_bytes);
-            try self.run(bk.attn_splitk_ring_batch, .{ n_splits, hkv, b_cnt * t_tiles }, .{ 256, 1, 1 }, .{
-                bs.dr_q.ptr,
-                bs.attn_lanes.ptr,
-                layer_kv_off,
-                @as(u64, @intCast(layer_kv_bytes)),
-                bs.dr_k_blk.ptr,
-                bs.dr_v_blk.ptr,
-                bs.dr_part_o.ptr,
-                bs.dr_part_m.ptr,
-                bs.dr_part_l.ptr,
-                @as(c_int, @intCast(b_cnt)),
-                @as(c_int, @intCast(bs_stride)),
-                @as(c_int, @intCast(hq)),
-                @as(c_int, @intCast(hkv)),
-                @as(c_int, if (self.cfg.is_causal) 1 else 0),
-                @as(c_int, @intCast(n_splits)),
-            });
+            if (use_sink) {
+                try self.run(bk.attn_splitk_ring_batch_sink.?, .{ n_splits, hkv, b_cnt * t_tiles }, .{ 256, 1, 1 }, .{
+                    bs.dr_q.ptr,
+                    bs.attn_lanes.ptr,
+                    layer_kv_off,
+                    @as(u64, @intCast(layer_kv_bytes)),
+                    bs.dr_k_blk.ptr,
+                    bs.dr_v_blk.ptr,
+                    bs.dr_part_o.ptr,
+                    bs.dr_part_m.ptr,
+                    bs.dr_part_l.ptr,
+                    @as(c_int, @intCast(b_cnt)),
+                    @as(c_int, @intCast(bs_stride)),
+                    @as(c_int, @intCast(hq)),
+                    @as(c_int, @intCast(hkv)),
+                    @as(c_int, if (self.cfg.is_causal) 1 else 0),
+                    @as(c_int, @intCast(n_splits)),
+                    @as(c_int, @intCast(w.photon_sink_pins)),
+                });
+            } else {
+                try self.run(bk.attn_splitk_ring_batch, .{ n_splits, hkv, b_cnt * t_tiles }, .{ 256, 1, 1 }, .{
+                    bs.dr_q.ptr,
+                    bs.attn_lanes.ptr,
+                    layer_kv_off,
+                    @as(u64, @intCast(layer_kv_bytes)),
+                    bs.dr_k_blk.ptr,
+                    bs.dr_v_blk.ptr,
+                    bs.dr_part_o.ptr,
+                    bs.dr_part_m.ptr,
+                    bs.dr_part_l.ptr,
+                    @as(c_int, @intCast(b_cnt)),
+                    @as(c_int, @intCast(bs_stride)),
+                    @as(c_int, @intCast(hq)),
+                    @as(c_int, @intCast(hkv)),
+                    @as(c_int, if (self.cfg.is_causal) 1 else 0),
+                    @as(c_int, @intCast(n_splits)),
+                });
+            }
             try self.run(self.k.attn_merge_had32, .{ m_tot, hq, 1 }, .{ 32, 1, 1 }, .{
                 bs.dr_part_o.ptr,
                 bs.dr_part_m.ptr,
@@ -4169,10 +4639,10 @@ pub const DSpark16 = struct {
                 @as(c_int, @intCast(hq)),
                 @as(c_int, @intCast(n_splits)),
             });
-            const used_o_mx8 = if (self.mx8) |*mx|
+            const used_o_mx8 = if (allow_mx8) (if (self.mx8) |*mx|
                 try self.tryGemmMx8Batch(bk, bs.dr_attn_h2.ptr, 0, mx.layers[dl].w_o.qPtr(), mx.layers[dl].w_o.sfPtr(), bs.dr_sub_out.ptr, m_tot, h_dim, h_dim)
             else
-                false;
+                false) else false;
             if (!used_o_mx8) {
                 try self.gemmQ3Batch(
                     bk,
@@ -4212,10 +4682,10 @@ pub const DSpark16 = struct {
                 @as(c_int, @intCast(bs_stride)),
                 @as(c_int, @intCast(m_tot)),
             });
-            const used_gu_mx8 = if (self.mx8) |*mx|
+            const used_gu_mx8 = if (allow_mx8) (if (self.mx8) |*mx|
                 try self.tryGemmMx8Batch(bk, bs.dr_conv_h2.ptr, bs.dr_conv_sc.ptr, mx.layers[dl].w_gu.qPtr(), mx.layers[dl].w_gu.sfPtr(), bs.dr_gu.ptr, m_tot, 2 * inter, h_dim)
             else
-                false;
+                false) else false;
             if (!used_gu_mx8) {
                 try self.gemmQ3Batch(
                     bk,
@@ -4240,10 +4710,10 @@ pub const DSpark16 = struct {
                 @as(c_int, @intCast(m_tot)),
                 @as(c_int, @intCast(inter)),
             });
-            const used_dn_mx8 = if (self.mx8) |*mx|
+            const used_dn_mx8 = if (allow_mx8) (if (self.mx8) |*mx|
                 try self.tryGemmMx8Batch(bk, bs.dr_act_h2.ptr, 0, mx.layers[dl].w_dn.qPtr(), mx.layers[dl].w_dn.sfPtr(), bs.dr_sub_out.ptr, m_tot, h_dim, inter)
             else
-                false;
+                false) else false;
             if (!used_dn_mx8) {
                 try self.gemmQ3Batch(
                     bk,
@@ -4262,7 +4732,7 @@ pub const DSpark16 = struct {
                     ly.w_dn.ws2,
                 );
             }
-            const next_nw = if (dl + 1 < self.cfg.num_layers) self.layers[dl + 1].input_ln_w.ptr else self.norm_w.ptr;
+            const next_nw = if (dl + 1 < self.cfg.num_layers) w.layers[dl + 1].input_ln_w.ptr else w.norm_w;
             try self.run(bk.conv_finish_res_norm_batch, .{ m_tot, 1, 1 }, .{ 256, 1, 1 }, .{
                 bs.dr_sub_out.ptr,
                 ly.mlp_conv_base.ptr,
@@ -4292,53 +4762,64 @@ pub const DSpark16 = struct {
             @as(c_int, @intCast(max_d)),
         });
 
-        const used_lm_mx8 = if (self.mx8) |*mx|
+        const used_lm_mx8 = if (allow_mx8) (if (self.mx8) |*mx|
             try self.tryGemmMx8Batch(bk, bs.pred_had_h2.ptr, bs.pred_sc.ptr, mx.lm_head.qPtr(), mx.lm_head.sfPtr(), bs.base_bf16.ptr, m_pred, v_sub, h_dim)
         else
-            false;
+            false) else false;
         if (!used_lm_mx8) {
             if (m_pred <= 16) {
                 const lm_fn = if (m_pred <= 8) self.k.lm_head_q3_bf16_m8 else self.k.lm_head_q3_bf16_m16;
                 try self.run(lm_fn, .{ (v_sub + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, .{
                     bs.pred_had_h2.ptr,
                     bs.pred_sc.ptr,
-                    self.lm_head.q3.ptr,
-                    self.lm_head.s3.ptr,
+                    w.lm_head.q3.ptr,
+                    w.lm_head.s3.ptr,
                     bs.base_bf16.ptr,
                     @as(c_int, @intCast(m_pred)),
                     @as(c_int, @intCast(v_sub)),
-                    self.lm_head.ws2,
+                    w.lm_head.ws2,
+                });
+            } else if (m_pred <= 24 and self.v24_dspark24_all_graph and self.k.lm_head_q3_bf16_m24 != null) {
+                try self.run(self.k.lm_head_q3_bf16_m24.?, .{ (v_sub + 127) / 128, 1, 1 }, .{ 128, 1, 1 }, .{
+                    bs.pred_had_h2.ptr,
+                    bs.pred_sc.ptr,
+                    w.lm_head.q3.ptr,
+                    w.lm_head.s3.ptr,
+                    bs.base_bf16.ptr,
+                    @as(c_int, @intCast(m_pred)),
+                    @as(c_int, @intCast(v_sub)),
+                    w.lm_head.ws2,
                 });
             } else {
                 try self.run(bk.lm_head_q3_bf16_batch, .{ (m_pred + 15) / 16, (v_sub + 127) / 128, 1 }, .{ 128, 1, 1 }, .{
                     bs.pred_had_h2.ptr,
                     bs.pred_sc.ptr,
-                    self.lm_head.q3.ptr,
-                    self.lm_head.s3.ptr,
+                    w.lm_head.q3.ptr,
+                    w.lm_head.s3.ptr,
                     bs.base_bf16.ptr,
                     @as(c_int, @intCast(m_pred)),
                     @as(c_int, @intCast(v_sub)),
-                    self.lm_head.ws2,
+                    w.lm_head.ws2,
                 });
             }
         }
 
-        const eng_q34: u64 = if (self.has_engram56) self.eng_q_proj.ptr else 0;
-        const eng_q56: u64 = if (self.has_engram56) self.eng_q_proj_56.ptr else 0;
-        try self.run(bk.prep_slot_projs_batch, .{ m_pred, if (self.has_engram56) @as(usize, 384) else @as(usize, 256), 1 }, .{ 128, 1, 1 }, .{
+        const eng_q34: u64 = if (w.has_engram56) w.eng_q_proj else 0;
+        const eng_q56: u64 = if (w.has_engram56) w.eng_q_proj_56 else 0;
+        try self.run(bk.prep_slot_projs_batch, .{ m_pred, if (w.has_engram56) @as(usize, 384) else @as(usize, 256), 1 }, .{ 128, 1, 1 }, .{
             bs.dr_norm.ptr,
-            self.sel_hidden_proj.ptr,
+            w.sel_hidden_proj,
             eng_q34,
             eng_q56,
             bs.d_hp.ptr,
-            if (self.has_engram56) bs.d_q34.ptr else @as(u64, 0),
-            if (self.has_engram56) bs.d_q56.ptr else @as(u64, 0),
+            if (w.has_engram56) bs.d_q34.ptr else @as(u64, 0),
+            if (w.has_engram56) bs.d_q56.ptr else @as(u64, 0),
             @as(c_int, @intCast(b_cnt)),
             @as(c_int, @intCast(bs_stride)),
             @as(c_int, @intCast(max_d)),
         });
 
-        // V20 SoloShortlistGraph: B=1 greedy uses 3-kernel w20_shortlist_k (1.47 MB + optional --tree-m 16) INSIDE frozen CUDA graph!
+        // V20 SoloShortlistGraph / V24 DSpark24AllGraph: B=1 greedy uses 3-kernel w20_shortlist_k (1.47 MB + optional --tree-m 16) INSIDE frozen CUDA graph!
         if (solo_shortlist and b_cnt == 1) {
             const k_sl: usize = @min(@as(usize, self.v19_shortlist_k), v_sub);
             try self.run(self.k.shortlist_blk_top8.?, .{ n_blks, max_d, 1 }, .{ 256, 1, 1 }, .{
@@ -4360,30 +4841,30 @@ pub const DSpark16 = struct {
             const tree_probs: u64 = if (self.v19_tree_m > 0) self.scratch.d_tree_top_probs.ptr else 0;
             try self.run(self.k.w20_shortlist_k.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, .{
                 bs.d_hp.ptr,
-                if (self.has_engram56) bs.d_q34.ptr else @as(u64, 0),
-                if (self.has_engram56) bs.d_q56.ptr else @as(u64, 0),
-                self.sel_pred_cb.ptr,
-                if (self.has_engram56) self.eng_tables[0].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[1].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[2].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[3].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[4].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[5].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[6].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[7].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_k_proj.ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_k_proj_56.ptr else @as(u64, 0),
-                self.eng_gate_scale,
-                self.eng_gate_bias,
-                self.eng_gate_scale_56,
-                self.eng_gate_bias_56,
+                if (w.has_engram56) bs.d_q34.ptr else @as(u64, 0),
+                if (w.has_engram56) bs.d_q56.ptr else @as(u64, 0),
+                w.sel_pred_cb,
+                if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
+                w.eng_gate_scale,
+                w.eng_gate_bias,
+                w.eng_gate_scale_56,
+                w.eng_gate_bias_56,
                 @as(c_int, @intCast(self.cfg.engram_slots_34)),
                 @as(c_int, @intCast(self.cfg.engram_slots_56)),
                 self.scratch.d_sl_sub.ptr,
                 self.scratch.d_sl_uval.ptr,
-                self.d_sub_ids.ptr,
-                self.sel_succ_i8.ptr,
-                self.sel_succ_sc.ptr,
+                w.d_sub_ids,
+                w.sel_succ_i8,
+                w.sel_succ_sc,
                 bs.d_hist_init.ptr,
                 bs.d_hist_cur.ptr,
                 bs.d_draft_toks.ptr,
@@ -4393,7 +4874,7 @@ pub const DSpark16 = struct {
                 @as(c_int, 0),
                 @as(c_int, @intCast(max_d)),
                 @as(c_int, @intCast(k_sl)),
-                @as(c_int, @intCast(self.mk_vocab)),
+                @as(c_int, @intCast(w.mk_vocab)),
                 @as(f32, 0.0),
                 @as(c_int, 0),
                 @as(f32, 1.0),
@@ -4406,23 +4887,23 @@ pub const DSpark16 = struct {
         for (0..max_d) |j| {
             try self.run(bk.engram56_markov_vec_batch, .{ b_cnt, 1, 1 }, .{ 256, 1, 1 }, .{
                 bs.d_hp.ptr,
-                if (self.has_engram56) bs.d_q34.ptr else @as(u64, 0),
-                if (self.has_engram56) bs.d_q56.ptr else @as(u64, 0),
-                self.sel_pred_cb.ptr,
-                if (self.has_engram56) self.eng_tables[0].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[1].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[2].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[3].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[4].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[5].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[6].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_tables[7].ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_k_proj.ptr else @as(u64, 0),
-                if (self.has_engram56) self.eng_k_proj_56.ptr else @as(u64, 0),
-                self.eng_gate_scale,
-                self.eng_gate_bias,
-                self.eng_gate_scale_56,
-                self.eng_gate_bias_56,
+                if (w.has_engram56) bs.d_q34.ptr else @as(u64, 0),
+                if (w.has_engram56) bs.d_q56.ptr else @as(u64, 0),
+                w.sel_pred_cb,
+                if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
+                w.eng_gate_scale,
+                w.eng_gate_bias,
+                w.eng_gate_scale_56,
+                w.eng_gate_bias_56,
                 @as(c_int, @intCast(self.cfg.engram_slots_34)),
                 @as(c_int, @intCast(self.cfg.engram_slots_56)),
                 bs.d_hist_init.ptr,
@@ -4450,8 +4931,8 @@ pub const DSpark16 = struct {
                 b_cnt;
             try self.run(dp4a_fn, .{ dp4a_grid_x, n_blks, 1 }, .{ 256, 1, 1 }, .{
                 bs.base_bf16.ptr,
-                self.sel_succ_i8.ptr,
-                self.sel_succ_sc.ptr,
+                w.sel_succ_i8,
+                w.sel_succ_sc,
                 bs.d_ei8.ptr,
                 bs.d_esc.ptr,
                 bs.d_blk_ids.ptr,
@@ -4472,7 +4953,7 @@ pub const DSpark16 = struct {
                 bs.d_blk_vals.ptr,
                 bs.d_blk_max.ptr,
                 bs.d_blk_sum.ptr,
-                self.d_sub_ids.ptr,
+                w.d_sub_ids,
                 bs.d_hist_cur.ptr,
                 bs.d_draft_toks.ptr,
                 bs.d_conf_probs.ptr,
@@ -4499,9 +4980,12 @@ pub const DSpark16 = struct {
         t_tiles: usize,
         n_splits: usize,
         solo_shortlist: bool,
+        specialist_idx: u8,
+        use_sink: bool,
     ) !void {
-        if ((!self.v18_hold_graph_enabled and !solo_shortlist) or self.v18_hold_graph_off) {
-            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
+        const allow_graph = self.v18_hold_graph_enabled or solo_shortlist or (self.v24_dspark24_all_graph and b_cnt == 1);
+        if (!allow_graph or self.v18_hold_graph_off) {
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink);
         }
         const key: HoldGraphKey = .{
             .b_cnt = @intCast(b_cnt),
@@ -4509,6 +4993,8 @@ pub const DSpark16 = struct {
             .n_splits = @intCast(n_splits),
             .scratch_gen = self.batch_scratch_gen,
             .solo_shortlist = solo_shortlist,
+            .specialist_idx = specialist_idx,
+            .use_sink = use_sink,
         };
         if (self.hold_graphs.getPtr(key)) |exec| {
             return exec.launchOn(self.stream);
@@ -4518,17 +5004,18 @@ pub const DSpark16 = struct {
             const seen_ent = try self.hold_graph_seen.getOrPut(self.gpa, key);
             if (!seen_ent.found_existing) {
                 seen_ent.value_ptr.* = 1;
-                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink);
             }
             if (seen_ent.value_ptr.* < cap_after) {
                 seen_ent.value_ptr.* += 1;
-                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink);
             }
         }
-        if (self.hold_graphs.count() >= 64) self.clearHoldGraphs();
+        const graph_cap: usize = if (self.v24_dspark24_all_graph) 128 else 64;
+        if (self.hold_graphs.count() >= graph_cap) self.clearHoldGraphs();
         const exec_res: anyerror!cuda.graph.Exec = blk: {
             cuda.graph.beginCapture(self.stream, .thread_local) catch |err| break :blk err;
-            self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist) catch |err| {
+            self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink) catch |err| {
                 if (cuda.graph.endCapture(self.stream)) |g| {
                     var discarded = g;
                     discarded.deinit();
@@ -4550,7 +5037,7 @@ pub const DSpark16 = struct {
         } else |err| {
             std.log.warn("flashnext(dspark16): V18 holdBatch CUDA graph capture failed ({s}); falling back to eager", .{@errorName(err)});
             self.v18_hold_graph_off = true;
-            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink);
         }
     }
 
@@ -4661,11 +5148,14 @@ pub const DSpark16 = struct {
         try bs.head_lanes.uploadAsync(0, pin_u8[head_off .. head_off + b_cnt * @sizeOf(DsparkHeadLane)], self.stream.handle);
 
         const has_sl_kernels = self.k.shortlist_blk_top8 != null and self.k.shortlist_select256 != null and self.k.w20_shortlist_k != null;
-        const solo_shortlist = canUseSoloShortlistGraph(self.v20_solo_shortlist_graph, b_cnt, if (b_cnt == 1) temps[0] else 1.0, self.v19_shortlist_k, has_sl_kernels);
+        const spec_idx: u8 = if (b_cnt == 1) states[0].specialist_idx else 0;
+        const w_solo = self.weightsFor(spec_idx);
+        const use_sink: bool = b_cnt == 1 and w_solo.photon_sink_pins > 0 and bk.attn_splitk_ring_batch_sink != null and (!self.v191_fix_sink or states[0].sink_pins_valid);
+        const solo_shortlist = canUseSoloShortlistGraph(self.v20_solo_shortlist_graph or self.v19_tree_m > 0, b_cnt, if (b_cnt == 1) temps[0] else 1.0, self.v19_shortlist_k, has_sl_kernels);
         const want_solo_tree = solo_shortlist and self.v19_tree_m > 0;
         const t_tiles = (bs_stride + 7) / 8;
         const n_splits = chooseBatchAttnSplits(self.v18_dyn_splits, b_cnt, self.cfg.num_kv_heads, t_tiles, max_eff_swa);
-        try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist);
+        try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, spec_idx, use_sink);
 
         // 5. ONE single downloadAsync + ONE single stream.synchronize() for all B streams!
         const out_bytes = m_pred * 4;
@@ -4917,10 +5407,16 @@ pub const DSpark16 = struct {
             if (self.streams.getPtr(holds[0].stream)) |st| {
                 const long_gen = holds[0].stream.max_new >= 128;
                 if (long_gen and !st.use_mtp_solo) {
+                    const kv_warm = isDsparkPromptKvWarm(
+                        st.sink_pins_valid,
+                        self.v24_fix_warm_sink,
+                        st.prompt_absorbed_rows,
+                        holds[0].stream.prompt().len,
+                    );
                     if (allowSoloProseMtpLatch(
                         self.v191_prose_mtp,
                         self.v191_prose_mtp_warm_guard,
-                        st.sink_pins_valid,
+                        kv_warm,
                         st.specialist_idx,
                         st.solo_dspark_rounds,
                         self.v191_prose_mtp_min_rounds,
@@ -4953,12 +5449,17 @@ pub const DSpark16 = struct {
             } else {
                 for (absorbs) |it| try self.absorbOne(it);
             }
-            // V19.1 SoloHoldGraph / V20 SoloShortlistGraph: route single-specialist B=1 through CUDA-graphed holdBatch(1)
-            if ((self.v191_solo_hold_graph or self.v20_solo_shortlist_graph) and holds.len == 1) {
+            // V19.1 SoloHoldGraph / V20 SoloShortlistGraph / V24 DSpark24AllGraph:
+            // Route B=1 through CUDA-graphed holdBatch(1); V24 unlocks all 4 specialists (0..3) + graphed sink attention.
+            if (holds.len == 1) {
                 if (self.streams.getPtr(holds[0].stream)) |st| {
-                    if (st.specialist_idx == 0) {
-                        try self.holdBatch(bk, holds);
-                        return;
+                    if (canUseSoloHoldGraph(self.v191_solo_hold_graph, self.v20_solo_shortlist_graph, self.v24_dspark24_all_graph, st.specialist_idx, holds.len)) {
+                        const w0 = self.weightsFor(st.specialist_idx);
+                        const want_sink = w0.photon_sink_pins > 0 and (!self.v191_fix_sink or st.sink_pins_valid);
+                        if (!want_sink or bk.attn_splitk_ring_batch_sink != null) {
+                            try self.holdBatch(bk, holds);
+                            return;
+                        }
                     }
                 }
             }
@@ -5291,6 +5792,12 @@ pub const DSpark16 = struct {
         var it = self.streams.valueIterator();
         while (it.next()) |st| self.freeStreamState(st, false);
         self.streams.deinit(self.gpa);
+        for (&self.kv_prefix_cache) |*slot| {
+            if (slot.*) |*e| {
+                e.free(self.gpa);
+                slot.* = null;
+            }
+        }
         self.flushKvRingPool();
         self.kv_ring_pool.deinit(self.gpa);
         self.stats.last.deinit(self.gpa);
@@ -5659,12 +6166,13 @@ pub fn open(
     // automatically upgrade to sibling `aldrise_q4_dspark24_v20_deep_98k_q3` under pool parent dir.
     var upgraded_dir_buf: ?[]u8 = null;
     defer if (upgraded_dir_buf) |b| gpa.free(b);
+    const dir_trimmed = std.mem.trimEnd(u8, dir_in, "/");
     const pool_parent: ?[]const u8 = if (std.c.getenv(v19_pool_dir_env)) |v|
-        (if (std.mem.span(v).len > 0) std.mem.span(v) else null)
+        (if (std.mem.span(v).len > 0) std.mem.trimEnd(u8, std.mem.span(v), "/") else null)
     else
-        std.fs.path.dirname(dir_in);
+        std.fs.path.dirname(dir_trimmed);
     const dir: []const u8 = blk: {
-        if (v19_dspark24 and !fileExists(gpa, io, dir_in, "vocab_q4_dspark_98304.bin")) {
+        if (v19_dspark24 and !fileExists(gpa, io, dir_trimmed, "vocab_q4_dspark_98304.bin")) {
             if (pool_parent) |pp| {
                 const cand = try std.fs.path.join(gpa, &.{ pp, PoolDomain.deep.dirName() });
                 if (fileExists(gpa, io, cand, "vocab_q4_dspark_98304.bin") and fileExists(gpa, io, cand, "model.safetensors")) {
@@ -5674,7 +6182,7 @@ pub fn open(
                 gpa.free(cand);
             }
         }
-        break :blk dir_in;
+        break :blk dir_trimmed;
     };
 
     // 1. Parse config.json
@@ -5873,6 +6381,10 @@ pub fn open(
     const v191_prose_mtp_hard = parseBoolEnv(if (std.c.getenv(v191_prose_mtp_hard_env)) |v| std.mem.span(v) else null);
     const v191_prose_mtp_min_rounds = parseEnvU32(v191_prose_mtp_min_rounds_env, 8, 1, 64);
     const v191_prose_mtp_warm_guard = parseBoolEnv(if (std.c.getenv(v191_prose_mtp_warm_guard_env)) |v| std.mem.span(v) else null);
+    const v24_fix_warm_sink = v24FixWarmSinkEnabled();
+    const v24_dspark24_all_graph = v24Dspark24AllGraphEnabled();
+    const resolved_tree_m = v19TreeM();
+    const resolved_shortlist_k = v19ShortlistK(v19_dspark24 or resolved_tree_m > 0);
 
     // Phase 1A hybrid mode OR V19.1 Solo Prose 248K MTP router: load built-in MTP head + native Glue.
     var mtp_head: ?*mtp.Head = null;
@@ -5955,8 +6467,8 @@ pub fn open(
         .conf_m_mode = confHorizonMode(),
         .pass2_unmask = pass2_u,
         .v19_dspark24 = v19_dspark24,
-        .v19_shortlist_k = v19ShortlistK(v19_dspark24),
-        .v19_tree_m = v19TreeM(),
+        .v19_shortlist_k = resolved_shortlist_k,
+        .v19_tree_m = resolved_tree_m,
         .v19_force_domain = PoolDomain.parseForce(if (std.c.getenv(v19_force_domain_env)) |v| std.mem.span(v) else null),
         .v19_max_depth = if (v19_dspark24 and cfg.block_size > 16)
             parseEnvU32(v19_max_depth_env, @min(max_depth, cfg.block_size -| 1), 1, max_depth)
@@ -5980,6 +6492,8 @@ pub fn open(
         .v191_prose_mtp_hard = v191_prose_mtp_hard,
         .v191_prose_mtp_min_rounds = v191_prose_mtp_min_rounds,
         .v191_prose_mtp_warm_guard = v191_prose_mtp_warm_guard,
+        .v24_fix_warm_sink = v24_fix_warm_sink,
+        .v24_dspark24_all_graph = v24_dspark24_all_graph,
     };
 
     // V19 Lever A: load sibling DSpark-24 specialists (`think`, `webpy`, `go`) with `st_same()` zero-copy WideEngram-56 aliasing!
@@ -6075,6 +6589,12 @@ pub fn open(
         std.log.info(
             "flashnext(thor): V19.1 active (conf_hard_m={d}, tau={d:.2}, pcut={d:.2}, min_m={d}, draft_adapt={}, fix_sink={}, lazy_kv_zero={}, batch_v32k={}, drain_conf_m={}, solo_graph={}, prose_mtp={d}, mtp_ema={d:.2}, mtp_d={d}, mtp_hard={}, mtp_warm_guard={})",
             .{ v191_conf_hard_m, v191_conf_tau, v191_conf_pcut, v191_conf_min_m, v191_draft_adapt, v191_fix_sink, v191_lazy_kv_zero, v191_batch_vocab32k, v191_drain_conf_m, v191_solo_hold_graph, v191_prose_mtp, v191_prose_mtp_ema, v191_prose_mtp_depth, v191_prose_mtp_hard, v191_prose_mtp_warm_guard },
+        );
+    }
+    if (v24_fix_warm_sink or v24_dspark24_all_graph or resolved_tree_m > 0) {
+        std.log.info(
+            "flashnext(thor): V24 W1 active (fix_warm_sink={}, dspark24_all_graph={}, tree_m={d}, shortlist_k={d}, batch_sink_k={})",
+            .{ v24_fix_warm_sink, v24_dspark24_all_graph, resolved_tree_m, resolved_shortlist_k, if (bk) |b| b.attn_splitk_ring_batch_sink != null else false },
         );
     }
 
@@ -7352,4 +7872,152 @@ test "V19.1 CONF_HARD_M horizon cuts low-entropy prose cleanly while keeping ful
     try t.expect(allowSoloProseMtpLatch(3, true, true, think_idx, 0, 8, 0, 1.25));
     try t.expect(!allowSoloProseMtpLatch(3, true, false, think_idx, 0, 8, 0, 1.25));
     try t.expect(!allowSoloProseMtpLatch(3, true, true, deep_idx, 8, 8, 8, 1.25));
+}
+
+test "V24 SG-1/SG-3/SG-5: warm-sink KV prefix cache, 4-specialist HoldGraphKey, PROSE_MTP warm guard, and TreeProposal16 invariants" {
+    const t = std.testing;
+
+    // 1. Default-OFF invariance for all V24 flags
+    try t.expect(!v24FixWarmSinkEnabledFor(null));
+    try t.expect(!v24FixWarmSinkEnabledFor("0"));
+    try t.expect(v24FixWarmSinkEnabledFor("1"));
+    try t.expect(!v24Dspark24AllGraphEnabledFor(null));
+    try t.expect(v24Dspark24AllGraphEnabledFor("1"));
+    try t.expect(!v24TreeM16EnabledFor(null));
+    try t.expect(v24TreeM16EnabledFor("1"));
+    try t.expectEqual(@as(u32, 0), resolveTreeM(null, null));
+    try t.expectEqual(@as(u32, 16), resolveTreeM(null, "1"));
+    try t.expectEqual(@as(u32, 12), resolveTreeM("12", "1"));
+    try t.expectEqual(@as(u32, 256), resolveShortlistK(null, true));
+
+    // 2. SG-3: 4-specialist SOLO_HOLD_GRAPH routing & distinct HoldGraphKeys across deep(0)/think(1)/webpy(2)/go(3)
+    try t.expect(canUseSoloHoldGraph(true, false, false, 0, 1));
+    try t.expect(!canUseSoloHoldGraph(true, false, false, 1, 1));
+    try t.expect(!canUseSoloHoldGraph(true, true, false, 2, 1));
+    try t.expect(!canUseSoloHoldGraph(true, true, false, 3, 1));
+    for (0..4) |si| {
+        try t.expect(canUseSoloHoldGraph(false, false, true, @intCast(si), 1));
+        try t.expect(!canUseSoloHoldGraph(true, true, true, @intCast(si), 2));
+    }
+    try t.expect(!canUseSoloHoldGraph(false, false, true, 4, 1));
+
+    var key_set = std.AutoHashMap(HoldGraphKey, u8).init(t.allocator);
+    defer key_set.deinit();
+    for (0..4) |si| {
+        for ([_]bool{ false, true }) |us| {
+            const k: HoldGraphKey = .{
+                .b_cnt = 1,
+                .max_d = 23,
+                .n_splits = 4,
+                .scratch_gen = 1,
+                .solo_shortlist = true,
+                .specialist_idx = @intCast(si),
+                .use_sink = us,
+            };
+            try key_set.put(k, @intCast(si));
+        }
+    }
+    try t.expectEqual(@as(usize, 8), key_set.count());
+
+    // 3. SG-1: KvPrefixCache exact restore on chat-template ca=15, warm code_edit ca=748, and 32K warm ca=49024
+    const gpa = t.allocator;
+    const chat_p = try gpa.alloc(u32, 753);
+    defer gpa.free(chat_p);
+    for (chat_p, 0..) |*x, i| x.* = @intCast(1000 + i);
+
+    const new_chat_p = try gpa.alloc(u32, 120);
+    defer gpa.free(new_chat_p);
+    @memcpy(new_chat_p[0..15], chat_p[0..15]);
+    for (15..120) |i| new_chat_p[i] = @intCast(9000 + i);
+
+    const long_p = try gpa.alloc(u32, 49325);
+    defer gpa.free(long_p);
+    @memcpy(long_p[0..15], chat_p[0..15]);
+    for (15..49325) |i| long_p[i] = @intCast(20000 + i);
+
+    const entries = [_]KvPrefixMeta{
+        .{
+            .tokens = chat_p,
+            .absorbed_end = 753,
+            .ctx_min_pos = 0,
+            .sink_pins_valid = true,
+            .sink_pins = 32,
+            .specialist_idx = 2, // webpy
+            .last_used_seq = 10,
+        },
+        .{
+            .tokens = long_p[0..49304],
+            .absorbed_end = 49304,
+            .ctx_min_pos = 0,
+            .sink_pins_valid = true,
+            .sink_pins = 32,
+            .specialist_idx = 1, // think
+            .last_used_seq = 20,
+        },
+    };
+
+    // 3a. Chat template ca=15 on same specialist -> prefix_rows(15), ctx_min_pos=0, sink_pins_valid=true
+    const m15 = selectKvPrefixMatch(&entries, 2, 32, new_chat_p, 15);
+    try t.expectEqual(KvPrefixRestoreKind.prefix_rows, m15.kind);
+    try t.expectEqual(@as(usize, 15), m15.copy_rows);
+    try t.expectEqual(@as(i64, 0), m15.ctx_min_pos);
+    try t.expect(m15.sink_pins_valid);
+
+    // 3b. Warm code_edit ca=748 -> full_ring restore with ctx_min_pos=0 & sink_pins_valid=true
+    const m748 = selectKvPrefixMatch(&entries, 2, 32, chat_p, 748);
+    try t.expectEqual(KvPrefixRestoreKind.full_ring, m748.kind);
+    try t.expectEqual(@as(i64, 0), m748.ctx_min_pos);
+    try t.expect(m748.sink_pins_valid);
+    try t.expectEqual(@as(u32, 748), m748.restored_rows);
+
+    // 3c. Warm 32K ca=49024 (within W_loc=2016 of 49304) -> full_ring with valid_tail_lo = 49304 - 2016 = 47288 + 32 sinks!
+    const m32k = selectKvPrefixMatch(&entries, 1, 32, long_p, 49024);
+    try t.expectEqual(KvPrefixRestoreKind.full_ring, m32k.kind);
+    try t.expectEqual(@as(i64, 47288), m32k.ctx_min_pos);
+    try t.expect(m32k.sink_pins_valid);
+    try t.expectEqual(@as(u32, (49024 - 47288) + 32), m32k.restored_rows);
+
+    // 3d. Mid-document ca=500 on 49K snapshot (< valid_tail_lo=47288) -> falls back safely to sinks_only (32 pins)
+    const m_mid = selectKvPrefixMatch(&entries, 1, 32, long_p, 500);
+    try t.expectEqual(KvPrefixRestoreKind.sinks_only, m_mid.kind);
+    try t.expectEqual(@as(usize, 32), m_mid.copy_rows);
+    try t.expect(m_mid.sink_pins_valid);
+
+    // 3e. Cross-specialist or mismatched sink_pins never aliases wrong weights or ring layout
+    try t.expectEqual(KvPrefixRestoreKind.none, selectKvPrefixMatch(&entries, 0, 32, chat_p, 748).kind);
+    try t.expectEqual(KvPrefixRestoreKind.none, selectKvPrefixMatch(&entries, 2, 0, chat_p, 748).kind);
+
+    // 3f. SG-1 PROSE_MTP warm-guard fix: unblocks ca=15 cold prose while keeping un-restored ca=748 warm code guarded
+    try t.expect(!isDsparkPromptKvWarm(false, false, 83, 98)); // default-OFF bit-exact
+    try t.expect(isDsparkPromptKvWarm(false, true, 83, 98)); // ca=15 prose -> 83 absorbed -> UNBLOCKED
+    try t.expect(isDsparkPromptKvWarm(true, true, 5, 98)); // restored sink_pins -> UNBLOCKED
+    try t.expect(!isDsparkPromptKvWarm(false, true, 5, 753)); // un-restored warm code -> STILL GUARDED
+    const think_idx = @intFromEnum(PoolDomain.think);
+    try t.expect(allowSoloProseMtpLatch(1, true, isDsparkPromptKvWarm(false, true, 83, 98), think_idx, 6, 6, 5, 1.25));
+
+    // 4. SG-5: TreeProposal16 invariants including token ID 0 sibling, degenerate max_steps=0, and validation failure checks
+    var top_ids0: [6][16]u32 = undefined;
+    var top_probs0: [6][16]f32 = undefined;
+    for (0..6) |s| {
+        for (0..16) |r| {
+            top_ids0[s][r] = if (s == 0 and r == 1) 0 else @intCast(500 + s * 32 + r);
+            top_probs0[s][r] = if (r == 0) 0.50 else if (r == 1) 0.30 else if (r == 2) 0.12 else 0.01;
+        }
+    }
+    const t_zero_steps = TreeProposal16.build(77, &top_ids0, &top_probs0, 0, &.{});
+    try t.expectEqual(@as(u8, 1), t_zero_steps.nodes);
+    try t.expect(t_zero_steps.validate());
+
+    const t_tok0 = TreeProposal16.build(77, &top_ids0, &top_probs0, 6, &.{ 500, 8881, 8882 });
+    try t.expectEqual(@as(u8, 16), t_tok0.nodes);
+    try t.expect(t_tok0.validate());
+    var has_tok0 = false;
+    for (1..t_tok0.nodes) |ni| {
+        if (t_tok0.tokens[ni] == 0 and t_tok0.parents[ni] == 0) has_tok0 = true;
+    }
+    try t.expect(has_tok0);
+
+    var bad_tree = t_tok0;
+    bad_tree.parents[2] = 5; // violates topological parents[i] < i
+    try t.expect(!bad_tree.validate());
 }

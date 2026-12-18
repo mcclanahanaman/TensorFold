@@ -349,42 +349,47 @@ pub const DualSam = struct {
             s.prompt_len = history.len;
         }
         const start = s.toks.items.len;
-        if (history.len <= start) return;
-
-        try s.toks.ensureTotalCapacity(s.gpa, history.len);
-        try s.prev_same.ensureTotalCapacity(s.gpa, history.len);
-        s.toks.appendSliceAssumeCapacity(history[start..]);
-        s.prev_same.appendNTimesAssumeCapacity(-1, history.len - start);
-        try s.head4.ensureCapacity(s.gpa, history.len);
-
-        // Track <think> / </think> incrementally across newly appended tokens.
-        for (history[start..]) |tok| {
-            if (s.isThinkOpen(tok)) {
-                s.scanned_in_think = true;
-            } else if (s.isThinkClose(tok)) {
-                s.scanned_in_think = false;
-            }
-        }
+        const need_gram3_backfill = s.enable_gram3 and s.prev_same3.items.len < history.len;
+        if (history.len <= start and !need_gram3_backfill) return;
 
         const p_lim = s.prompt_len orelse history.len;
-        const idx0 = @max(@as(usize, 3), start);
-        const t = s.toks.items;
-        var i = idx0;
-        while (i < history.len) : (i += 1) {
-            const k = hash4(t[i - 3], t[i - 2], t[i - 1], t[i]);
-            s.prev_same.items[i] = s.head4.push(k, @intCast(i), i < p_lim);
+        if (history.len > start) {
+            try s.toks.ensureTotalCapacity(s.gpa, history.len);
+            try s.prev_same.ensureTotalCapacity(s.gpa, history.len);
+            s.toks.appendSliceAssumeCapacity(history[start..]);
+            s.prev_same.appendNTimesAssumeCapacity(-1, history.len - start);
+            try s.head4.ensureCapacity(s.gpa, history.len);
+
+            // Track <think> / </think> incrementally across newly appended tokens.
+            for (history[start..]) |tok| {
+                if (s.isThinkOpen(tok)) {
+                    s.scanned_in_think = true;
+                } else if (s.isThinkClose(tok)) {
+                    s.scanned_in_think = false;
+                }
+            }
+
+            const idx0 = @max(@as(usize, 3), start);
+            const t = s.toks.items;
+            var i = idx0;
+            while (i < history.len) : (i += 1) {
+                const k = hash4(t[i - 3], t[i - 2], t[i - 1], t[i]);
+                s.prev_same.items[i] = s.head4.push(k, @intCast(i), i < p_lim);
+            }
         }
         if (s.enable_gram3) {
-            try s.prev_same3.ensureTotalCapacity(s.gpa, history.len);
-            if (s.prev_same3.items.len < history.len) {
-                s.prev_same3.appendNTimesAssumeCapacity(-1, history.len - s.prev_same3.items.len);
-            }
-            try s.head3.ensureCapacity(s.gpa, history.len);
-            const idx3 = @max(@as(usize, 2), start);
-            var j = idx3;
-            while (j < history.len) : (j += 1) {
-                const k3 = hash3(t[j - 2], t[j - 1], t[j]);
-                s.prev_same3.items[j] = s.head3.push(k3, @intCast(j), j < p_lim);
+            const start3 = s.prev_same3.items.len;
+            if (start3 < history.len) {
+                try s.prev_same3.ensureTotalCapacity(s.gpa, history.len);
+                s.prev_same3.appendNTimesAssumeCapacity(-1, history.len - start3);
+                try s.head3.ensureCapacity(s.gpa, history.len);
+                const t = s.toks.items;
+                const idx3 = @max(@as(usize, 2), start3);
+                var j = idx3;
+                while (j < history.len) : (j += 1) {
+                    const k3 = hash3(t[j - 2], t[j - 1], t[j]);
+                    s.prev_same3.items[j] = s.head3.push(k3, @intCast(j), j < p_lim);
+                }
             }
         }
     }
@@ -1119,4 +1124,23 @@ test "V19 Lever B: DualSam 3-gram short-match graft & queryGraftBranch respect <
 
 test {
     _ = slot_sam;
+}
+
+test "V24 SG-2: DualSam 3-gram short-match grafting backfills cleanly when enable_gram3 activates after initial sync" {
+    const t = std.testing;
+    var ds = DualSam.init(t.allocator, .{ .min_match = 6, .max_match = 64, .max_draft = 32 });
+    defer ds.deinit();
+    ds.enable_gram3 = false;
+
+    // Initial prompt synced while enable_gram3 is false (simulates syncHistory before syncStreamLimits)
+    const prompt = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 20, 30 };
+    try ds.syncHistory(&prompt);
+    try t.expectEqual(@as(usize, 0), ds.prev_same3.items.len);
+
+    // Activate 3-gram short-match grafting (min_match=3) and query with pending token 40 -> must match [20, 30, 40] -> [50, 60, 70, ...]
+    ds.enable_gram3 = true;
+    var out: [16]u32 = undefined;
+    const got = queryGraftBranch(ds.proposer(), &prompt, 40, &out);
+    try t.expect(got.len >= 4);
+    try t.expectEqualSlices(u32, &.{ 50, 60, 70, 80 }, got[0..4]);
 }

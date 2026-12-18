@@ -19,6 +19,33 @@ pub const bands = recall.bands;
 /// A full chunk file's bytes: what the cap counts.
 pub const chunk_bytes: u64 = head_bytes + 4 * @as(u64, rr.chunk_tokens);
 
+/// V24 SG-4 opt-in (`TF_THOR_V24_RECALL_FULL_PROMPT=1`, default OFF):
+/// On warm prefix resume (`resumed > 0`), ingest the full prompt body (capped at the trailing
+/// 65,536 tokens so CPU ingest stays < 1 ms) into Recall instead of skipping `[0..resumed - overlap)`.
+pub const v24_recall_full_prompt_env = "TF_THOR_V24_RECALL_FULL_PROMPT";
+pub const v24_recall_full_prompt_cap: usize = 65536;
+
+pub fn v24RecallFullPromptEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v24RecallFullPromptEnabled() bool {
+    const raw = if (platform.c.getenv(v24_recall_full_prompt_env)) |v| std.mem.span(v) else null;
+    return v24RecallFullPromptEnabledFor(raw);
+}
+
+/// Starting token offset for `Store.readPrompt`:
+/// - `full_prompt == false` (default OFF): exact V23 `@min(prompt_len, resumed) -| overlap`.
+/// - `full_prompt == true` and `resumed > 0`: `@min(base_start, prompt_len -| 65536)` so warm-cached
+///   prompt bodies are ingested without ever dropping unresumed tokens or exceeding the 64K CPU cap.
+pub fn readPromptStart(prompt_len: usize, resumed: u32, full_prompt: bool) usize {
+    const base_start: usize = @min(prompt_len, @as(usize, resumed)) -| Store.overlap;
+    if (!full_prompt or resumed == 0) return base_start;
+    return @min(base_start, prompt_len -| v24_recall_full_prompt_cap);
+}
+
 /// What a record's ids mean: the tokenizer's identity and vocabulary size, and the model whose server first wrote it.
 pub const Identity = struct {
     digest: [32]u8,
@@ -303,11 +330,16 @@ pub const Store = struct {
         return true;
     }
 
-    /// A prompt read from its resume point: the ids an earlier request's state did not cover, less the overlap.
+    /// A prompt read from its resume point (default OFF), or full prompt body (capped at 65,536 tokens)
+    /// when `TF_THOR_V24_RECALL_FULL_PROMPT=1` (`addEx` deduplicates already-held prefix runs).
     pub fn readPrompt(s: *Store, prompt: []const u32, resumed: u32) void {
+        s.readPromptEx(prompt, resumed, v24RecallFullPromptEnabled());
+    }
+
+    pub fn readPromptEx(s: *Store, prompt: []const u32, resumed: u32, full_prompt: bool) void {
         s.shared.lock();
         defer s.shared.unlock();
-        s.add(prompt[@min(prompt.len, resumed) -| overlap..]);
+        s.addEx(prompt[readPromptStart(prompt.len, resumed, full_prompt)..], full_prompt);
     }
 
     /// A finished reply, after its prompt's last `overlap` ids so the keys across the join are found.
@@ -322,6 +354,10 @@ pub const Store = struct {
 
     /// The runs of `seg` the record lacks, each with its overlaps (the caller holds the lock).
     fn add(s: *Store, seg: []const u32) void {
+        s.addEx(seg, false);
+    }
+
+    fn addEx(s: *Store, seg: []const u32, dedup_whole_short: bool) void {
         if (!s.writes or s.failed) return;
         const r = &s.shared.record;
         var fresh: usize = 0; // where the ids not yet written start
@@ -335,6 +371,10 @@ pub const Store = struct {
                     j -= 1;
                     q -= 1;
                 }) {}
+                if (dedup_whole_short and j == 0 and i + run.len == seg.len) {
+                    s.held += seg.len;
+                    return;
+                }
                 if (i + run.len - j >= min_run) {
                     s.put(seg, fresh, j);
                     s.held += i + run.len - j;
@@ -556,4 +596,84 @@ pub fn defaultDir(a: Allocator, identity: Identity) ![]const u8 {
 
 test {
     _ = @import("recall_store_test.zig");
+}
+
+test "V24 SG-4: TF_THOR_V24_RECALL_FULL_PROMPT preserves default-OFF and ingests warm-resumed prompt without double-counting" {
+    const t = std.testing;
+    const gpa = t.allocator;
+
+    // Default-OFF invariance & start-index policy checks
+    try t.expect(!v24RecallFullPromptEnabledFor(null));
+    try t.expect(!v24RecallFullPromptEnabledFor("0"));
+    try t.expect(!v24RecallFullPromptEnabledFor("false"));
+    try t.expect(v24RecallFullPromptEnabledFor("1"));
+    try t.expect(v24RecallFullPromptEnabledFor("true"));
+    try t.expectEqual(@as(usize, 748 - Store.overlap), readPromptStart(753, 748, false));
+    try t.expectEqual(@as(usize, 0), readPromptStart(753, 748, true));
+    try t.expectEqual(@as(usize, 0), readPromptStart(49325, 49289, true));
+    try t.expectEqual(@as(usize, 100_000 - v24_recall_full_prompt_cap), readPromptStart(100_000, 99_000, true));
+    try t.expectEqual(@as(usize, 1000 - Store.overlap), readPromptStart(100_000, 1000, true));
+    try t.expectEqual(@as(usize, 0), readPromptStart(100_000, 0, true));
+
+    // Helper to synthesize deterministic non-repeating token IDs
+    const makeIds = struct {
+        fn gen(a: Allocator, n: usize, seed: u64) ![]u32 {
+            const out = try a.alloc(u32, n);
+            var rng = std.Random.DefaultPrng.init(seed);
+            for (out) |*x| x.* = rng.random().uintLessThan(u32, 32000);
+            return out;
+        }
+    }.gen;
+
+    const prompt = try makeIds(gpa, 753, 2401);
+    defer gpa.free(prompt);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_off = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/recall_off", .{tmp.sub_path});
+    defer gpa.free(dir_off);
+    const dir_on = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/recall_on", .{tmp.sub_path});
+    defer gpa.free(dir_on);
+
+    var digest: [32]u8 = @splat(0x42);
+    digest[0] = 0x24;
+    const id: Identity = .{ .digest = digest, .vocab = 32000, .name = "v24-test" };
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var problem: []const u8 = "";
+
+    // 1. Default-OFF skips cached body [0..748 - overlap) on warm resume into cold Recall
+    const s_off = (try Store.open(gpa, t.io, id, .{ .dir = dir_off, .cap_bytes = 64 << 20 }, &problem, arena.allocator())).?;
+    defer s_off.close();
+    s_off.admission.floor = 0;
+    s_off.readPromptEx(prompt, 748, false);
+    try t.expectEqual(@as(u32, 0), s_off.shared.record.longest(prompt[0..120]).len);
+
+    // 2. V24 full_prompt=true ingests full 753-token body even with resumed=748
+    const s_on = (try Store.open(gpa, t.io, id, .{ .dir = dir_on, .cap_bytes = 64 << 20 }, &problem, arena.allocator())).?;
+    defer s_on.close();
+    s_on.admission.floor = 0;
+    s_on.readPromptEx(prompt, 748, true);
+    try t.expectEqual(@as(u64, 753), s_on.added);
+    try t.expectEqual(@as(u32, rr.max_match), s_on.shared.record.longest(prompt[0..120]).len);
+
+    // 3. Re-reading same prompt or multi-turn append adds ZERO duplicate prefix tokens
+    s_on.readPromptEx(prompt, 748, true);
+    try t.expectEqual(@as(u64, 753), s_on.added);
+
+    const turn2_tail = try makeIds(gpa, 80, 2402);
+    defer gpa.free(turn2_tail);
+    const turn2 = try std.mem.concat(gpa, u32, &.{ prompt, turn2_tail });
+    defer gpa.free(turn2);
+    s_on.readPromptEx(turn2, @intCast(prompt.len), true);
+    try t.expectEqual(@as(u64, 753 + Store.overlap + 80), s_on.added);
+
+    // 4. Short prompt (< min_run=128) repeated with resumed>0 also adds zero duplicate tokens
+    const short_p = try makeIds(gpa, 98, 2403);
+    defer gpa.free(short_p);
+    s_on.readPromptEx(short_p, 0, true);
+    const added_after_short = s_on.added;
+    s_on.readPromptEx(short_p, 93, true);
+    try t.expectEqual(added_after_short, s_on.added);
 }

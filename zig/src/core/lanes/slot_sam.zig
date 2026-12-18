@@ -17,7 +17,13 @@ pub const v19_bypass_run_env = "TF_THOR_V19_SLOT_SAM_BYPASS_RUN";
 pub const v191_sam_gate_env = "TF_THOR_V191_SAM_GATE";
 pub const v191_sam_min_prompt_env = "TF_THOR_V191_SAM_MIN_PROMPT";
 pub const v191_sam_min_max_new_env = "TF_THOR_V191_SAM_MIN_MAX_NEW";
+/// V24 SG-2 opt-in (`TF_THOR_V24_SLOT_SAM_AUTO=1`, default OFF):
+/// Lowers `SAM_GATE` `min_prompt` from 512 -> 64 (unlocking prose/code_fresh/math/json)
+/// while preserving multi-stream (`active_streams > 1`) and short-voice (`max_new < 65`) guards.
+pub const v24_slot_sam_auto_env = "TF_THOR_V24_SLOT_SAM_AUTO";
+pub const v24_auto_min_prompt: usize = 64;
 
+pub const docker_corpus_path = "/hf/aldrise-qwen4-35b-sm121/q4_slot_sam_corpus_v4_clean.ssam3";
 pub const default_corpus_path = "/home/brendanmcclanahan/thor-hf-cache/aldrise-qwen4-35b-sm121/q4_slot_sam_corpus_v4_clean.ssam3";
 
 pub const magic_bytes = "Q4SSAM3\x00";
@@ -49,9 +55,21 @@ pub fn enabledFor(raw: ?[]const u8) bool {
     return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
 }
 
-pub fn enabled() bool {
-    const raw = if (std.c.getenv(v19_slot_sam_env)) |v| std.mem.span(v) else null;
+pub fn v24AutoEnabledFor(raw: ?[]const u8) bool {
     return enabledFor(raw);
+}
+
+pub fn v24AutoEnabled() bool {
+    const raw = if (std.c.getenv(v24_slot_sam_auto_env)) |v| std.mem.span(v) else null;
+    return v24AutoEnabledFor(raw);
+}
+
+pub fn enabled() bool {
+    if (std.c.getenv(v19_slot_sam_env)) |v| {
+        const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+        if (s.len > 0) return enabledFor(s);
+    }
+    return v24AutoEnabled();
 }
 
 var g_active_streams: std.atomic.Value(u32) = .init(0);
@@ -74,12 +92,47 @@ pub fn gateEnabled() bool {
     return gateEnabledFor(raw);
 }
 
-pub fn gateMinPrompt() usize {
-    if (std.c.getenv(v191_sam_min_prompt_env)) |v| {
-        const str = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
+pub fn gateMinPromptFor(raw: ?[]const u8, v24_auto: bool) usize {
+    if (raw) |v| {
+        const str = std.mem.trim(u8, v, " \t\r\n");
         if (std.fmt.parseInt(usize, str, 10)) |n| return n else |_| {}
     }
-    return 512;
+    return if (v24_auto) v24_auto_min_prompt else 512;
+}
+
+pub fn gateMinPrompt() usize {
+    const raw = if (std.c.getenv(v191_sam_min_prompt_env)) |v| std.mem.span(v) else null;
+    return gateMinPromptFor(raw, v24AutoEnabled());
+}
+
+/// Ordered corpus candidate paths: explicit env override first (when non-empty),
+/// then Docker `/hf/...` mount, then bare-metal host `/home/brendanmcclanahan/thor-hf-cache/...`.
+pub fn candidateCorpusPaths(env_override: ?[]const u8) [3]?[]const u8 {
+    var out: [3]?[]const u8 = .{ null, null, null };
+    var n: usize = 0;
+    const raw_list = [_]?[]const u8{
+        if (env_override) |v| blk: {
+            const t = std.mem.trim(u8, v, " \t\r\n");
+            break :blk if (t.len > 0) t else null;
+        } else null,
+        docker_corpus_path,
+        default_corpus_path,
+    };
+    for (raw_list) |cand_opt| {
+        const cand = cand_opt orelse continue;
+        var dup = false;
+        for (out[0..n]) |prev_opt| {
+            if (prev_opt) |prev| if (std.mem.eql(u8, prev, cand)) {
+                dup = true;
+                break;
+            };
+        }
+        if (!dup and n < out.len) {
+            out[n] = cand;
+            n += 1;
+        }
+    }
+    return out;
 }
 
 pub fn gateMinMaxNew() usize {
@@ -848,28 +901,32 @@ pub fn globalCorpus() ?*const Corpus {
     if (st2 == 1) return &g_corpus;
     if (st2 == 2) return null;
 
-    const path: []const u8 = if (std.c.getenv(v19_corpus_env)) |v| blk: {
-        const s = std.mem.span(v);
-        break :blk if (s.len > 0) s else default_corpus_path;
-    } else default_corpus_path;
-
-    if (Corpus.loadFromFile(std.heap.c_allocator, path)) |loaded| {
-        g_corpus = loaded;
-        g_corpus_state.store(1, .release);
-        if (!@import("builtin").is_test) {
-            std.log.info(
-                "lanes(thor): V19 Slot-SAM v3 corpus loaded ({d} vocab, {d} events, path={s})",
-                .{ g_corpus.vocab.count(), g_corpus.tape.code.items.len, path },
-            );
+    const env_raw: ?[]const u8 = if (std.c.getenv(v19_corpus_env)) |v| std.mem.span(v) else null;
+    const candidates = candidateCorpusPaths(env_raw);
+    var last_path: []const u8 = default_corpus_path;
+    var last_err_name: []const u8 = "FileNotFound";
+    for (candidates) |path_opt| {
+        const path = path_opt orelse continue;
+        last_path = path;
+        if (Corpus.loadFromFile(std.heap.c_allocator, path)) |loaded| {
+            g_corpus = loaded;
+            g_corpus_state.store(1, .release);
+            if (!@import("builtin").is_test) {
+                std.log.info(
+                    "lanes(thor): V19 Slot-SAM v3 corpus loaded ({d} vocab, {d} events, path={s})",
+                    .{ g_corpus.vocab.count(), g_corpus.tape.code.items.len, path },
+                );
+            }
+            return &g_corpus;
+        } else |err| {
+            last_err_name = @errorName(err);
         }
-        return &g_corpus;
-    } else |err| {
-        g_corpus_state.store(2, .release);
-        if (!@import("builtin").is_test) {
-            std.log.warn("lanes(thor): V19 Slot-SAM v3 corpus unavailable ({s}: {s}); staying on Dual-SAM", .{ path, @errorName(err) });
-        }
-        return null;
     }
+    g_corpus_state.store(2, .release);
+    if (!@import("builtin").is_test) {
+        std.log.warn("lanes(thor): V19 Slot-SAM v3 corpus unavailable ({s}: {s}); staying on Dual-SAM", .{ last_path, last_err_name });
+    }
+    return null;
 }
 
 /// Per-stream incremental Slot-SAM v3 session (~10 KB steady state, < 25 us CPU/step).
@@ -1093,4 +1150,49 @@ test "V19.1 TF_THOR_V191_SAM_GATE policy preserves default OFF and gates multi-s
     try t.expectEqual(@as(u32, 32), activeStreams());
     setActiveStreams(0);
     try t.expectEqual(@as(u32, 0), activeStreams());
+}
+
+test "V24 SG-2: Docker /hf corpus fallback order and TF_THOR_V24_SLOT_SAM_AUTO min_prompt=64 policy" {
+    const t = std.testing;
+
+    // 1. Corpus candidate resolution order: env override -> /hf Docker path -> bare-metal host path
+    const no_env = candidateCorpusPaths(null);
+    try t.expectEqualStrings(docker_corpus_path, no_env[0].?);
+    try t.expectEqualStrings(default_corpus_path, no_env[1].?);
+    try t.expect(no_env[2] == null);
+
+    const empty_env = candidateCorpusPaths("   ");
+    try t.expectEqualStrings(docker_corpus_path, empty_env[0].?);
+    try t.expectEqualStrings(default_corpus_path, empty_env[1].?);
+
+    const custom_env = candidateCorpusPaths("/custom/my.ssam3");
+    try t.expectEqualStrings("/custom/my.ssam3", custom_env[0].?);
+    try t.expectEqualStrings(docker_corpus_path, custom_env[1].?);
+    try t.expectEqualStrings(default_corpus_path, custom_env[2].?);
+
+    // Deduplication when env matches docker path
+    const same_docker = candidateCorpusPaths(docker_corpus_path);
+    try t.expectEqualStrings(docker_corpus_path, same_docker[0].?);
+    try t.expectEqualStrings(default_corpus_path, same_docker[1].?);
+    try t.expect(same_docker[2] == null);
+
+    // 2. Default-OFF keeps min_prompt=512; V24_SLOT_SAM_AUTO=1 lowers default min_prompt to 64
+    try t.expect(!v24AutoEnabledFor(null));
+    try t.expect(!v24AutoEnabledFor("0"));
+    try t.expect(v24AutoEnabledFor("1"));
+    try t.expectEqual(@as(usize, 512), gateMinPromptFor(null, false));
+    try t.expectEqual(@as(usize, 64), gateMinPromptFor(null, true));
+    // Explicit TF_THOR_V191_SAM_MIN_PROMPT override still wins over auto
+    try t.expectEqual(@as(usize, 128), gateMinPromptFor("128", true));
+
+    // 3. With min_prompt=64, all 5 Gate-0 solo categories pass while multi-stream & short voice stay gated OFF
+    const min_p = gateMinPromptFor(null, true);
+    try t.expect(allowedForStreamEx(true, 1, 98, 384, min_p, 65)); // prose
+    try t.expect(allowedForStreamEx(true, 1, 109, 512, min_p, 65)); // code_fresh
+    try t.expect(allowedForStreamEx(true, 1, 115, 512, min_p, 65)); // math
+    try t.expect(allowedForStreamEx(true, 1, 168, 512, min_p, 65)); // json
+    try t.expect(allowedForStreamEx(true, 1, 753, 512, min_p, 65)); // code_edit
+    try t.expect(!allowedForStreamEx(true, 1, 48, 384, min_p, 65)); // tiny prompt < 64
+    try t.expect(!allowedForStreamEx(true, 1, 109, 48, min_p, 65)); // short voice reply < 65
+    try t.expect(!allowedForStreamEx(true, 2, 753, 512, min_p, 65)); // multi-stream > 1
 }
