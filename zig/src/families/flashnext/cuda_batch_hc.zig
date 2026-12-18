@@ -252,11 +252,27 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
         break :blk 1;
     };
     const inj_ptr = if (hc_w.has_inj == 1) inj else act;
-    try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, red_sk, n, streams, low, part_ndn, hc_w.has_inj);
-    try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16);
     const mixed = s.mixed + r0 * dims * 2;
     const xsm = s.xsm + r0 * (dims / 32) * 4;
-    if (tryAcquireMixedPrequant(pass, hc_w, r0, n)) |mp| {
+    var pre_mp: ?MixedPrequant = null;
+    var checked_mp = false;
+    if (comptime dims == 2048 and streams == 4 and low == 256 and @hasField(@TypeOf(pass.k.*), "thor_hc")) {
+        if (r0 == 0 and n >= 1 and n <= 16 and up.mode == .mxfp8 and up.scale == 1.0 and up.n == wide and up.k == low) {
+            if (pass.k.thor_hc) |th| {
+                if (th.canDecodeUpmixMx8V24()) {
+                    pre_mp = tryAcquireMixedPrequant(pass, hc_w, r0, n);
+                    checked_mp = true;
+                    if (pre_mp == null) {
+                        try th.readoutDecodeMx8V24(pass.stream, s.hc_part, inj_ptr, up.codes, up.scales, norm, mixed, xsm, red_sk, n, part_ndn, hc_w.has_inj);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    try pass.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, red_sk, n, streams, low, part_ndn, hc_w.has_inj);
+    try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16);
+    if (if (checked_mp) pre_mp else tryAcquireMixedPrequant(pass, hc_w, r0, n)) |mp| {
         if (try pass.tri.own.?.hcDenseMixQuant(
             pass.stream,
             s.hc_up,

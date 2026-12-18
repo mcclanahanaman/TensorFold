@@ -60,6 +60,29 @@ pub fn bm128x32EntrySymbol(comptime out: q.Out, comptime ci: usize) [:0]const u8
     return "tf_qmmf_rht4_" ++ bm128x32_variant_names[ci] ++ "_" ++ sfx;
 }
 
+pub const v24_dec_fuse_env = "TF_THOR_V24_DEC_FUSE";
+
+pub fn decFuseFrom(raw: ?[]const u8) bool {
+    const s0 = raw orelse return false;
+    const s = std.mem.trim(u8, s0, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+pub const ix16_variant_names = [4][:0]const u8{ "16", "16f", "16_half", "16f_half" };
+pub const shared_ix16_symbol: [:0]const u8 = "tf_qmmf_shared_rht4_16_ix";
+pub const pair_ix16_symbol: [:0]const u8 = "tf_qmmf_rht4_pair_16_ix";
+
+pub fn ix16EntrySymbol(comptime out: q.Out, comptime ci: usize) [:0]const u8 {
+    const sfx = if (out == .f32) "f32" else "bf16";
+    return "tf_qmmf_rht4_" ++ ix16_variant_names[ci] ++ "_" ++ sfx ++ "_ix";
+}
+
+pub const InlineXform16 = struct {
+    fns: [2][4]Function, // [Out][0=16, 1=16f, 2=16_half, 3=16f_half]
+    shared_down: Function,
+    pair: Function,
+};
+
 pub const Bm128 = struct {
     fns: [2][3]Function, // [Out][plain, cluster, fused]
     shared_down: Function,
@@ -73,6 +96,7 @@ pub const Set = struct {
     pair: [4]Function,
     bm128: ?Bm128 = null,
     bm128x32: ?Bm128 = null,
+    ix16: ?InlineXform16 = null,
     x_rot: DeviceBuffer,
 
     pub fn deinit(self: *Set) void {
@@ -144,6 +168,25 @@ fn loadBm128x32(l: *const q.Lane) ?Bm128 {
     return .{ .fns = fns, .shared_down = shared_down, .pair = pair };
 }
 
+fn loadIx16(l: *const q.Lane) ?InlineXform16 {
+    if (!decFuseFrom(if (std.c.getenv(v24_dec_fuse_env)) |v| std.mem.span(v) else null)) return null;
+    const sm_full = q.sharedBytes(.rht4, 16);
+    const sm_half = q.halfShared(.rht4);
+    var fns: [2][4]Function = undefined;
+    inline for (.{ q.Out.bf16, q.Out.f32 }, 0..) |out, oi| {
+        inline for (0..4) |ci| {
+            const f = l.mod.function(ix16EntrySymbol(out, ci)) catch return null;
+            f.allowDynamicShared(if (ci >= 2) sm_half else sm_full) catch return null;
+            fns[oi][ci] = f;
+        }
+    }
+    const shared_down = l.mod.function(shared_ix16_symbol) catch return null;
+    shared_down.allowDynamicShared(sm_full) catch return null;
+    const pair = l.mod.function(pair_ix16_symbol) catch return null;
+    pair.allowDynamicShared(sm_half) catch return null;
+    return .{ .fns = fns, .shared_down = shared_down, .pair = pair };
+}
+
 /// Load RHT-NVFP4 kernels and allocate L2-resident x_rot scratch only when opt-in RHT4 env flags are enabled.
 pub fn apply(l: *q.Lane, d: *const Driver) void {
     if (!requested()) return;
@@ -174,8 +217,9 @@ pub fn load(l: *const q.Lane, d: *const Driver) !Set {
     }
     const bm128 = loadBm128(l);
     const bm128x32 = loadBm128x32(l);
+    const ix16 = loadIx16(l);
     const x_rot = try DeviceBuffer.alloc(d, max_x_rot_bytes);
-    return .{ .xform = xform, .fns = fns, .shared_down = shared_down, .pair = pair, .bm128 = bm128, .bm128x32 = bm128x32, .x_rot = x_rot };
+    return .{ .xform = xform, .fns = fns, .shared_down = shared_down, .pair = pair, .bm128 = bm128, .bm128x32 = bm128x32, .ix16 = ix16, .x_rot = x_rot };
 }
 
 /// PDL-overlapped B=64 RHT on X [m, k] (stride ldx) -> contiguous L2-resident x_rot [m, k].
@@ -235,7 +279,8 @@ pub fn matmulOut(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight
 }
 
 fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, part: u64) !void {
-    try xformX(set, s, x, ldx, m, w.k, false);
+    const use_ix16 = m <= 16 and set.ix16 != null;
+    if (!use_ix16) try xformX(set, s, x, ldx, m, w.k, false);
     const sk = slices(w);
     const use_2cta = m > 64 and set.bm128x32 != null;
     const bm = if (use_2cta) @as(u32, 128) else bucketFor(m, set.bm128 != null);
@@ -245,10 +290,13 @@ fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, 
     const half = use_fuse and bm == 16 and w.n <= 2048;
     const cols: usize = if (use_2cta or half) 32 else 64;
     const vi = if (use_fuse) fusedVariant(bm, half) else plainVariant(bm);
-    const f = if (use_2cta) set.bm128x32.?.fns[@backingInt(out)][if (use_fuse) @as(usize, 2) else 0] else if (bm == 128) set.bm128.?.fns[@backingInt(out)][if (use_fuse) @as(usize, 2) else 0] else set.fns[@backingInt(out)][vi];
+    const f = if (use_ix16) blk: {
+        const ci: usize = (if (half) @as(usize, 2) else 0) + @intFromBool(use_fuse);
+        break :blk set.ix16.?.fns[@backingInt(out)][ci];
+    } else if (use_2cta) set.bm128x32.?.fns[@backingInt(out)][if (use_fuse) @as(usize, 2) else 0] else if (bm == 128) set.bm128.?.fns[@backingInt(out)][if (use_fuse) @as(usize, 2) else 0] else set.fns[@backingInt(out)][vi];
     const band = @max(1, @min(rows_t, (12 << 20) / (@as(usize, bm) * w.k * 2)));
     var args: launch_.Args = .{};
-    args.add(set.x_rot.ptr);
+    args.add(if (use_ix16) x else set.x_rot.ptr);
     args.add(w.codes);
     args.add(w.scales);
     args.add(w.row_scales);
@@ -259,7 +307,7 @@ fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, 
     args.add(@as(i32, @intCast(w.k)));
     args.add(@as(i32, @intCast(sk)));
     args.add(@as(i32, @intCast(w.npad)));
-    args.add(@as(i32, @intCast(w.k)));
+    args.add(@as(i32, @intCast(if (use_ix16) (if (m == 1) @as(usize, w.k) else ldx) else @as(usize, w.k))));
     args.add(@as(i32, @intCast(band)));
     try launch_.launch(f, .{
         .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = if (use_reduce) sk else 1 },
@@ -289,17 +337,18 @@ fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, 
 pub fn matmulF32Slices(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, part: u64) !u32 {
     const set = l.rht4 orelse return error.FormatNotLoaded;
     if (w.mode != .rht4 or w.row_scales == 0 or m == 0 or m * @as(usize, w.k) * 2 > set.x_rot.len) return error.FormatMismatch;
-    try xformX(set, s, x, ldx, m, w.k, false);
+    const use_ix16 = m <= 16 and set.ix16 != null;
+    if (!use_ix16) try xformX(set, s, x, ldx, m, w.k, false);
     const sk = slices(w);
     const use_2cta = m > 64 and set.bm128x32 != null;
     const bm = if (use_2cta) @as(u32, 128) else bucketFor(m, set.bm128 != null);
     const rows_t = (m + bm - 1) / bm;
     const cols: usize = if (use_2cta) 32 else 64;
     const vi = plainVariant(bm);
-    const f = if (use_2cta) set.bm128x32.?.fns[@backingInt(q.Out.f32)][0] else if (bm == 128) set.bm128.?.fns[@backingInt(q.Out.f32)][0] else set.fns[@backingInt(q.Out.f32)][vi];
+    const f = if (use_ix16) set.ix16.?.fns[@backingInt(q.Out.f32)][0] else if (use_2cta) set.bm128x32.?.fns[@backingInt(q.Out.f32)][0] else if (bm == 128) set.bm128.?.fns[@backingInt(q.Out.f32)][0] else set.fns[@backingInt(q.Out.f32)][vi];
     const band = @max(1, @min(rows_t, (12 << 20) / (@as(usize, bm) * w.k * 2)));
     var args: launch_.Args = .{};
-    args.add(set.x_rot.ptr);
+    args.add(if (use_ix16) x else set.x_rot.ptr);
     args.add(w.codes);
     args.add(w.scales);
     args.add(w.row_scales);
@@ -310,7 +359,7 @@ pub fn matmulF32Slices(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.
     args.add(@as(i32, @intCast(w.k)));
     args.add(@as(i32, @intCast(sk)));
     args.add(@as(i32, @intCast(w.npad)));
-    args.add(@as(i32, @intCast(w.k)));
+    args.add(@as(i32, @intCast(if (use_ix16) (if (m == 1) @as(usize, w.k) else ldx) else @as(usize, w.k))));
     args.add(@as(i32, @intCast(band)));
     try launch_.launch(f, .{
         .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = sk },
@@ -335,12 +384,14 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
     var r0: usize = 0;
     while (r0 < m) : (r0 += chunk_rows) {
         const cm = @min(chunk_rows, m - r0);
-        try xformX(set, s, x + r0 * stride_x * 2, stride_x, cm, w.k, false);
+        const use_ix16 = cm <= 16 and set.ix16 != null;
+        const cx = x + r0 * stride_x * 2;
+        if (!use_ix16) try xformX(set, s, cx, stride_x, cm, w.k, false);
         const use_2cta = cm > 64 and set.bm128x32 != null;
         const bm = if (use_2cta) @as(u32, 128) else bucketFor(cm, set.bm128 != null);
         const rows_t = (cm + bm - 1) / bm;
         const cols: usize = if (use_2cta) 32 else 64;
-        const f = if (use_2cta) set.bm128x32.?.shared_down else if (bm == 128) set.bm128.?.shared_down else blk: {
+        const f = if (use_ix16) set.ix16.?.shared_down else if (use_2cta) set.bm128x32.?.shared_down else if (bm == 128) set.bm128.?.shared_down else blk: {
             const idx: usize = switch (bm) {
                 16 => 1, // BN=64 beats BN=32 on Thor for shared_down (5.6 us vs 7.0 us)
                 32 => 2,
@@ -351,12 +402,12 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
         };
         const band = @max(1, @min(rows_t, (12 << 20) / (@as(usize, bm) * w.k * 2)));
         var a: launch_.Args = .{};
-        a.add(set.x_rot.ptr);
+        a.add(if (use_ix16) cx else set.x_rot.ptr);
         a.add(w.codes);
         a.add(w.scales);
         a.add(w.row_scales);
         a.add(y + r0 * ldy * 4);
-        for ([_]usize{ cm, w.n, w.k, w.npad, w.k, band, ldy }) |v| a.add(@as(i32, @intCast(v)));
+        for ([_]usize{ cm, w.n, w.k, w.npad, if (use_ix16) stride_x else w.k, band, ldy }) |v| a.add(@as(i32, @intCast(v)));
         try launch_.launch(f, .{
             .grid = .{ .x = @intCast(rows_t * ((w.n + cols - 1) / cols)), .y = 1, .z = 1 },
             .block = .{ .x = if (bm == 128) 256 else 128, .y = 1, .z = 1 },
@@ -379,11 +430,12 @@ pub fn pairEligible(l: q.Lane, m: usize, w0: q.Weight, w1: q.Weight) bool {
 pub fn matmulPair(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w0: q.Weight, y0: u64, w1: q.Weight, y1: u64) !void {
     if (!pairEligible(l, m, w0, w1)) return error.FormatMismatch;
     const set = l.rht4.?;
-    try xformX(set, s, x, ldx, m, w0.k, false);
+    const use_ix16 = m <= 16 and set.ix16 != null;
+    if (!use_ix16) try xformX(set, s, x, ldx, m, w0.k, false);
     const use_2cta = m > 64 and set.bm128x32 != null;
     const bm = if (use_2cta) @as(u32, 128) else bucketFor(m, set.bm128 != null);
     const rows_t = (m + bm - 1) / bm;
-    const f = if (use_2cta) set.bm128x32.?.pair else if (bm == 128) set.bm128.?.pair else blk: {
+    const f = if (use_ix16) set.ix16.?.pair else if (use_2cta) set.bm128x32.?.pair else if (bm == 128) set.bm128.?.pair else blk: {
         const pi: usize = switch (bm) {
             16 => 0,
             32 => 1,
@@ -396,7 +448,7 @@ pub fn matmulPair(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w0: q.Weig
     const half_blocks = rows_t * ((w0.n + cols - 1) / cols);
     const band = @max(1, @min(rows_t, (12 << 20) / (@as(usize, bm) * w0.k * 2)));
     var a: launch_.Args = .{};
-    a.add(set.x_rot.ptr);
+    a.add(if (use_ix16) x else set.x_rot.ptr);
     a.add(w0.codes);
     a.add(w0.scales);
     a.add(w0.row_scales);
@@ -405,7 +457,7 @@ pub fn matmulPair(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w0: q.Weig
     a.add(w1.scales);
     a.add(w1.row_scales);
     a.add(y1);
-    for ([_]usize{ m, w0.n, w0.k, 1, w0.npad, w0.k, band, half_blocks }) |v| a.add(@as(i32, @intCast(v)));
+    for ([_]usize{ m, w0.n, w0.k, 1, w0.npad, if (use_ix16) (if (m == 1) @as(usize, w0.k) else ldx) else @as(usize, w0.k), band, half_blocks }) |v| a.add(@as(i32, @intCast(v)));
     try launch_.launch(f, .{
         .grid = .{ .x = @intCast(2 * half_blocks), .y = 1, .z = 1 },
         .block = .{ .x = if (bm == 128) 256 else 128, .y = 1, .z = 1 },
@@ -618,4 +670,83 @@ test "V16.4 RHT4 BM=128 symbols, default-OFF invariance, and all-4-path weight-r
     try t.expectEqual(@as(usize, 830), Trace.last_id);
     try t.expectEqual(@as(u32, 32), Trace.last_gx);
     try t.expectEqual(@as(u32, 70144), Trace.last_smem);
+}
+
+test "V24 Strike 4A inline RHT4 BM=16 skips tf_rht4_xform_x on all 4 decode paths (default OFF)" {
+    const t = std.testing;
+    const abi = @import("abi.zig");
+    try t.expect(!decFuseFrom(null));
+    try t.expect(!decFuseFrom("0"));
+    try t.expect(decFuseFrom("1"));
+    try t.expect(decFuseFrom("on"));
+    try t.expectEqualStrings("tf_qmmf_rht4_16_bf16_ix", ix16EntrySymbol(.bf16, 0));
+    try t.expectEqualStrings("tf_qmmf_rht4_16f_half_bf16_ix", ix16EntrySymbol(.bf16, 3));
+    try t.expectEqualStrings("tf_qmmf_rht4_16_f32_ix", ix16EntrySymbol(.f32, 0));
+    try t.expectEqualStrings("tf_qmmf_shared_rht4_16_ix", shared_ix16_symbol);
+    try t.expectEqualStrings("tf_qmmf_rht4_pair_16_ix", pair_ix16_symbol);
+
+    const Trace = struct {
+        var calls: usize = 0;
+        var last_id: usize = 0;
+        fn run(f: abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
+            calls += 1;
+            last_id = @intFromPtr(f);
+            return abi.success;
+        }
+    };
+    var d: Driver = undefined;
+    d.api.cuLaunchKernel = Trace.run;
+    const s: Stream = .{ .d = &d, .handle = null };
+    var set: Set = undefined;
+    set.xform = .{ .d = &d, .handle = @ptrFromInt(1) };
+    for (0..2) |oi| for (0..15) |vi| {
+        set.fns[oi][vi] = .{ .d = &d, .handle = @ptrFromInt(100 + oi * 20 + vi) };
+    };
+    for (0..5) |i| set.shared_down[i] = .{ .d = &d, .handle = @ptrFromInt(200 + i) };
+    for (0..4) |i| set.pair[i] = .{ .d = &d, .handle = @ptrFromInt(300 + i) };
+    set.bm128 = null;
+    set.bm128x32 = null;
+    set.ix16 = .{
+        .fns = .{
+            .{ .{ .d = &d, .handle = @ptrFromInt(900) }, .{ .d = &d, .handle = @ptrFromInt(901) }, .{ .d = &d, .handle = @ptrFromInt(902) }, .{ .d = &d, .handle = @ptrFromInt(903) } },
+            .{ .{ .d = &d, .handle = @ptrFromInt(910) }, .{ .d = &d, .handle = @ptrFromInt(911) }, .{ .d = &d, .handle = @ptrFromInt(912) }, .{ .d = &d, .handle = @ptrFromInt(913) } },
+        },
+        .shared_down = .{ .d = &d, .handle = @ptrFromInt(920) },
+        .pair = .{ .d = &d, .handle = @ptrFromInt(930) },
+    };
+    set.x_rot = .{ .d = &d, .ptr = 0x5000, .len = max_x_rot_bytes };
+    var lane: q.Lane = undefined;
+    lane.clusters = true;
+    lane.rht4 = set;
+
+    const out_proj: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 2048, .k = 4096, .npad = 2048 };
+    const sh_gate: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 512, .k = 2048, .npad = 512 };
+    const sh_down: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 2048, .k = 512, .npad = 2048 };
+
+    // M <= 16: 1 launch each (ZERO xform_x calls!)
+    Trace.calls = 0;
+    try matmulOut(lane, s, 0x1000, out_proj.k, 1, out_proj, 0x2000, .bf16, 0);
+    try t.expectEqual(@as(usize, 1), Trace.calls);
+    try t.expectEqual(@as(usize, 903), Trace.last_id); // 16f_half_bf16_ix
+
+    Trace.calls = 0;
+    _ = try matmulF32Slices(lane, s, 0x1000, out_proj.k, 16, out_proj, 0x3000);
+    try t.expectEqual(@as(usize, 1), Trace.calls);
+    try t.expectEqual(@as(usize, 910), Trace.last_id); // 16_f32_ix
+
+    Trace.calls = 0;
+    try matmulF32Strided(lane, s, 0x1000, sh_down.k, 8, sh_down, 0x3000, 18432);
+    try t.expectEqual(@as(usize, 1), Trace.calls);
+    try t.expectEqual(@as(usize, 920), Trace.last_id); // shared_rht4_16_ix
+
+    Trace.calls = 0;
+    try matmulPair(lane, s, 0x1000, sh_gate.k, 16, sh_gate, 0x3000, sh_gate, 0x4000);
+    try t.expectEqual(@as(usize, 1), Trace.calls);
+    try t.expectEqual(@as(usize, 930), Trace.last_id); // rht4_pair_16_ix
+
+    // M = 17: falls back cleanly to xform_x + BM=32 (2 launches)
+    Trace.calls = 0;
+    try matmulOut(lane, s, 0x1000, out_proj.k, 17, out_proj, 0x2000, .bf16, 0);
+    try t.expectEqual(@as(usize, 2), Trace.calls);
+    try t.expectEqual(@as(usize, 108), Trace.last_id);
 }

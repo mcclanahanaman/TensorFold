@@ -3456,3 +3456,206 @@ extern "C" __global__ void __launch_bounds__(1024)
         }
     }
 }
+
+// ==============================================================================================================
+// V24 Strike 4B (`TF_THOR_V24_DEC_FUSE=1`, default OFF):
+//   Fused 20-SM Cooperative Decode Router (`logits + topk softmax` in ONE launch for M <= 16, NE <= 256, TOPK <= 32).
+//   - Replaces 9-CTA 8.3%-occ `tf_route_logits_few` (27.2% STREAM) + `tf_route_topk` with 40-60 CTAs across all 20 SMs.
+//   - Preloads X[M, D] once into dynamic SMEM, streams W[E, D] with L1::no_allocate + L2::evict_first + 1-step prefetch.
+//   - Last CTA via self-resetting `dec_ctr` + GPU-wide `fence.acq_rel.gpu` runs exact `tf_route_topk_w32` softmax!
+// ==============================================================================================================
+template <int M_CAP>
+__device__ __forceinline__ void route_dec_fused_v24_impl(
+    const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ L,
+    int M, int D, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
+    int* __restrict__ dec_ctr) {
+    extern __shared__ __align__(16) __nv_bfloat16 s_x[];
+    __shared__ int s_last;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int need = NE + (shared ? 1 : 0);
+    const int d_u4 = D >> 3;
+
+    // 1. Preload X[0..M-1, 0..D-1] once into dynamic SMEM (4..64 KiB)
+    const int tot_u4 = M * d_u4;
+    for (int idx = tid; idx < tot_u4; idx += 128) {
+        const int r = idx / d_u4;
+        const int c = idx - r * d_u4;
+        *reinterpret_cast<uint4*>(s_x + static_cast<size_t>(r) * D + c * 8) =
+            __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(r) * x_ld) + c);
+    }
+    __syncthreads();
+
+    // 2. Stream expert rows [e_lo, e_hi) once with L1::no_allocate + L2::evict_first & 1-step lookahead
+    const int e_lo = (static_cast<int>(blockIdx.x) * need) / static_cast<int>(gridDim.x);
+    const int e_hi = ((static_cast<int>(blockIdx.x) + 1) * need) / static_cast<int>(gridDim.x);
+    uint64_t pol = 0;
+#if __CUDA_ARCH__ >= 900
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol));
+#endif
+
+    for (int e = e_lo + warp; e < e_hi; e += 4) {
+        const uint4* const w_row = reinterpret_cast<const uint4*>(W + static_cast<size_t>(e) * D);
+        float acc[M_CAP];
+#pragma unroll
+        for (int r = 0; r < M_CAP; ++r) acc[r] = 0.0f;
+
+        uint4 w_cur = make_uint4(0, 0, 0, 0);
+        if (lane < d_u4) {
+#if __CUDA_ARCH__ >= 900
+            asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+                         : "=r"(w_cur.x), "=r"(w_cur.y), "=r"(w_cur.z), "=r"(w_cur.w)
+                         : "l"(w_row + lane), "l"(pol));
+#else
+            w_cur = __ldg(w_row + lane);
+#endif
+        }
+#pragma unroll 1
+        for (int k = lane; k < d_u4; k += 32) {
+            uint4 w_nxt = make_uint4(0, 0, 0, 0);
+            if (k + 32 < d_u4) {
+#if __CUDA_ARCH__ >= 900
+                asm volatile("ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
+                             : "=r"(w_nxt.x), "=r"(w_nxt.y), "=r"(w_nxt.z), "=r"(w_nxt.w)
+                             : "l"(w_row + k + 32), "l"(pol));
+#else
+                w_nxt = __ldg(w_row + k + 32);
+#endif
+            }
+            const float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.x));
+            const float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.y));
+            const float2 w2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.z));
+            const float2 w3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.w));
+#pragma unroll
+            for (int r = 0; r < M_CAP; ++r) {
+                if (r < M) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(s_x + static_cast<size_t>(r) * D + k * 8);
+                    const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                    const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                    const float2 x2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                    const float2 x3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                    acc[r] = __fmaf_rn(w0.x, x0.x, acc[r]);
+                    acc[r] = __fmaf_rn(w0.y, x0.y, acc[r]);
+                    acc[r] = __fmaf_rn(w1.x, x1.x, acc[r]);
+                    acc[r] = __fmaf_rn(w1.y, x1.y, acc[r]);
+                    acc[r] = __fmaf_rn(w2.x, x2.x, acc[r]);
+                    acc[r] = __fmaf_rn(w2.y, x2.y, acc[r]);
+                    acc[r] = __fmaf_rn(w3.x, x3.x, acc[r]);
+                    acc[r] = __fmaf_rn(w3.y, x3.y, acc[r]);
+                }
+            }
+            w_cur = w_nxt;
+        }
+#pragma unroll
+        for (int r = 0; r < M_CAP; ++r) {
+            if (r < M) {
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) acc[r] = __fadd_rn(acc[r], __shfl_xor_sync(0xffffffffu, acc[r], off));
+                if (lane == 0) L[static_cast<long long>(r) * need + e] = acc[r];
+            }
+        }
+    }
+
+    // 3. Cooperative last-CTA arrival + self-resetting dec_ctr -> exact tf_route_topk_w32 softmax!
+    __syncthreads();
+    if (tid == 0) {
+        asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+        const int prev = atomicAdd(&dec_ctr[0], 1);
+        if (prev == static_cast<int>(gridDim.x) - 1) {
+            dec_ctr[0] = 0;
+            s_last = 1;
+        } else {
+            s_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!s_last) return;
+    asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+
+    for (int r = warp; r < M; r += 4) {
+        const float* row = L + static_cast<long long>(r) * need;
+        float v[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = lane + j * 32;
+            float val = -INFINITY;
+            if (i < NE) asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(val) : "l"(row + i));
+            v[j] = val;
+        }
+        float top = 0.0f, total = 0.0f, mine = 0.0f;
+        int pick = 0;
+        for (int k = 0; k < TOPK; ++k) {
+            float bv = -INFINITY;
+            int bi = 0x7fffffff;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int i = lane + j * 32;
+                if (v[j] > bv || (v[j] == bv && i < bi)) {
+                    bv = v[j];
+                    bi = i;
+                }
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (k == 0) top = bv;
+            if ((bi & 31) == lane) {
+                const int j = bi >> 5;
+#pragma unroll
+                for (int q = 0; q < 8; ++q)
+                    if (q == j) v[q] = -INFINITY;
+            }
+            const float ex = tf_exp(__fsub_rn(bv, top));
+            total = __fadd_rn(total, ex);
+            if (lane == k) {
+                mine = ex;
+                pick = bi;
+            }
+        }
+        if (lane < TOPK) {
+            PICK[static_cast<long long>(r) * SLOTS + lane] = pick;
+            WTS[static_cast<long long>(r) * SLOTS + lane] = rbf(__fdiv_rn(mine, total));
+        }
+        if (shared && lane == 0) {
+            float sh_v = 0.0f;
+            asm volatile("ld.global.cg.f32 %0, [%1];\n" : "=f"(sh_v) : "l"(row + NE));
+            PICK[static_cast<long long>(r) * SLOTS + TOPK] = NE;
+            WTS[static_cast<long long>(r) * SLOTS + TOPK] = rbf(tf_sigmoid(rbf(sh_v)));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) tf_route_dec_fused_m1_v24(
+    const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ L,
+    int M, int D, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
+    int* __restrict__ dec_ctr) {
+    route_dec_fused_v24_impl<1>(X, x_ld, W, L, M, D, NE, TOPK, PICK, WTS, SLOTS, shared, dec_ctr);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 6) tf_route_dec_fused_m4_v24(
+    const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ L,
+    int M, int D, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
+    int* __restrict__ dec_ctr) {
+    route_dec_fused_v24_impl<4>(X, x_ld, W, L, M, D, NE, TOPK, PICK, WTS, SLOTS, shared, dec_ctr);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_route_dec_fused_m8_v24(
+    const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ L,
+    int M, int D, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
+    int* __restrict__ dec_ctr) {
+    route_dec_fused_v24_impl<8>(X, x_ld, W, L, M, D, NE, TOPK, PICK, WTS, SLOTS, shared, dec_ctr);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) tf_route_dec_fused_m16_v24(
+    const __nv_bfloat16* __restrict__ X, int x_ld, const __nv_bfloat16* __restrict__ W, float* __restrict__ L,
+    int M, int D, int NE, int TOPK, int* __restrict__ PICK, float* __restrict__ WTS, int SLOTS, int shared,
+    int* __restrict__ dec_ctr) {
+    route_dec_fused_v24_impl<16>(X, x_ld, W, L, M, D, NE, TOPK, PICK, WTS, SLOTS, shared, dec_ctr);
+}

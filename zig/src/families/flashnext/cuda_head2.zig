@@ -445,6 +445,11 @@ pub const Head1b = struct {
     pub const max_m_env = "TF_THOR_HEAD1B_MAX_M";
     pub const v164_max_m_env = "TF_THOR_V164_HEAD1B_MAX_M";
     pub const v20_m32_env = "TF_THOR_V20_HEAD1B_M32";
+    pub const v24_head1b_sat_env = "TF_THOR_V24_HEAD1B_SAT";
+    pub const v24_m4_smem: u32 = 4 * 1024 * 4 + 4 * 32 * 8 * 4; // 20,480 B (6+ CTAs/SM)
+    pub const v24_m8_smem: u32 = 8 * 1024 * 4 + 4 * 32 * 8 * 4 + 4 * 8 * 32 * 8; // 45,056 B (5 CTAs/SM)
+    pub const v24_m16_smem: u32 = 16 * 1024 * 4 + 8 * 32 * 8 * 4 + 8 * 16 * 32 * 8; // 106,496 B (2 CTAs/SM x 256T)
+    pub const v24_m32_smem: u32 = 2 * 32 * 64 * 4 + 4 * 32 * 8 * 4 + 4 * 32 * 32 * 8; // 53,248 B (4 CTAs/SM)
 
     mod: cuda.Module,
     prerot_fn: cuda.Function,
@@ -452,6 +457,11 @@ pub const Head1b = struct {
     stage1_m16_fn: cuda.Function,
     stage1_m32_fn: ?cuda.Function = null,
     v20_m32_enabled: bool = false,
+    stage1_m4_v24_fn: ?cuda.Function = null,
+    stage1_m8_v24_fn: ?cuda.Function = null,
+    stage1_m16_v24_fn: ?cuda.Function = null,
+    stage1_m32_v24_fn: ?cuda.Function = null,
+    v24_sat_enabled: bool = false,
     fill_ninf_fn: cuda.Function,
     merge_refine_fn: cuda.Function,
     w_q3_hot: cuda.DeviceBuffer,
@@ -502,6 +512,13 @@ pub const Head1b = struct {
         return .{ .enabled = false, .max_m = base_max_m, .explicit = false };
     }
 
+    /// Parse `TF_THOR_V24_HEAD1B_SAT` (default OFF=false): enables barrier-free preloaded-X + prefetched Stage-1.
+    pub fn resolveV24Sat(raw: ?[]const u8) bool {
+        const s0 = raw orelse return false;
+        const s = std.mem.trim(u8, s0, " \t\r\n");
+        return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+    }
+
     fn maxMFromEnv() usize {
         return resolveMaxM(
             if (std.c.getenv(v164_max_m_env)) |p| std.mem.span(p) else null,
@@ -526,6 +543,31 @@ pub const Head1b = struct {
         const stage1_m8_fn = try mod.function("tf_thor_head1b_stage1_m8_k");
         const stage1_m16_fn = try mod.function("tf_thor_head1b_stage1_m16_k");
         const stage1_m32_fn = mod.function("tf_thor_head1b_stage1_m32_k") catch null;
+        const v24_sat_req = resolveV24Sat(if (std.c.getenv(v24_head1b_sat_env)) |p| std.mem.span(p) else null);
+        var stage1_m4_v24_fn: ?cuda.Function = null;
+        var stage1_m8_v24_fn: ?cuda.Function = null;
+        var stage1_m16_v24_fn: ?cuda.Function = null;
+        var stage1_m32_v24_fn: ?cuda.Function = null;
+        var v24_sat_ok = false;
+        if (v24_sat_req) {
+            if (mod.function("tf_thor_head1b_stage1_m4_v24_k")) |fn4| {
+                if (mod.function("tf_thor_head1b_stage1_m8_v24_k")) |fn8| {
+                    if (mod.function("tf_thor_head1b_stage1_m16_v24_k")) |fn16| {
+                        if (mod.function("tf_thor_head1b_stage1_m32_v24_k")) |fn32| {
+                            try fn4.allowDynamicShared(v24_m4_smem);
+                            try fn8.allowDynamicShared(v24_m8_smem);
+                            try fn16.allowDynamicShared(v24_m16_smem);
+                            try fn32.allowDynamicShared(v24_m32_smem);
+                            stage1_m4_v24_fn = fn4;
+                            stage1_m8_v24_fn = fn8;
+                            stage1_m16_v24_fn = fn16;
+                            stage1_m32_v24_fn = fn32;
+                            v24_sat_ok = true;
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            } else |_| {}
+        }
         const fill_ninf_fn = try mod.function("tf_thor_head1b_fill_ninf_k");
         const merge_refine_fn = try mod.function("tf_thor_head1b_merge_refine_k");
 
@@ -618,6 +660,11 @@ pub const Head1b = struct {
                 const v20 = resolveV20M32(if (std.c.getenv(v20_m32_env)) |p| std.mem.span(p) else null, maxMFromEnv());
                 break :blk v20.enabled and stage1_m32_fn != null;
             },
+            .stage1_m4_v24_fn = stage1_m4_v24_fn,
+            .stage1_m8_v24_fn = stage1_m8_v24_fn,
+            .stage1_m16_v24_fn = stage1_m16_v24_fn,
+            .stage1_m32_v24_fn = stage1_m32_v24_fn,
+            .v24_sat_enabled = v24_sat_ok,
             .fill_ninf_fn = fill_ninf_fn,
             .merge_refine_fn = merge_refine_fn,
             .w_q3_hot = w_q3_hot,
@@ -680,11 +727,10 @@ pub const Head1b = struct {
                 a.add(cint(m));
                 try cuda.launch.launch(h1b.prerot_fn, .{ .grid = .{ .x = @intCast(m) }, .block = .{ .x = 256 } }, st, &a);
             }
-            const step_m: usize = if (h1b.v20_m32_enabled and h1b.stage1_m32_fn != null) 32 else 16;
+            const step_m: usize = if ((h1b.v24_sat_enabled and h1b.stage1_m32_v24_fn != null) or (h1b.v20_m32_enabled and h1b.stage1_m32_fn != null)) 32 else 16;
             var m0: usize = 0;
             while (m0 < m) : (m0 += step_m) {
                 const mc = @min(step_m, m - m0);
-                const s1_fn = if (mc <= 8) h1b.stage1_m8_fn else if (mc <= 16) h1b.stage1_m16_fn else h1b.stage1_m32_fn.?;
                 var a: cuda.Args = .{};
                 a.add(h1b.x_had_h2.ptr + m0 * (head_k_dim / 2) * 4);
                 a.add(h1b.x_had_sc.ptr + m0 * 4);
@@ -699,7 +745,20 @@ pub const Head1b = struct {
                 a.add(h1b.cta_top32.ptr + m0 * cta_grid * 32 * 8);
                 a.add(cint(mc));
                 a.add(cint(vocab));
-                try cuda.launch.launch(s1_fn, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 } }, st, &a);
+                if (h1b.v24_sat_enabled) {
+                    if (mc <= 4) {
+                        try cuda.launch.launch(h1b.stage1_m4_v24_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_m4_smem }, st, &a);
+                    } else if (mc <= 8) {
+                        try cuda.launch.launch(h1b.stage1_m8_v24_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_m8_smem }, st, &a);
+                    } else if (mc <= 16) {
+                        try cuda.launch.launch(h1b.stage1_m16_v24_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 256 }, .shared = v24_m16_smem }, st, &a);
+                    } else {
+                        try cuda.launch.launch(h1b.stage1_m32_v24_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_m32_smem }, st, &a);
+                    }
+                } else {
+                    const s1_fn = if (mc <= 8) h1b.stage1_m8_fn else if (mc <= 16) h1b.stage1_m16_fn else h1b.stage1_m32_fn.?;
+                    try cuda.launch.launch(s1_fn, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 } }, st, &a);
+                }
             }
             if (direct_best_out == 0) {
                 const total_elems = m * vocab;
@@ -740,13 +799,15 @@ pub const Head1b = struct {
 ///   - `all` / `exact`: use `PCA-32` for all `M = 1..64` (0-miss certified exact argmax/top-k)
 pub const Pca32Stage1 = struct {
     pub const env_mode = "TF_THOR_V19_LM_CERT_PCA32";
+    pub const v24_m64_env = "TF_THOR_V24_PCA32_M64";
     pub const env_file = "TF_THOR_V19_LM_CERT_PCA32_FILE";
     pub const default_file = "/home/brendanmcclanahan/thor-hf-cache/aldrise-qwen4-35b-sm121/q4_lm_cert_pca32.bin";
+    pub const default_file_hf = "/hf/aldrise-qwen4-35b-sm121/q4_lm_cert_pca32.bin";
     pub const magic_bytes = "Q4LMPCA1";
     pub const expected_rank: usize = 32;
     pub const max_m: usize = 64;
 
-    pub const Mode = enum { off, m17_64, all };
+    pub const Mode = enum { off, m17_64, m33_64, all };
 
     pub const Header = extern struct {
         magic: [8]u8,
@@ -794,13 +855,27 @@ pub const Pca32Stage1 = struct {
         const t = std.mem.trim(u8, s, " \t\r\n");
         if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "false")) return .off;
         if (std.ascii.eqlIgnoreCase(t, "all") or std.ascii.eqlIgnoreCase(t, "exact")) return .all;
+        if (std.ascii.eqlIgnoreCase(t, "m33_64")) return .m33_64;
         if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "m17_64")) return .m17_64;
+        return .off;
+    }
+
+    /// Resolve combined V19 + V24 PCA-32 mode (default OFF):
+    /// `TF_THOR_V19_LM_CERT_PCA32` takes precedence if non-off; otherwise `TF_THOR_V24_PCA32_M64=1` activates `.m33_64`
+    /// (keeping Head1b for M=1..32, exact PCA-32 for M=33..64, and Head2 MXFP8 tcgen05 for M > 64!).
+    pub fn resolveModeWithV24(legacy_raw: ?[]const u8, v24_raw: ?[]const u8) Mode {
+        const legacy = resolveMode(legacy_raw);
+        if (legacy != .off) return legacy;
+        const s = v24_raw orelse return .off;
+        const t = std.mem.trim(u8, s, " \t\r\n");
+        if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "m33_64")) return .m33_64;
         return .off;
     }
 
     pub fn modeFromEnv() Mode {
         const raw = if (std.c.getenv(env_mode)) |v| std.mem.span(v) else null;
-        return resolveMode(raw);
+        const v24_raw = if (std.c.getenv(v24_m64_env)) |v| std.mem.span(v) else null;
+        return resolveModeWithV24(raw, v24_raw);
     }
 
     /// Exact FNV-1a 64-bit fingerprint matching ALDRISE `q4_weight_loader.cpp` (`fnv1a_bytes(lm_head_bf16, 8192)`).
@@ -834,15 +909,18 @@ pub const Pca32Stage1 = struct {
     pub fn handles(p: *const Pca32Stage1, n: usize) bool {
         return switch (p.mode) {
             .off => false,
-            .m17_64 => n >= 1 and n <= max_m,
-            .all => n >= 1 and n <= max_m,
+            .m17_64, .m33_64, .all => n >= 1 and n <= max_m,
         };
     }
 
     /// True if `n` rows should stay on `Head1b` when `pca32` is active.
     pub fn head1bEligibleWithPca32(n: usize, h1b_max_m: usize, h1b_explicit: bool, pca_mode: Mode, has_fallback: bool) bool {
         if (pca_mode == .all and n <= max_m) return false;
-        const eff_max: usize = if (pca_mode == .m17_64 and !h1b_explicit) @min(h1b_max_m, @as(usize, 16)) else h1b_max_m;
+        const eff_max: usize = if (h1b_explicit) h1b_max_m else switch (pca_mode) {
+            .m17_64 => @min(h1b_max_m, @as(usize, 16)),
+            .m33_64 => @min(h1b_max_m, @as(usize, 32)),
+            else => h1b_max_m,
+        };
         return Head1b.usesHead1b(n, eff_max, has_fallback);
     }
 
@@ -868,20 +946,28 @@ pub const Pca32Stage1 = struct {
         if (dims != 2048 or vocab % 128 != 0 or bytes.len != vocab * dims * 2) return null;
         if ((driver.currentCapability() catch 0) != 110) return null;
 
-        const path: []const u8 = if (std.c.getenv(env_file)) |v| blk: {
+        const env_path: ?[]const u8 = if (std.c.getenv(env_file)) |v| blk: {
             const s = std.mem.span(v);
-            break :blk if (s.len > 0) s else default_file;
-        } else default_file;
+            break :blk if (s.len > 0) s else null;
+        } else null;
 
-        const raw = readAllFile(gpa, path) catch |err| {
-            std.log.warn("flashnext(thor): TF_THOR_V19_LM_CERT_PCA32 requested but {s} unavailable ({s}); falling back to Mx8Stage1", .{ path, @errorName(err) });
+        var used_path: []const u8 = env_path orelse default_file;
+        const raw = readAllFile(gpa, used_path) catch |err| blk: {
+            if (env_path == null) {
+                used_path = default_file_hf;
+                break :blk readAllFile(gpa, default_file_hf) catch |err2| {
+                    std.log.warn("flashnext(thor): PCA-32 requested but neither {s} ({s}) nor {s} ({s}) available; falling back to Mx8Stage1", .{ default_file, @errorName(err), default_file_hf, @errorName(err2) });
+                    return null;
+                };
+            }
+            std.log.warn("flashnext(thor): PCA-32 requested but {s} unavailable ({s}); falling back to Mx8Stage1", .{ used_path, @errorName(err) });
             return null;
         };
         defer gpa.free(raw);
 
         const expected_fp = fnv1a64(bytes[0..8192]);
         const hdr = parseHeader(raw, expected_fp) catch |err| {
-            std.log.warn("flashnext(thor): PCA-32 header/fingerprint check failed on {s} ({s}, expected_fp=0x{x}); falling back to Mx8Stage1", .{ path, @errorName(err), expected_fp });
+            std.log.warn("flashnext(thor): PCA-32 header/fingerprint check failed on {s} ({s}, expected_fp=0x{x}); falling back to Mx8Stage1", .{ used_path, @errorName(err), expected_fp });
             return null;
         };
 
@@ -956,7 +1042,7 @@ pub const Pca32Stage1 = struct {
         const total_mb = (w_q.len + w_s.len + v_bf16.len + c_bf16.len + r_f32.len) >> 20;
         std.log.info(
             "flashnext(thor): V19 PCA-32 Certified Stage-1 active (mode={s}, {d} MB NVFP4+PCA32, ws2={d:.8}, fp64=0x{x} MATCH, file={s})",
-            .{ @tagName(mode), total_mb, hdr.nvfp4_ws2, hdr.lm_fp64, path },
+            .{ @tagName(mode), total_mb, hdr.nvfp4_ws2, hdr.lm_fp64, used_path },
         );
         return p32;
     }
@@ -2229,4 +2315,39 @@ test "V21 Strike 4C: Soa16Stage1 mode resolver, 15.89 MiB L2 budget, ws2 BF16 am
     std.mem.writeInt(u16, buf[4..6], 0x7FC0, .little); // NaN ignored
     std.mem.writeInt(u16, buf[6..8], 0x0000, .little);
     try t.expectApproxEqAbs(@as(f32, 3.0 / (6.0 * 448.0)), Soa16Stage1.computeWs2FromBf16(&buf), 1e-7);
+}
+
+test "v24 Head1b saturation & PCA32 M=33..64 routing + /hf fallback" {
+    const t = std.testing;
+    try t.expect(!Head1b.resolveV24Sat(null));
+    try t.expect(!Head1b.resolveV24Sat("0"));
+    try t.expect(Head1b.resolveV24Sat("1"));
+    try t.expect(Head1b.resolveV24Sat("on"));
+    try t.expectEqual(@as(u32, 20480), Head1b.v24_m4_smem);
+    try t.expectEqual(@as(u32, 45056), Head1b.v24_m8_smem);
+    try t.expectEqual(@as(u32, 106496), Head1b.v24_m16_smem);
+    try t.expectEqual(@as(u32, 53248), Head1b.v24_m32_smem);
+    try t.expect(Head1b.v24_m16_smem * 2 <= 232448);
+    try t.expect(Head1b.v24_m32_smem * 4 <= 232448);
+
+    try t.expectEqual(Pca32Stage1.Mode.off, Pca32Stage1.resolveModeWithV24(null, null));
+    try t.expectEqual(Pca32Stage1.Mode.off, Pca32Stage1.resolveModeWithV24("0", "0"));
+    try t.expectEqual(Pca32Stage1.Mode.m33_64, Pca32Stage1.resolveModeWithV24(null, "1"));
+    try t.expectEqual(Pca32Stage1.Mode.m17_64, Pca32Stage1.resolveModeWithV24("1", "1"));
+    try t.expectEqual(Pca32Stage1.Mode.all, Pca32Stage1.resolveModeWithV24("all", "1"));
+    try t.expectEqualStrings("/hf/aldrise-qwen4-35b-sm121/q4_lm_cert_pca32.bin", Pca32Stage1.default_file_hf);
+
+    // M=1..32 stay on Head1b; M=33..64 route to PCA-32; M>64 fall through to Head2 MXFP8 tcgen05!
+    for ([_]usize{ 1, 4, 8, 16, 32 }) |n| {
+        try t.expect(Pca32Stage1.head1bEligibleWithPca32(n, 64, false, .m33_64, true));
+    }
+    for ([_]usize{ 33, 48, 64 }) |n| {
+        try t.expect(!Pca32Stage1.head1bEligibleWithPca32(n, 64, false, .m33_64, true));
+    }
+    var dummy_p32: Pca32Stage1 = undefined;
+    dummy_p32.mode = .m33_64;
+    try t.expect(dummy_p32.handles(33));
+    try t.expect(dummy_p32.handles(64));
+    try t.expect(!dummy_p32.handles(65));
+    try t.expect(!dummy_p32.handles(128));
 }

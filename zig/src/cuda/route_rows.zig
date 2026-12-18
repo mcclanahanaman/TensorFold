@@ -4,6 +4,7 @@ const kernels = @import("kernels.zig");
 const module = @import("module.zig");
 const launch_ = @import("launch.zig");
 const stream_ = @import("stream.zig");
+const memory = @import("memory.zig");
 
 const Driver = @import("driver.zig").Driver;
 const Module = module.Module;
@@ -65,6 +66,20 @@ pub fn v21RouteXqKeepRows(rows: usize) usize {
 }
 /// V22 Strike M3 opt-in 100% bit-exact Coalesced-WTS + 8x-Pipelined-LDG fused Route+TopK+Quant+Plan
 /// (`TF_THOR_V22_ROUTE_OPT`: 0=off, 1=exact coalesced WTS + 8x LDG, 2=mode 1 + LPT descending items for UP).
+pub const v24_dec_fuse_env = "TF_THOR_V24_DEC_FUSE";
+pub const v24_dec_max_smem: u32 = 16 * 2048 * 2; // 65,536 B (M=16, D=2048, 2 CTAs/SM)
+
+pub fn v24DecFuseWanted(v: ?[]const u8) bool {
+    const raw = v orelse return false;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+pub fn v24DecFusedEligible(has_v24: bool, rows: usize, d: usize, experts: usize, top_k: usize) bool {
+    return has_v24 and rows >= 1 and rows <= 16 and d >= 16 and d % 16 == 0 and
+        experts <= 256 and top_k <= 32 and rows * d * 2 <= v24_dec_max_smem;
+}
+
 pub const v22_route_opt_env = "TF_THOR_V22_ROUTE_OPT";
 pub const v22_route_shared: u32 = 3 * (128 * 64 * 2 + 256 * 64 * 2) + 18 * 8 + 48; // 147,648 B (144.19 KiB)
 
@@ -188,6 +203,8 @@ pub const RouteRows = struct {
     sms: usize = 20,
     route_min_m: u32 = default_route_min_m,
     v164_route_wide: bool = false,
+    dec_fused_v24: ?[4]Function = null,
+    dec_ctr: ?memory.DeviceBuffer = null,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -309,6 +326,26 @@ pub const RouteRows = struct {
             } else |_| {}
         }
         const v164_wide = v164_m32n64_fn != null and v164_m64n64_fn != null;
+        var dec_fused_v24: ?[4]Function = null;
+        var dec_ctr: ?memory.DeviceBuffer = null;
+        errdefer if (dec_ctr) |*c| c.free();
+        if (v24DecFuseWanted(if (std.c.getenv(v24_dec_fuse_env)) |v| std.mem.span(v) else null)) {
+            if (mod.function("tf_route_dec_fused_m1_v24")) |fm1| {
+                if (mod.function("tf_route_dec_fused_m4_v24")) |fm4| {
+                    if (mod.function("tf_route_dec_fused_m8_v24")) |fm8| {
+                        if (mod.function("tf_route_dec_fused_m16_v24")) |fm16| {
+                            if (fm16.allowDynamicShared(v24_dec_max_smem)) |_| {
+                                var ctr = try memory.DeviceBuffer.alloc(d, 64);
+                                errdefer ctr.free();
+                                try ctr.fill8(0, null);
+                                dec_fused_v24 = .{ fm1, fm4, fm8, fm16 };
+                                dec_ctr = ctr;
+                            } else |_| {}
+                        } else |_| {}
+                    } else |_| {}
+                } else |_| {}
+            } else |_| {}
+        }
         const r: RouteRows = .{
             .mod = mod,
             .logits_fn = try mod.function("tf_route_logits"),
@@ -339,6 +376,8 @@ pub const RouteRows = struct {
             .sms = sms,
             .route_min_m = routeMinMFromV164(if (std.c.getenv(v163_route_min_m_env)) |v| std.mem.span(v) else null, v164_wide),
             .v164_route_wide = v164_wide,
+            .dec_fused_v24 = dec_fused_v24,
+            .dec_ctr = dec_ctr,
         };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
@@ -347,6 +386,7 @@ pub const RouteRows = struct {
     }
 
     pub fn unload(g: *RouteRows) void {
+        if (g.dec_ctr) |*c| c.free();
         g.mod.unload();
     }
 
@@ -606,6 +646,30 @@ pub const RouteRows = struct {
             }, s, &a);
             return;
         }
+        if (v24DecFusedEligible(g.dec_fused_v24 != null and g.dec_ctr != null, rows, d, experts, top_k)) {
+            const fns = g.dec_fused_v24.?;
+            const f_idx: usize = if (rows == 1) 0 else if (rows <= 4) 1 else if (rows <= 8) 2 else 3;
+            const ctas_per_sm: usize = if (rows <= 4) 3 else 2;
+            const grid_x: u32 = @intCast(@max(@as(usize, 1), @min(need, g.sms * ctas_per_sm)));
+            const smem: u32 = @intCast(rows * d * 2);
+            var a: launch_.Args = .{};
+            a.add(x);
+            a.add(@as(i32, @intCast(x_ld)));
+            a.add(w);
+            a.add(l_scratch);
+            for ([_]usize{ rows, d, experts, top_k }) |v| a.add(@as(i32, @intCast(v)));
+            a.add(picks);
+            a.add(wts);
+            a.add(@as(i32, @intCast(slots)));
+            a.add(@as(i32, @intFromBool(shared)));
+            a.add(g.dec_ctr.?.ptr);
+            try launch_.launch(fns[f_idx], .{
+                .grid = .{ .x = grid_x, .y = 1, .z = 1 },
+                .block = .{ .x = 128 },
+                .shared = smem,
+            }, s, &a);
+            return;
+        }
         try g.logits(s, x, x_ld, w, l_scratch, rows, d, need);
         try g.topk(s, l_scratch, need, experts, top_k, picks, wts, slots, rows, shared);
     }
@@ -848,4 +912,21 @@ test "V22 Strike M3 TF_THOR_V22_ROUTE_OPT default-OFF invariance, mode parsing, 
     // Dynamic (147,648 B) + static (~27,648 B) = ~175.3 KiB <= 227 KiB Thor SMEM.
     try t.expectEqual(@as(u32, 147648), v22_route_shared);
     try t.expect(v22_route_shared + 27648 + 1024 <= 227 * 1024);
+}
+
+test "V24 Strike 4B fused 20-SM decode router: default OFF, eligibility, and SMEM cap" {
+    const t = std.testing;
+    try t.expect(!v24DecFuseWanted(null));
+    try t.expect(!v24DecFuseWanted("0"));
+    try t.expect(v24DecFuseWanted("1"));
+    try t.expect(v24DecFuseWanted("on"));
+    try t.expect(!v24DecFusedEligible(false, 1, 2048, 256, 8));
+    for ([_]usize{ 1, 4, 8, 16 }) |m| {
+        try t.expect(v24DecFusedEligible(true, m, 2048, 256, 8));
+    }
+    try t.expect(!v24DecFusedEligible(true, 17, 2048, 256, 8));
+    try t.expect(!v24DecFusedEligible(true, 0, 2048, 256, 8));
+    try t.expect(!v24DecFusedEligible(true, 16, 4096, 256, 8));
+    try t.expectEqual(@as(u32, 65536), v24_dec_max_smem);
+    try t.expect(2 * v24_dec_max_smem <= 227 * 1024);
 }
