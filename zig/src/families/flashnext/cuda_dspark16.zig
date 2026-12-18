@@ -567,6 +567,7 @@ pub const TreeProposal16 = struct {
     parents: [16]i8 = @splat(-1),
     depths: [16]u8 = @splat(0),
     tree_mask: [16]u16 = @splat(0), // bitmask of ancestors (including self) for 10L DSA tree attention
+    probs: [16]f32 = @splat(0.0), // cumulative survival probability per node (node 0 = 1.0)
 
     pub fn build(
         anchor_tok: u32,
@@ -581,6 +582,7 @@ pub const TreeProposal16 = struct {
         t.parents[0] = -1;
         t.depths[0] = 0;
         t.tree_mask[0] = 1;
+        t.probs[0] = 1.0;
 
         const steps = @min(max_steps, @min(top_ids.len, top_probs.len));
         // 1. Primary spine from top-1 predictions (up to 10 nodes if branching, or up to 15 if high confidence)
@@ -599,6 +601,7 @@ pub const TreeProposal16 = struct {
             t.parents[idx] = @intCast(parent);
             t.depths[idx] = t.depths[parent] + 1;
             t.tree_mask[idx] = t.tree_mask[parent] | (@as(u16, 1) << @intCast(idx));
+            t.probs[idx] = cum_p;
             spine_ids[spine_len] = idx;
             spine_len += 1;
             parent = idx;
@@ -620,6 +623,7 @@ pub const TreeProposal16 = struct {
                 t.parents[idx] = @intCast(g_parent);
                 t.depths[idx] = t.depths[g_parent] + 1;
                 t.tree_mask[idx] = t.tree_mask[g_parent] | (@as(u16, 1) << @intCast(idx));
+                t.probs[idx] = t.probs[g_parent] * 0.45;
                 g_parent = idx;
                 t.nodes += 1;
             }
@@ -661,6 +665,7 @@ pub const TreeProposal16 = struct {
             t.parents[idx] = @intCast(best_parent);
             t.depths[idx] = t.depths[best_parent] + 1;
             t.tree_mask[idx] = t.tree_mask[best_parent] | (@as(u16, 1) << @intCast(idx));
+            t.probs[idx] = best_score;
             t.nodes += 1;
         }
         return t;
@@ -3012,6 +3017,18 @@ pub const DSpark16 = struct {
         return if (st.held_tree.nodes > 0 and st.held_tree.validate()) st.held_tree else null;
     }
 
+    fn treeFn(p: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
+        if (!lanes.windows.v24TreeM16Enabled()) return null;
+        const tp = lastTreeProposal(p, s) orelse return null;
+        if (tp.nodes <= 1) return null;
+        const n: usize = tp.nodes - 1;
+        const toks = try gpa.dupe(u32, tp.tokens[1 .. 1 + n]);
+        errdefer gpa.free(toks);
+        const pars = try gpa.alloc(i32, n);
+        for (0..n) |i| pars[i] = @as(i32, tp.parents[1 + i]) - 1;
+        return .{ .count = @intCast(n), .tokens = toks, .parents = pars };
+    }
+
     pub fn treeM(p: *const anyopaque) u32 {
         const self: *const DSpark16 = @ptrCast(@alignCast(p));
         return self.v19_tree_m;
@@ -5184,6 +5201,8 @@ pub const DSpark16 = struct {
             } else {
                 states[0].held_tree = .{};
             }
+        } else {
+            for (states[0..b_cnt]) |st| st.held_tree = .{};
         }
 
         const eff_uniform_min_b: usize = self.adaptive_depth.effectiveUniformMinB(@intCast(self.uniform_min_b));
@@ -5252,6 +5271,9 @@ pub const DSpark16 = struct {
         holds: []const lanes.drafter.Hold,
     ) !bool {
         if (self.mtp_head == null or self.mtp_glue == null) return false;
+        for (holds) |it| {
+            if (self.streams.getPtr(it.stream)) |st| st.held_tree = .{};
+        }
         const n = holds.len;
         if (n == 0 or n > mtp_ops.max_lanes) return false;
 
@@ -5528,6 +5550,7 @@ pub const DSpark16 = struct {
             .prefill_warm_last_row = true,
             .shared_depth_ladder = ladder,
             .uniform_shared_min_b = if (s.mode == .batched_dspark) s.adaptive_depth.effectiveUniformMinB(@intCast(s.uniform_min_b)) else 0,
+            .tree_nodes = if (s.v19_tree_m > 1 and lanes.windows.v24TreeM16Enabled()) @min(@as(u32, s.v19_tree_m) - 1, 15) else 0,
         };
     }
 
@@ -5751,6 +5774,12 @@ pub const DSpark16 = struct {
     fn chancesFn(p: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(p);
         const st = self.streams.getPtr(s) orelse return false;
+        if (lanes.windows.v24TreeM16Enabled() and st.held_tree.nodes > 1 and st.held_tree.validate()) {
+            const tn = @min(out.len, @as(usize, st.held_tree.nodes - 1));
+            for (0..tn) |i| out[i] = @as(f64, st.held_tree.probs[1 + i]);
+            for (tn..out.len) |i| out[i] = 0.0;
+            return true;
+        }
         if (st.held_depth == 0) return false;
         const n = @min(out.len, @as(usize, st.held_depth));
         @memcpy(out[0..n], st.held_probs[0..n]);
@@ -6578,6 +6607,7 @@ pub fn open(
         .draft_round = DSpark16.draftRoundFn,
         .held = DSpark16.heldFn,
         .release = DSpark16.releaseFn,
+        .tree = DSpark16.treeFn,
         .chances = DSpark16.chancesFn,
     };
 
