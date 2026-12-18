@@ -117,6 +117,300 @@ pub fn v20SkipDeadDraftFeatsEnabled() bool {
     return v20SkipDeadDraftFeatsEnabledFor(raw);
 }
 
+/// V24-W2A: CUDA-graph solo `verifyTreeSolo` (`TF_THOR_V24_TREE_GRAPH=1`, default OFF).
+/// Eliminates ~1,200 eager host kernel launches/round (+3.7-5.3 ms/round) by capturing the 40L tree body
+/// after `tree_graph_capture_after` (>= 1) eager warmup hits and patching only the 5 tree-plan kernel sets
+/// (1 `pleTreeConv` + 30 `treeFront` + 30 `treeVerifyFmt` + 10 `attnTreePrep` + 10 `attnTreeQsaBuild`) in place.
+pub const v24_tree_graph_env = "TF_THOR_V24_TREE_GRAPH";
+pub const tree_graph_capture_after: u8 = 1;
+pub const tree_graph_max_entries: usize = 24;
+
+pub fn v24TreeGraphEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v24TreeGraphEnabled() bool {
+    const raw = if (std.c.getenv(v24_tree_graph_env)) |v| std.mem.span(v) else null;
+    return v24TreeGraphEnabledFor(raw);
+}
+
+pub fn computeTreeQsaGridY(base_pos: usize, max_depth: usize, dense_keys: usize, index_ratio: usize, index_heads: usize) u32 {
+    const max_end = base_pos + max_depth + 1;
+    if (max_end <= dense_keys or index_ratio == 0) return 0;
+    const prefix_blocks = base_pos / index_ratio;
+    if (prefix_blocks == 0) return 0;
+    const tile: usize = if (index_heads == 4) 256 else 64;
+    return @intCast((prefix_blocks + tile - 1) / tile);
+}
+
+pub const TreeGraphPatchKind = enum {
+    ple_conv,
+    gdn_front,
+    gdn_verify,
+    attn_prep,
+    attn_qsa_build,
+};
+
+pub const TreeGraphPlanSpec = struct {
+    n_args: usize,
+    plan_idx: usize,
+};
+
+/// Exact `(arg_count, plan_arg_index)` matching `cuda_gdn_recover.zig` plain `cuLaunchKernel` signatures.
+pub fn treeGraphKernelPlanSpec(kind: TreeGraphPatchKind, paged: bool) TreeGraphPlanSpec {
+    return switch (kind) {
+        .ple_conv => .{ .n_args = 12, .plan_idx = 11 },
+        .gdn_front => .{ .n_args = 10, .plan_idx = 9 },
+        .gdn_verify => .{ .n_args = 10, .plan_idx = 8 },
+        .attn_prep => .{ .n_args = if (paged) 19 else 18, .plan_idx = 17 },
+        .attn_qsa_build => .{ .n_args = if (paged) 18 else 17, .plan_idx = 16 },
+    };
+}
+
+pub const TreeGraphKey = struct {
+    rows: u16 = 0,
+    chunks: u16 = 0,
+    qsa_grid_y: u32 = 0,
+    s_cap: u32 = 0,
+    seq_cap: u32 = 0,
+    nb: u32 = 0,
+    seq_gen: u64 = 0,
+    ptrs_hash: u64 = 0,
+    taps_hash: u64 = 0,
+    flags: u16 = 0,
+    gdn_fmt: u8 = 0,
+};
+
+pub const TreeGraphCache = struct {
+    const gdn_rec = @import("cuda_gdn_recover.zig");
+
+    pub const Slot = struct {
+        in_use: bool = false,
+        failed: bool = false,
+        paged: bool = false,
+        hits: u8 = 0,
+        key: TreeGraphKey = .{},
+        last_use: u64 = 0,
+        source: ?cuda.graph.Graph = null,
+        exec: ?cuda.graph.Exec = null,
+        ple_node: ?cuda.graph.Node = null,
+        front_nodes: [gdn_rec.tree_max_gdn_layers]cuda.graph.Node = undefined,
+        verify_nodes: [gdn_rec.tree_max_gdn_layers]cuda.graph.Node = undefined,
+        prep_nodes: [gdn_rec.tree_max_attn_layers]cuda.graph.Node = undefined,
+        qsa_nodes: [gdn_rec.tree_max_attn_layers]cuda.graph.Node = undefined,
+        n_front: u8 = 0,
+        n_verify: u8 = 0,
+        n_prep: u8 = 0,
+        n_qsa: u8 = 0,
+        last_ple: gdn_rec.TreeConvPlan = .{},
+        last_gdn: gdn_rec.TreeConvPlan = .{},
+        last_dfs: gdn_rec.TreeDfsPlan = .{},
+        last_attn: gdn_rec.TreeAttnPlan = .{},
+
+        pub fn releaseHandles(self: *Slot) void {
+            if (self.exec) |*ex| ex.deinit();
+            if (self.source) |*sg| sg.deinit();
+            self.exec = null;
+            self.source = null;
+            self.ple_node = null;
+            self.n_front = 0;
+            self.n_verify = 0;
+            self.n_prep = 0;
+            self.n_qsa = 0;
+        }
+
+        pub fn markFailed(self: *Slot) void {
+            self.releaseHandles();
+            self.failed = true;
+        }
+
+        pub fn patchAndLaunch(
+            sl: *Slot,
+            d: *const cuda.Driver,
+            stream: cuda.Stream,
+            ple_plan: gdn_rec.TreeConvPlan,
+            gdn_plan: gdn_rec.TreeConvPlan,
+            dfs_plan: gdn_rec.TreeDfsPlan,
+            attn_plan: gdn_rec.TreeAttnPlan,
+        ) !void {
+            const exec = sl.exec orelse return error.Invalid;
+            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_ple), std.mem.asBytes(&ple_plan))) {
+                if (sl.ple_node) |nd| {
+                    try patchKernelPlanArg(d, exec.handle, nd, treeGraphKernelPlanSpec(.ple_conv, sl.paged), @ptrCast(@constCast(&ple_plan)));
+                }
+                sl.last_ple = ple_plan;
+            }
+            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_gdn), std.mem.asBytes(&gdn_plan))) {
+                const spec = treeGraphKernelPlanSpec(.gdn_front, sl.paged);
+                for (sl.front_nodes[0..sl.n_front]) |nd| {
+                    try patchKernelPlanArg(d, exec.handle, nd, spec, @ptrCast(@constCast(&gdn_plan)));
+                }
+                sl.last_gdn = gdn_plan;
+            }
+            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_dfs), std.mem.asBytes(&dfs_plan))) {
+                const spec = treeGraphKernelPlanSpec(.gdn_verify, sl.paged);
+                for (sl.verify_nodes[0..sl.n_verify]) |nd| {
+                    try patchKernelPlanArg(d, exec.handle, nd, spec, @ptrCast(@constCast(&dfs_plan)));
+                }
+                sl.last_dfs = dfs_plan;
+            }
+            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_attn), std.mem.asBytes(&attn_plan))) {
+                const prep_spec = treeGraphKernelPlanSpec(.attn_prep, sl.paged);
+                for (sl.prep_nodes[0..sl.n_prep]) |nd| {
+                    try patchKernelPlanArg(d, exec.handle, nd, prep_spec, @ptrCast(@constCast(&attn_plan)));
+                }
+                const qsa_spec = treeGraphKernelPlanSpec(.attn_qsa_build, sl.paged);
+                for (sl.qsa_nodes[0..sl.n_qsa]) |nd| {
+                    try patchKernelPlanArg(d, exec.handle, nd, qsa_spec, @ptrCast(@constCast(&attn_plan)));
+                }
+                sl.last_attn = attn_plan;
+            }
+            try exec.launchOn(stream);
+        }
+    };
+
+    slots: [tree_graph_max_entries]Slot = @splat(.{}),
+    clock: u64 = 0,
+
+    pub fn clear(self: *TreeGraphCache) void {
+        for (&self.slots) |*sl| {
+            if (sl.in_use) {
+                sl.releaseHandles();
+                sl.* = .{};
+            }
+        }
+    }
+
+    pub fn clearForSeq(self: *TreeGraphCache, seq_gen: u64) void {
+        for (&self.slots) |*sl| {
+            if (sl.in_use and sl.key.seq_gen == seq_gen) {
+                sl.releaseHandles();
+                sl.* = .{};
+            }
+        }
+    }
+
+    pub fn findOrAlloc(self: *TreeGraphCache, key: TreeGraphKey) *Slot {
+        self.clock +%= 1;
+        var free_idx: ?usize = null;
+        var lru_idx: usize = 0;
+        var lru_tick: u64 = std.math.maxInt(u64);
+        for (&self.slots, 0..) |*sl, i| {
+            if (sl.in_use) {
+                if (std.meta.eql(sl.key, key)) {
+                    sl.last_use = self.clock;
+                    return sl;
+                }
+                if (sl.last_use < lru_tick) {
+                    lru_tick = sl.last_use;
+                    lru_idx = i;
+                }
+            } else if (free_idx == null) {
+                free_idx = i;
+            }
+        }
+        const idx = free_idx orelse lru_idx;
+        const sl = &self.slots[idx];
+        if (sl.in_use) sl.releaseHandles();
+        sl.* = .{ .in_use = true, .key = key, .last_use = self.clock };
+        return sl;
+    }
+
+    fn patchKernelPlanArg(
+        d: *const cuda.Driver,
+        exec_h: cuda.abi.GraphExec,
+        node: cuda.abi.GraphNode,
+        spec: TreeGraphPlanSpec,
+        plan_ptr: ?*anyopaque,
+    ) !void {
+        var kp: cuda.abi.KernelNodeParams = undefined;
+        try d.check(d.api.cuGraphKernelNodeGetParams_v2(node, &kp), "cuGraphKernelNodeGetParams");
+        const orig = kp.params orelse return error.Invalid;
+        if (kp.extra != null or spec.n_args > 24 or spec.plan_idx >= spec.n_args) return error.Invalid;
+        var ptrs: [24]?*anyopaque = undefined;
+        for (0..spec.n_args) |i| ptrs[i] = orig[i];
+        ptrs[spec.plan_idx] = plan_ptr;
+        kp.params = &ptrs;
+        try d.check(d.api.cuGraphExecKernelNodeSetParams_v2(exec_h, node, &kp), "cuGraphExecKernelNodeSetParams");
+    }
+
+    pub fn indexNodes(
+        sl: *Slot,
+        gpa: std.mem.Allocator,
+        d: *const cuda.Driver,
+        source: cuda.graph.Graph,
+        rec: gdn_rec.RecoverSsm,
+        fmt: gdn_rec.GdnStateFmt,
+        kv_nvfp4: bool,
+        paged: bool,
+        want_ple: usize,
+        want_linear: usize,
+        want_attn: usize,
+    ) !void {
+        if (want_linear > gdn_rec.tree_max_gdn_layers or want_attn > gdn_rec.tree_max_attn_layers) return error.Invalid;
+        const ple_fn = if (want_ple > 0) (rec.ple_tree_conv orelse return error.Invalid).handle else null;
+        const front_fn = (rec.tree_front orelse return error.Invalid).handle;
+        const verify_fn = (switch (fmt) {
+            .f32 => rec.tree_verify_f32,
+            .f16 => rec.tree_verify_f16,
+            .bf16 => rec.tree_verify_bf16,
+        } orelse return error.Invalid).handle;
+        const prep_opt = if (kv_nvfp4)
+            (if (paged) rec.attn_tree_prep_kv4_paged else rec.attn_tree_prep_kv4)
+        else
+            (if (paged) rec.attn_tree_prep_bf16_paged else rec.attn_tree_prep_bf16);
+        const prep_fn = (prep_opt orelse return error.Invalid).handle;
+        const qsa_opt = if (paged) rec.attn_tree_qsa_build_paged else rec.attn_tree_qsa_build;
+        const qsa_fn = (qsa_opt orelse return error.Invalid).handle;
+
+        const total = try source.nodeCount();
+        const buf = try gpa.alloc(cuda.graph.Node, total);
+        defer gpa.free(buf);
+        const all = try source.nodes(buf);
+
+        var n_ple: usize = 0;
+        var n_front: usize = 0;
+        var n_verify: usize = 0;
+        var n_prep: usize = 0;
+        var n_qsa: usize = 0;
+        for (all) |node| {
+            var kp: cuda.abi.KernelNodeParams = undefined;
+            if (d.api.cuGraphKernelNodeGetParams_v2(node, &kp) != cuda.abi.success) continue;
+            if (ple_fn != null and kp.func == ple_fn.?) {
+                if (kp.params == null or kp.extra != null or n_ple >= 1) return error.Invalid;
+                sl.ple_node = node;
+                n_ple += 1;
+            } else if (kp.func == front_fn) {
+                if (kp.params == null or kp.extra != null or n_front >= want_linear) return error.Invalid;
+                sl.front_nodes[n_front] = node;
+                n_front += 1;
+            } else if (kp.func == verify_fn) {
+                if (kp.params == null or kp.extra != null or n_verify >= want_linear) return error.Invalid;
+                sl.verify_nodes[n_verify] = node;
+                n_verify += 1;
+            } else if (kp.func == prep_fn) {
+                if (kp.params == null or kp.extra != null or n_prep >= want_attn) return error.Invalid;
+                sl.prep_nodes[n_prep] = node;
+                n_prep += 1;
+            } else if (kp.func == qsa_fn) {
+                if (kp.params == null or kp.extra != null or n_qsa >= want_attn) return error.Invalid;
+                sl.qsa_nodes[n_qsa] = node;
+                n_qsa += 1;
+            }
+        }
+        if (n_ple != want_ple or n_front != want_linear or n_verify != want_linear or n_prep != want_attn or n_qsa != want_attn) {
+            return error.Invalid;
+        }
+        sl.n_front = @intCast(n_front);
+        sl.n_verify = @intCast(n_verify);
+        sl.n_prep = @intCast(n_prep);
+        sl.n_qsa = @intCast(n_qsa);
+        sl.paged = paged;
+    }
+};
+
 /// Pure host-testable gate for whether a prefill chunk `[at, stop)` needs L39 HC4 streams & tap capture.
 pub fn chunkNeedsDraftFeatures(
     enabled: bool,
@@ -443,6 +737,9 @@ pub fn Namespace(comptime Tri: type) type {
             deferred_snaps: [8]?*snap.Snap = @splat(null), // V20: in-pass snaps finished in postFirst after Token 0
             deferred_snaps_n: usize = 0,
             taps: ?cuda.DeviceBuffer = null, // an external drafter's tap ring (cuda_lanes_taps.zig)
+            tap_sink: ?cuda.DeviceBuffer = null, // V24-W2A: dedicated [0..32) PHOTON sink tap buffer (~640 KB)
+            hc4_sink: ?cuda.DeviceBuffer = null, // V24-W2A: dedicated [0..32) post-L39 HC4 sink buffer (~512 KB)
+            tap_sink_rows: u32 = 0, // contiguous prefix rows [0..tap_sink_rows) preserved in tap_sink/hc4_sink
             shared_hc4: SharedHc4 = .{}, // V16.2: transient slice into head.prefill_streams for batched drafter absorb
             prefill_best: ?u32 = null, // V18: GPU-computed exact greedy first token from prefillManyFn
             // V24-W3: Solo B=1 M<=16 branching tree verification & uncompacted post-L39 feature ring window.
@@ -505,6 +802,8 @@ pub fn Namespace(comptime Tri: type) type {
             one_stream: bool = false,
             prefill_many_ok: u64 = 0,
             prefill_many_fallback: u64 = 0,
+            /// V24-W2A: CUDA graph cache for solo `verifyTreeSolo` (`TF_THOR_V24_TREE_GRAPH=1`).
+            tree_graphs: TreeGraphCache = .{},
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
@@ -785,25 +1084,38 @@ pub fn Namespace(comptime Tri: type) type {
                     s.keepInterruptedPrefill(@intCast(at));
                     return error.Cancelled;
                 }
-                const raw_rows = @import("cuda_chunk.zig").passRows(&self.lanes, s, if (s.yield_check == null) self.engine.chunk else self.engine.busy_chunk, self.engine.busy_chunk);
-                const rows = @import("cuda_lanes_taps.zig").clampPrefillToRing(
-                    raw_rows,
-                    @import("cuda_batch_taps.zig").plan.ring_rows,
-                    @import("cuda_batch_taps.zig").on(),
-                    @import("cuda_lanes_taps.zig").wants_hc4,
-                    @import("cuda_lanes_taps.zig").v21C128SafeEnabled(),
-                    @import("cuda_dspark16.zig").v19Dspark24Enabled(),
-                );
-                var marks: [prompt.batch.max_marks]prompt.batch.Mark = .{ .{}, .{} };
-                defer snaps.dropPrepared(self, l);
-                const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
-                const last = cut.stop == ids.len;
-                var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
-                defer ahead.join();
                 const taps_mod = @import("cuda_batch_taps.zig");
                 const lt_mod = @import("cuda_lanes_taps.zig");
                 const dspark_mod = @import("cuda_dspark16.zig");
-                const need_feats = chunkNeedsDraftFeatures(
+                const c128_safe = lt_mod.v21C128SafeEnabled();
+                const dspark24 = dspark_mod.v19Dspark24Enabled();
+                const raw_rows = @import("cuda_chunk.zig").passRows(&self.lanes, s, if (s.yield_check == null) self.engine.chunk else self.engine.busy_chunk, self.engine.busy_chunk);
+                const rows = lt_mod.clampPrefillToRing(
+                    raw_rows,
+                    taps_mod.plan.ring_rows,
+                    taps_mod.on(),
+                    lt_mod.wants_hc4,
+                    c128_safe,
+                    dspark24,
+                );
+                const target_stop = lt_mod.sinkSplitStop(
+                    at,
+                    @min(ids.len, at + rows),
+                    taps_mod.plan.ring_rows,
+                    taps_mod.on(),
+                    lt_mod.wants_hc4,
+                    c128_safe,
+                    dspark24,
+                );
+                var marks: [prompt.batch.max_marks]prompt.batch.Mark = .{ .{}, .{} };
+                defer snaps.dropPrepared(self, l);
+                const cut = snaps.cut(self, s, l, ids, at, target_stop, &marks);
+                const last = cut.stop == ids.len;
+                var ahead = self.engine.ngram.warmAsync(ids, cut.stop, @min(ids.len, cut.stop + rows));
+                defer ahead.join();
+                const sink_feats = taps_mod.on() and lt_mod.wants_hc4 and dspark24 and at < lt_mod.photon_sink_rows and
+                    !(s.max_new <= 1 and dspark_mod.v18DsparkLazyPrefillEnabled() and v20SkipDeadDraftFeatsEnabled());
+                const need_feats = sink_feats or chunkNeedsDraftFeatures(
                     v20SkipDeadDraftFeatsEnabled(),
                     taps_mod.on(),
                     lt_mod.wants_hc4,
@@ -817,6 +1129,17 @@ pub fn Namespace(comptime Tri: type) type {
                 } else if (self.ranks) |r| {
                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
+                if (sink_feats and c128_safe and cut.stop > at) {
+                    const chunk_n = cut.stop - at;
+                    const hc4_src: u64 = if (l.draft) |*d|
+                        (if (chunk_n > d.rows_cap)
+                            (if (self.head) |h| (if (h.prefill_streams) |ps| ps.ptr else 0) else 0)
+                        else
+                            d.streams.ptr)
+                    else
+                        0;
+                    try lane_taps.saveSink(self, l, at, cut.stop, hc4_src);
+                }
                 l.filled = if (last) null else cut.stop;
                 var kept_stop = false;
                 for (marks[0..cut.kept]) |m| if (m.at == cut.stop) {
@@ -867,6 +1190,7 @@ pub fn Namespace(comptime Tri: type) type {
             for (own.taps_pool.items) |*b| b.free();
             own.taps_pool.deinit(own.gpa);
             own.parts.deinit(own.gpa);
+            own.tree_graphs.clear();
             own.engine.round_graph.clear();
             own.logits.free();
             if (own.head) |h| h.deinit();
@@ -963,6 +1287,7 @@ pub fn Namespace(comptime Tri: type) type {
             const kv_bytes = sizes.kvBytesMode(cap, entry.seq.heads, entry.seq.kv_nvfp4);
             const idx_bytes = sizes.indexBytes(cap);
             const pool_bytes = sizes.pooledBytes(cap);
+            self.tree_graphs.clearForSeq(entry.seq.gen);
             self.engine.round_graph.clear();
             // When `part_seq` owns conv+state+tail AND no `Draft.settle` swap ever moved `state` into `part_draft`,
             // one async memset zeros all 73 fixed state buffers on `self.stream` (FIFO-ordered, 0 host syncs).
@@ -1010,6 +1335,7 @@ pub fn Namespace(comptime Tri: type) type {
         }
 
         fn dropLane(self: *Cuda, l: *Lane) void {
+            self.tree_graphs.clearForSeq(l.seq.gen);
             l.shared_hc4 = .{};
             l.prefill_best = null;
             const pool_on = v164DraftPoolEnabled();
@@ -1571,7 +1897,20 @@ pub fn Namespace(comptime Tri: type) type {
             cuda.thor_lane.clearPrequantGlobal();
             defer cuda.thor_lane.clearPrequantGlobal();
 
-            // Stage token IDs and base_pos (s.pos[0] = base_pos).
+            const gdn_conv_plan = gdn_rec.TreeConvPlan.fromGdn(&plan);
+            const ple_conv_plan = gdn_rec.TreeConvPlan.fromPle(&plan);
+            const dfs_plan = gdn_rec.TreeDfsPlan.fromTree(&plan);
+            const attn_plan = gdn_rec.TreeAttnPlan.fromTree(&plan, base_pos);
+            const max_depth: usize = @intCast(plan.maxDepth());
+            const max_end = base_pos + max_depth + 1;
+            const nb = prompt.batch.scoreStride(l.seq.cap);
+            const prefix_blocks = base_pos / weights.index_ratio;
+            const chunks = (@min(max_end, weights.dense_keys) + 511) / 512;
+            const has_ple = weights.ple_layer < p.m.layers.len;
+            const has_gpu_ple4 = p.m.ngram.hasGpuPle4();
+
+            // Stage token IDs, base_pos, and PLE inputs asynchronously into disjoint pinned/device buffers
+            // BEFORE graph capture/launch so zero host-sync events or H2D copies happen inside the CUDA graph.
             try s.ready();
             const id32 = s.hostIds(rows);
             for (id32, ids) |*dst, v| dst.* = @intCast(v);
@@ -1580,138 +1919,278 @@ pub fn Namespace(comptime Tri: type) type {
             @memset(pos_h, 0);
             pos_h[0] = @intCast(base_pos);
             try p.upload(s.pos, std.mem.sliceAsBytes(pos_h));
+            if (has_ple) {
+                if (has_gpu_ple4) {
+                    const heads = p.m.ngram.hash.heads;
+                    var row_ids: [16 * 16]i64 = undefined;
+                    for (0..rows) |r| {
+                        const h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
+                        try ple_mod.lastIds(p.m.ngram.hash, &h_pair, @intCast(ids[r]), row_ids[r * heads ..][0..heads]);
+                    }
+                    const dev_host = s.hostLanesDev();
+                    const bytes_n = rows * heads * @sizeOf(i64);
+                    @memcpy(dev_host[0..bytes_n], std.mem.sliceAsBytes(row_ids[0 .. rows * heads]));
+                    try p.upload(s.lanes_dev, dev_host[0..bytes_n]);
+                } else {
+                    const w_ple = p.m.ngram.width();
+                    const emb_h = s.hostEmb(rows);
+                    const xs_h = s.hostXs(rows);
+                    for (0..rows) |r| {
+                        var h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
+                        try p.m.ngram.rows(
+                            &h_pair,
+                            ids[r..][0..1],
+                            emb_h[r * w_ple ..][0..w_ple],
+                            xs_h[r * (w_ple / 32) ..][0 .. w_ple / 32],
+                        );
+                    }
+                    try p.upload(s.ple_emb, std.mem.sliceAsBytes(emb_h));
+                    try p.upload(s.ple_xs, std.mem.sliceAsBytes(xs_h));
+                }
+            }
             try s.uploaded();
 
-            if (p.m.table_dense) {
-                try p.tri.embedDense(s.ids, p.m.table_w, s.h, weights.dims, weights.streams, rows);
-            } else {
-                try p.tri.embed(s.ids, p.m.table_w, p.m.table_s, p.m.table_b, s.h, weights.dims, weights.streams, rows);
-            }
-
-            const gdn_conv_plan = gdn_rec.TreeConvPlan.fromGdn(&plan);
-            const ple_conv_plan = gdn_rec.TreeConvPlan.fromPle(&plan);
-            const dfs_plan = gdn_rec.TreeDfsPlan.fromTree(&plan);
-            const attn_plan = gdn_rec.TreeAttnPlan.fromTree(&plan, base_pos);
-            const max_end = base_pos + @as(usize, plan.maxDepth()) + 1;
-            const nb = prompt.batch.scoreStride(l.seq.cap);
-            const prefix_blocks = base_pos / weights.index_ratio;
-            const chunks = (@min(max_end, weights.dense_keys) + 511) / 512;
-
-            for (p.m.layers, 0..) |*lw, layer| {
-                if (layer == weights.ple_layer) {
-                    // Exact per-node 3-gram PLE embeddings from ancestor history (read-only l.seq.history).
-                    if (p.m.ngram.hasGpuPle4()) {
-                        const heads = p.m.ngram.hash.heads;
-                        var row_ids: [16 * 16]i64 = undefined;
-                        for (0..rows) |r| {
-                            const h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
-                            try ple_mod.lastIds(p.m.ngram.hash, &h_pair, @intCast(ids[r]), row_ids[r * heads ..][0..heads]);
-                        }
-                        const dev_host = s.hostLanesDev();
-                        const bytes_n = rows * heads * @sizeOf(i64);
-                        @memcpy(dev_host[0..bytes_n], std.mem.sliceAsBytes(row_ids[0 .. rows * heads]));
-                        try p.upload(s.lanes_dev, dev_host[0..bytes_n]);
-                        try s.uploaded();
-                        try p.m.ngram.gatherGpuRows(p.stream, s.lanes_dev, s.ple_emb, s.ple_xs, rows);
+            const BodyRunner = struct {
+                fn run(
+                    pass: *prompt.batch.Pass(Tri),
+                    lane_ptr: *Lane,
+                    draft_ptr: *mtp.Draft,
+                    rec_ssm: gdn_rec.RecoverSsm,
+                    n_rows: usize,
+                    n_chunks: usize,
+                    n_nb: usize,
+                    n_max_end: usize,
+                    n_prefix_blocks: usize,
+                    gpu_ple4: bool,
+                    gdn_cp: gdn_rec.TreeConvPlan,
+                    ple_cp: gdn_rec.TreeConvPlan,
+                    dfs_p: gdn_rec.TreeDfsPlan,
+                    attn_p: gdn_rec.TreeAttnPlan,
+                ) !void {
+                    const sc = pass.s;
+                    pass.pending = null;
+                    pass.zero_slices = false;
+                    if (pass.m.table_dense) {
+                        try pass.tri.embedDense(sc.ids, pass.m.table_w, sc.h, weights.dims, weights.streams, n_rows);
                     } else {
-                        const w_ple = p.m.ngram.width();
-                        const emb_h = s.hostEmb(rows);
-                        const xs_h = s.hostXs(rows);
-                        for (0..rows) |r| {
-                            var h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
-                            try p.m.ngram.rows(
-                                &h_pair,
-                                ids[r..][0..1],
-                                emb_h[r * w_ple ..][0..w_ple],
-                                xs_h[r * (w_ple / 32) ..][0 .. w_ple / 32],
+                        try pass.tri.embed(sc.ids, pass.m.table_w, pass.m.table_s, pass.m.table_b, sc.h, weights.dims, weights.streams, n_rows);
+                    }
+
+                    for (pass.m.layers, 0..) |*lw, layer| {
+                        if (layer == weights.ple_layer) {
+                            if (gpu_ple4) {
+                                try pass.m.ngram.gatherGpuRows(pass.stream, sc.lanes_dev, sc.ple_emb, sc.ple_xs, n_rows);
+                            }
+                            if (pass.pending != null) try pass.writeback(0, n_rows);
+                            _ = try pass.lane(sc.ple_emb, sc.ple_xs, lw.key, sc.ple_keys, sc.dummy, n_rows, 1);
+                            const vsk = try pass.lane(sc.ple_emb, sc.ple_xs, lw.val, sc.dummy, sc.ple_part, n_rows, 4);
+                            try pass.sumSlices(sc.ple_part, sc.ple_vals, true, n_rows * weights.dims, vsk);
+                            try pass.tri.pleGate(sc.ple_keys, sc.ple_vals, sc.h, lw.nk.ptr, lw.nq.ptr, sc.ple_gated, sc.ple_pss, weights.eps, n_rows, weights.dims, weights.streams);
+                            try rec_ssm.pleTreeConv(
+                                pass.stream,
+                                sc.ple_gated,
+                                sc.ple_pss,
+                                lw.nc.ptr,
+                                lane_ptr.seq.tail.ptr,
+                                lw.ple_cw.ptr,
+                                sc.h,
+                                sc.h,
+                                draft_ptr.saved.ptr + draft_ptr.layout.nrow_at,
+                                weights.eps,
+                                weights.dims,
+                                weights.streams,
+                                ple_cp,
                             );
                         }
-                        try p.upload(s.ple_emb, std.mem.sliceAsBytes(emb_h));
-                        try p.upload(s.ple_xs, std.mem.sliceAsBytes(xs_h));
-                        try s.uploaded();
+
+                        try pass.writeback(0, n_rows);
+                        try pass.readoutKeep(lw.attn_hc, 0, n_rows, .{});
+                        try @import("cuda_batch_taps.zig").capture(pass, layer, n_rows);
+                        pass.zero_slices = zs.usable(sc.part_zero, 0, false, lw.out.native != null or lw.out.exl3 != null) and
+                            !zs.usesRht4Slices(lw.out.native, n_rows, sc.cap);
+
+                        if (lw.linear) {
+                            const li = weights.linearIndex(layer);
+                            const lk = draft_ptr.keep.layers[layer];
+                            _ = try pass.lane(sc.mixed, sc.xsm, lw.proj, sc.proj, sc.dummy, n_rows, 1);
+                            try pass.copy(lk.proj, sc.proj, n_rows * lw.heads.projWidth() * 2);
+                            try rec_ssm.treeFront(pass.stream, sc.proj, lane_ptr.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, sc.gq, sc.gk, sc.gv, sc.ggb, gdn_cp);
+                            const log_ptr: u64 = if (draft_ptr.log != null) lk.log else 0;
+                            const ctl_ptr: u64 = if (draft_ptr.log != null) lk.log_ctl else 0;
+                            try rec_ssm.treeVerifyFmt(pass.stream, sc.gq, sc.gk, sc.gv, sc.ggb, log_ptr, ctl_ptr, lane_ptr.seq.state[li].ptr, dfs_p, sc.ys, lane_ptr.seq.gdn_state_fmt);
+                            if (rec_ssm.gdn_norm_v16 != null) {
+                                try rec_ssm.gdnNormV16(pass.stream, sc.ys, sc.proj, lw.norm.ptr, weights.eps, sc.gout, sc.gxs, n_rows);
+                            } else {
+                                const g_set = try pass.k.gdnSet(lw.heads);
+                                try gdn_fused.norm(g_set.norm, pass.stream, sc.ys, sc.proj, lw.norm.ptr, sc.gout, sc.gxs, n_rows, lw.heads);
+                            }
+                            pass.out_slices = try split_lane.out(pass, sc.gout, sc.gxs, lw);
+                        } else {
+                            const ai = weights.attnIndex(layer);
+                            const h = lw.heads;
+                            const pn = h.projN();
+                            const kc = lane_ptr.seq.kc[ai].ptr;
+                            const vc = lane_ptr.seq.vc[ai].ptr;
+                            const ikc = lane_ptr.seq.ikc[ai].ptr;
+                            const pooled = lane_ptr.seq.pooled[ai].ptr;
+                            const pg = lane_ptr.seq.pg();
+                            _ = try pass.lane(sc.mixed, sc.xsm, lw.proj, sc.proj, sc.dummy, n_rows, 1);
+                            if (lane_ptr.seq.kv_nvfp4) {
+                                try rec_ssm.attnTreePrepKv4(pass.stream, sc.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, sc.inv, sc.q, kc, vc, sc.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_p, pg);
+                            } else {
+                                try rec_ssm.attnTreePrepBf16(pass.stream, sc.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, sc.inv, sc.q, kc, vc, sc.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_p, pg);
+                            }
+                            if (n_max_end > weights.dense_keys and n_prefix_blocks > 0) {
+                                try pass.tri.qsaScores(sc.iq, pooled, sc.pos, pass.seq.scores, n_nb, n_rows, n_prefix_blocks, pg);
+                            }
+                            try rec_ssm.attnTreeQsaBuild(pass.stream, sc.iq, ikc, lw.ik_scale.ptr, sc.inv, pass.seq.scores, sc.qids, sc.qnk, sc.qspr, weights.eps, n_nb, weights.index_idw, weights.index_top, weights.index_ratio, weights.index_heads, weights.index_dim, weights.half, attn_p, pg);
+                            try thor_pass.attnChunks(pass, sc.q, kc, vc, sc.pos, sc.po, sc.pm, sc.pl, sc.qids, sc.qnk, sc.qspr, n_rows, h, n_chunks, true, pg);
+                            try pass.tri.attnMerge(sc.po, sc.pm, sc.pl, sc.pos, sc.ao, sc.qnk, sc.qspr, n_rows, h, true);
+                            try pass.tri.attnGate(sc.ao, sc.proj, sc.gated, sc.gxs_attn, n_rows, pn, h.q, weights.head_dim);
+                            pass.out_slices = try split_lane.out(pass, sc.gated, sc.gxs_attn, lw);
+                        }
+
+                        const zero = pass.zero_slices;
+                        const sl = zs.slices(zero, sc.cap, n_rows, pass.out_slices);
+                        pass.zero_slices = false;
+                        if (!try thor_pass.writebackSlices(pass, sl.stride, n_rows, sl.count, zero)) {
+                            try pass.tri.hcWriteback(sc.h, sc.h, sc.pss, sc.part, "*fp32", sc.inj, sc.dummy, "*bf16", sc.dummy, "*bf16", sl.stride, n_rows, weights.dims, weights.streams, 4, 1, 1, sl.count);
+                        }
+                        try pass.readoutKeep(lw.mlp_hc, 0, n_rows, .{});
+                        try pass.moeBlockKeep(lw, .{});
+                        try pass.moeAdds(layer, .{});
+                        pass.pending = layer;
                     }
-                    if (p.pending != null) try p.writeback(0, rows);
-                    _ = try p.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, rows, 1);
-                    const vsk = try p.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, rows, 4);
-                    try p.sumSlices(s.ple_part, s.ple_vals, true, rows * weights.dims, vsk);
-                    try p.tri.pleGate(s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, weights.eps, rows, weights.dims, weights.streams);
-                    try rec.pleTreeConv(
-                        p.stream,
-                        s.ple_gated,
-                        s.ple_pss,
-                        lw.nc.ptr,
-                        l.seq.tail.ptr,
-                        lw.ple_cw.ptr,
-                        s.h,
-                        s.h,
-                        d.saved.ptr + d.layout.nrow_at,
-                        weights.eps,
-                        weights.dims,
-                        weights.streams,
-                        ple_conv_plan,
-                    );
+
+                    try pass.head(null);
                 }
+            };
 
-                try p.writeback(0, rows);
-                try p.readoutKeep(lw.attn_hc, 0, rows, .{});
-                try @import("cuda_batch_taps.zig").capture(&p, layer, rows);
-                p.zero_slices = zs.usable(s.part_zero, 0, false, lw.out.native != null or lw.out.exl3 != null) and
-                    !zs.usesRht4Slices(lw.out.native, rows, s.cap);
-
-                if (lw.linear) {
-                    const li = weights.linearIndex(layer);
-                    const lk = d.keep.layers[layer];
-                    _ = try p.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, rows, 1);
-                    try p.copy(lk.proj, s.proj, rows * lw.heads.projWidth() * 2);
-                    try rec.treeFront(p.stream, s.proj, l.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb, gdn_conv_plan);
-                    const log_ptr: u64 = if (d.log != null) lk.log else 0;
-                    const ctl_ptr: u64 = if (d.log != null) lk.log_ctl else 0;
-                    try rec.treeVerifyFmt(p.stream, s.gq, s.gk, s.gv, s.ggb, log_ptr, ctl_ptr, l.seq.state[li].ptr, dfs_plan, s.ys, l.seq.gdn_state_fmt);
-                    if (rec.gdn_norm_v16 != null) {
-                        try rec.gdnNormV16(p.stream, s.ys, s.proj, lw.norm.ptr, weights.eps, s.gout, s.gxs, rows);
+            var ran_graphed = false;
+            if (v24TreeGraphEnabled() and self.set == null and e.pockets.mask() == 0) {
+                const taps_mod = @import("cuda_batch_taps.zig");
+                const pg0 = l.seq.pg();
+                var ph = std.hash.Wyhash.init(0x7472_6565_5f70_7472);
+                const fixed_ptrs = [_]u64{
+                    s.h,
+                    s.ids,
+                    s.pos,
+                    s.lanes_dev,
+                    s.ple_emb,
+                    s.ple_xs,
+                    scores,
+                    d.logits.ptr,
+                    d.streams.ptr,
+                    d.saved.ptr,
+                    if (d.log) |b| b.ptr else 0,
+                    l.seq.tail.ptr,
+                    p.m.table_w,
+                    p.m.table_s,
+                    p.m.table_b,
+                    if (l.taps) |b| b.ptr else 0,
+                };
+                ph.update(std.mem.sliceAsBytes(&fixed_ptrs));
+                ph.update(std.mem.asBytes(&pg0));
+                var want_linear: usize = 0;
+                var want_attn: usize = 0;
+                for (p.m.layers, 0..) |*lw, layer| {
+                    if (lw.linear) {
+                        const li = weights.linearIndex(layer);
+                        const lk = d.keep.layers[layer];
+                        const lp = [_]u64{ l.seq.conv[li].ptr, l.seq.state[li].ptr, lk.proj, lk.log, lk.log_ctl };
+                        ph.update(std.mem.sliceAsBytes(&lp));
+                        want_linear += 1;
                     } else {
-                        const g_set = try p.k.gdnSet(lw.heads);
-                        try gdn_fused.norm(g_set.norm, p.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, rows, lw.heads);
+                        const ai = weights.attnIndex(layer);
+                        const ap = [_]u64{ l.seq.kc[ai].ptr, l.seq.vc[ai].ptr, l.seq.ikc[ai].ptr, l.seq.pooled[ai].ptr };
+                        ph.update(std.mem.sliceAsBytes(&ap));
+                        want_attn += 1;
                     }
-                    p.out_slices = try split_lane.out(&p, s.gout, s.gxs, lw);
+                }
+                var th = std.hash.Wyhash.init(0x7472_6565_5f74_6170);
+                th.update(std.mem.asBytes(&taps_mod.plan.n));
+                th.update(std.mem.asBytes(&taps_mod.plan.ring_rows));
+                th.update(std.mem.asBytes(&taps_mod.plan.mode));
+                th.update(std.mem.sliceAsBytes(taps_mod.plan.layers[0..taps_mod.plan.n]));
+
+                const key: TreeGraphKey = .{
+                    .rows = @intCast(rows),
+                    .chunks = @intCast(chunks),
+                    .qsa_grid_y = computeTreeQsaGridY(base_pos, max_depth, weights.dense_keys, weights.index_ratio, weights.index_heads),
+                    .s_cap = @intCast(s.cap),
+                    .seq_cap = @intCast(l.seq.cap),
+                    .nb = @intCast(nb),
+                    .seq_gen = l.seq.gen,
+                    .ptrs_hash = ph.final(),
+                    .taps_hash = th.final(),
+                    .flags = (@as(u16, @intFromBool(l.seq.kv_nvfp4)) << 0) |
+                        (@as(u16, @intFromBool(pg0.pt != 0)) << 1) |
+                        (@as(u16, @intFromBool(d.log != null)) << 2) |
+                        (@as(u16, @intFromBool(p.m.table_dense)) << 3) |
+                        (@as(u16, @intFromBool(l.seq.untaught)) << 4) |
+                        (@as(u16, @intFromBool(has_gpu_ple4)) << 5) |
+                        (@as(u16, @intFromBool(has_ple)) << 6) |
+                        (@as(u16, @intFromBool(rec.gdn_norm_v16 != null)) << 7),
+                    .gdn_fmt = @intFromEnum(l.seq.gdn_state_fmt),
+                };
+
+                const slot = self.tree_graphs.findOrAlloc(key);
+                if (slot.exec != null) {
+                    if (slot.patchAndLaunch(e.driver, self.stream, ple_conv_plan, gdn_conv_plan, dfs_plan, attn_plan)) {
+                        ran_graphed = true;
+                    } else |_| {
+                        slot.markFailed();
+                    }
+                } else if (!slot.failed and slot.hits >= tree_graph_capture_after) {
+                    if (cuda.graph.beginCapture(self.stream, .thread_local)) {
+                        const cap_res = BodyRunner.run(&p, l, d, rec, rows, chunks, nb, max_end, prefix_blocks, has_gpu_ple4, gdn_conv_plan, ple_conv_plan, dfs_plan, attn_plan);
+                        if (cuda.graph.endCapture(self.stream)) |g_raw| {
+                            var source = g_raw;
+                            if (cap_res) {
+                                const want_ple: usize = if (has_ple) 1 else 0;
+                                const idx_ok = TreeGraphCache.indexNodes(slot, self.gpa, e.driver, source, rec, l.seq.gdn_state_fmt, l.seq.kv_nvfp4, pg0.pt != 0, want_ple, want_linear, want_attn);
+                                if (idx_ok) {
+                                    if (source.instantiate()) |ex_raw| {
+                                        var exec = ex_raw;
+                                        if (exec.upload(self.stream)) {
+                                            slot.source = source;
+                                            slot.exec = exec;
+                                            slot.last_ple = ple_conv_plan;
+                                            slot.last_gdn = gdn_conv_plan;
+                                            slot.last_dfs = dfs_plan;
+                                            slot.last_attn = attn_plan;
+                                            try exec.launchOn(self.stream);
+                                            ran_graphed = true;
+                                        } else |_| {
+                                            exec.deinit();
+                                            source.deinit();
+                                            slot.markFailed();
+                                        }
+                                    } else |_| {
+                                        source.deinit();
+                                        slot.markFailed();
+                                    }
+                                } else |_| {
+                                    source.deinit();
+                                    slot.markFailed();
+                                }
+                            } else |_| {
+                                source.deinit();
+                                slot.markFailed();
+                            }
+                        } else |_| {
+                            slot.markFailed();
+                        }
+                    } else |_| {
+                        slot.markFailed();
+                    }
                 } else {
-                    const ai = weights.attnIndex(layer);
-                    const h = lw.heads;
-                    const pn = h.projN();
-                    const kc = l.seq.kc[ai].ptr;
-                    const vc = l.seq.vc[ai].ptr;
-                    const ikc = l.seq.ikc[ai].ptr;
-                    const pooled = l.seq.pooled[ai].ptr;
-                    const pg = l.seq.pg();
-                    _ = try p.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, rows, 1);
-                    if (l.seq.kv_nvfp4) {
-                        try rec.attnTreePrepKv4(p.stream, s.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, kc, vc, s.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_plan, pg);
-                    } else {
-                        try rec.attnTreePrepBf16(p.stream, s.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, kc, vc, s.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_plan, pg);
-                    }
-                    if (max_end > weights.dense_keys and prefix_blocks > 0) {
-                        try p.tri.qsaScores(s.iq, pooled, s.pos, p.seq.scores, nb, rows, prefix_blocks, pg);
-                    }
-                    try rec.attnTreeQsaBuild(p.stream, s.iq, ikc, lw.ik_scale.ptr, s.inv, p.seq.scores, s.qids, s.qnk, s.qspr, weights.eps, nb, weights.index_idw, weights.index_top, weights.index_ratio, weights.index_heads, weights.index_dim, weights.half, attn_plan, pg);
-                    try thor_pass.attnChunks(&p, s.q, kc, vc, s.pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, rows, h, chunks, true, pg);
-                    try p.tri.attnMerge(s.po, s.pm, s.pl, s.pos, s.ao, s.qnk, s.qspr, rows, h, true);
-                    try p.tri.attnGate(s.ao, s.proj, s.gated, s.gxs_attn, rows, pn, h.q, weights.head_dim);
-                    p.out_slices = try split_lane.out(&p, s.gated, s.gxs_attn, lw);
+                    slot.hits +|= 1;
                 }
-
-                const zero = p.zero_slices;
-                const sl = zs.slices(zero, s.cap, rows, p.out_slices);
-                p.zero_slices = false;
-                if (!try thor_pass.writebackSlices(&p, sl.stride, rows, sl.count, zero)) {
-                    try p.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, rows, weights.dims, weights.streams, 4, 1, 1, sl.count);
-                }
-                try p.readoutKeep(lw.mlp_hc, 0, rows, .{});
-                try p.moeBlockKeep(lw, .{});
-                try p.moeAdds(layer, .{});
-                p.pending = layer;
             }
-
-            try p.head(null);
+            if (!ran_graphed) {
+                try BodyRunner.run(&p, l, d, rec, rows, chunks, nb, max_end, prefix_blocks, has_gpu_ple4, gdn_conv_plan, ple_conv_plan, dfs_plan, attn_plan);
+            }
 
             d.fed0 = base_pos;
             d.rows = rows;
@@ -1832,7 +2311,7 @@ pub fn Namespace(comptime Tri: type) type {
             l.tree_feat_fed0 = l.tree_fed0;
             l.tree_feat_rows = l.tree_rows;
             l.tree_open = false;
-            e.round_graph.clear();
+            if (!v24TreeGraphEnabled()) e.round_graph.clear();
         }
 
         /// A drafting stream's window in one batched pass; streams without drafts share rounds, each row its own bits.
@@ -2609,6 +3088,61 @@ test "V18 prefillMany GPU argmax: default OFF and greedy-only eligibility guard"
     try t.expect(!canUsePrefillGpuArgmaxLane(false, true, false));
     try t.expect(!canUsePrefillGpuArgmaxLane(false, false, true));
     try t.expect(!canUsePrefillGpuArgmaxLane(true, true, true));
+}
+
+test "V24-W2A TreeGraph: opt-in flag, warmup guard, QSA grid binning, ABI arg specs, and LRU cache" {
+    const t = std.testing;
+    try t.expect(!v24TreeGraphEnabledFor(null));
+    try t.expect(!v24TreeGraphEnabledFor("0"));
+    try t.expect(!v24TreeGraphEnabledFor("false"));
+    try t.expect(v24TreeGraphEnabledFor("1"));
+    try t.expect(v24TreeGraphEnabledFor(" true "));
+    try t.expect(v24TreeGraphEnabledFor("ON"));
+
+    // Must run at least 1 eager warmup pass before cuStreamBeginCapture (prevents lazy alloc inside capture).
+    try t.expect(tree_graph_capture_after >= 1);
+
+    // QSA grid.y: 0 in dense regime (<= dense_keys), constant across 1024-token spans when index_heads=4, ratio=4.
+    try t.expectEqual(@as(u32, 0), computeTreeQsaGridY(0, 4, 2051, 4, 4));
+    try t.expectEqual(@as(u32, 0), computeTreeQsaGridY(2040, 10, 2051, 4, 4));
+    const g0 = computeTreeQsaGridY(2048, 4, 2051, 4, 4);
+    try t.expectEqual(@as(u32, 2), g0); // 512 blocks / 256 = 2
+    try t.expectEqual(g0, computeTreeQsaGridY(2048 + 3, 4, 2051, 4, 4));
+    try t.expectEqual(@as(u32, 3), computeTreeQsaGridY(2052, 4, 2051, 4, 4)); // 513 blocks -> ceil(513/256) = 3
+    try t.expectEqual(@as(u32, 3), computeTreeQsaGridY(3072, 4, 2051, 4, 4)); // 768 blocks -> 3
+
+    // Exact kernel plan argument specs (matching cuda_gdn_recover.zig).
+    try t.expectEqual(TreeGraphPlanSpec{ .n_args = 12, .plan_idx = 11 }, treeGraphKernelPlanSpec(.ple_conv, false));
+    try t.expectEqual(TreeGraphPlanSpec{ .n_args = 10, .plan_idx = 9 }, treeGraphKernelPlanSpec(.gdn_front, false));
+    try t.expectEqual(TreeGraphPlanSpec{ .n_args = 10, .plan_idx = 8 }, treeGraphKernelPlanSpec(.gdn_verify, false));
+    try t.expectEqual(TreeGraphPlanSpec{ .n_args = 18, .plan_idx = 17 }, treeGraphKernelPlanSpec(.attn_prep, false));
+    try t.expectEqual(TreeGraphPlanSpec{ .n_args = 19, .plan_idx = 17 }, treeGraphKernelPlanSpec(.attn_prep, true));
+    try t.expectEqual(TreeGraphPlanSpec{ .n_args = 17, .plan_idx = 16 }, treeGraphKernelPlanSpec(.attn_qsa_build, false));
+    try t.expectEqual(TreeGraphPlanSpec{ .n_args = 18, .plan_idx = 16 }, treeGraphKernelPlanSpec(.attn_qsa_build, true));
+
+    // Cache hit, clearForSeq, and LRU eviction (CPU-only, no CUDA handles).
+    var cache: TreeGraphCache = .{};
+    defer cache.clear();
+    const k1: TreeGraphKey = .{ .rows = 8, .seq_gen = 11 };
+    const s1 = cache.findOrAlloc(k1);
+    s1.hits = 1;
+    try t.expectEqual(s1, cache.findOrAlloc(k1));
+    try t.expectEqual(@as(u8, 1), cache.findOrAlloc(k1).hits);
+    cache.clearForSeq(99);
+    try t.expect(s1.in_use);
+    cache.clearForSeq(11);
+    try t.expect(!s1.in_use);
+
+    // Fill past max_entries: oldest slot is evicted cleanly.
+    for (0..tree_graph_max_entries + 4) |i| {
+        const ki: TreeGraphKey = .{ .rows = @intCast((i % 16) + 1), .seq_gen = @intCast(i + 1) };
+        _ = cache.findOrAlloc(ki);
+    }
+    var used: usize = 0;
+    for (cache.slots) |sl| if (sl.in_use) {
+        used += 1;
+    };
+    try t.expectEqual(tree_graph_max_entries, used);
 }
 
 test {

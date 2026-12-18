@@ -60,14 +60,40 @@ pub fn ringRowsFor(chunk: usize, one_stream: bool) usize {
     return ringRowsPolicy(chunk, one_stream, wants_hc4, v21C128SafeEnabled(), ov);
 }
 
-/// Pure prefill-chunk clamp helper: under V21 C128-safe with standard Q4-DSpark-16 (photon_sink_pins == 0),
-/// `tapRows` writes modulo `ring_rows` (`2176 >= 2048`) and `absorbOne` reads only the final 2,048 rows,
-/// so full 32K prefill chunks run unclamped even on a 42.5 MiB ring. DSpark-24 (PHOTON sinks [0..32)) stays clamped.
+/// Dedicated PHOTON sink-pin prefix rows preserved in `Lane.tap_sink` (~640 KB) so DSpark-24 runs unclamped prefill.
+pub const photon_sink_rows: usize = 32;
+
+/// Pure prefill-chunk clamp helper: under V21 C128-safe with HC4 drafters (Q4-DSpark-16 and DSpark-24),
+/// `tapRows` writes modulo `ring_rows` (`2176 >= 2048`) and `absorbOne` reads only the final 2,048 rows
+/// (plus `[0..32)` PHOTON sinks for DSpark-24, preserved in the dedicated `Lane.tap_sink` buffer via `sinkSplitStop`),
+/// so full 32K prefill chunks run unclamped even on a 42.5 MiB ring.
 pub fn clampPrefillToRing(raw_rows: usize, ring_rows: usize, taps_on: bool, hc4: bool, c128_safe: bool, dspark24: bool) usize {
+    _ = dspark24;
     if (!taps_on) return raw_rows;
-    if (c128_safe and hc4 and !dspark24) return raw_rows;
+    if (c128_safe and hc4) return raw_rows;
     const cap = if (ring_rows > slack) ring_rows - slack else 2048;
     return @min(raw_rows, cap);
+}
+
+/// When DSpark-24 starts inside `[0..photon_sink_rows)` on a chunk that would wrap the compact ring
+/// (`stop > ring_rows`), split once at `photon_sink_rows` so `[0..32)` is copied into `Lane.tap_sink`
+/// and absorbed before the remaining unclamped chunk overwrites ring slot 0.
+pub fn sinkSplitStop(at: usize, stop: usize, ring_rows: usize, taps_on: bool, hc4: bool, c128_safe: bool, dspark24: bool) usize {
+    if (!taps_on or !hc4 or !c128_safe or !dspark24) return stop;
+    if (at < photon_sink_rows and stop > ring_rows and stop > photon_sink_rows) {
+        return photon_sink_rows;
+    }
+    return stop;
+}
+
+/// Byte size of the dedicated `[0..photon_sink_rows)` PHOTON sink tap buffer (`~640 KB` for 5 taps * 2048 * bf16).
+pub fn sinkTapBytes(row_bytes: usize) usize {
+    return photon_sink_rows * row_bytes;
+}
+
+/// True iff a feature read `[start, start + count)` lies entirely within the saved `[0..saved_rows)` sink buffer.
+pub fn sinkReadMatches(start: u64, count: u32, saved_rows: u32) bool {
+    return count > 0 and start <= saved_rows and @as(u64, count) <= @as(u64, saved_rows) - start;
 }
 
 pub fn maxPrefillRows() usize {
@@ -116,12 +142,69 @@ pub fn Taps(comptime Cuda: type) type {
             l.taps = ring;
         }
 
+        pub fn freeSink(l: anytype) void {
+            if (l.tap_sink) |*sb| sb.free();
+            if (l.hc4_sink) |*hb| hb.free();
+            l.tap_sink = null;
+            l.hc4_sink = null;
+            l.tap_sink_rows = 0;
+        }
+
+        /// V24-W2A: copy newly written prefix rows `[at, min(stop, 32))` from the tap ring (and optional HC4 slice
+        /// whose row 0 corresponds to `at`) into the lane's dedicated PHOTON sink buffers before later wrap-around.
+        pub fn saveSink(self: *Cuda, l: anytype, at: usize, stop: usize, hc4_src: u64) !void {
+            if (at >= photon_sink_rows or stop <= at) return;
+            const ring = l.taps orelse return;
+            const rb = taps.plan.rowBytes();
+            if (rb == 0 or taps.plan.ring_rows < photon_sink_rows) return;
+            const end = @min(stop, photon_sink_rows);
+            const n = end - at;
+            const need = sinkTapBytes(rb);
+            if (l.tap_sink == null or l.tap_sink.?.len != need) {
+                if (l.tap_sink) |*sb| sb.free();
+                l.tap_sink = try cuda.DeviceBuffer.alloc(self.engine.driver, need);
+            }
+            try self.stream.d.check(
+                self.stream.d.api.cuMemcpyDtoDAsync_v2(
+                    l.tap_sink.?.ptr + at * rb,
+                    ring.ptr + at * rb,
+                    n * rb,
+                    self.stream.handle,
+                ),
+                "cuMemcpyDtoDAsync",
+            );
+            if (wants_hc4 and hc4_src != 0) {
+                const hrb = wt.wide * 2;
+                const hneed = photon_sink_rows * hrb;
+                if (l.hc4_sink == null or l.hc4_sink.?.len != hneed) {
+                    if (l.hc4_sink) |*hb| hb.free();
+                    l.hc4_sink = try cuda.DeviceBuffer.alloc(self.engine.driver, hneed);
+                }
+                try self.stream.d.check(
+                    self.stream.d.api.cuMemcpyDtoDAsync_v2(
+                        l.hc4_sink.?.ptr + at * hrb,
+                        hc4_src,
+                        n * hrb,
+                        self.stream.handle,
+                    ),
+                    "cuMemcpyDtoDAsync",
+                );
+            } else if (l.hc4_sink) |*hb| {
+                hb.free();
+                l.hc4_sink = null;
+            }
+            if (at <= l.tap_sink_rows and end > l.tap_sink_rows) {
+                l.tap_sink_rows = @intCast(end);
+            }
+        }
+
         pub fn detach(l: anytype) void {
             if (l.taps) |*ring| {
                 taps.unbind(l.seq.gen);
                 ring.free();
             }
             l.taps = null;
+            freeSink(l);
         }
 
         /// V15.1: returns the lane's tap ring to `self.taps_pool` for FIFO reuse on `self.stream` (0 `cuMemFree_v2`).
@@ -131,6 +214,7 @@ pub fn Taps(comptime Cuda: type) type {
                 self.taps_pool.append(self.gpa, ring.*) catch ring.free();
             }
             l.taps = null;
+            freeSink(l);
         }
 
         /// A wholly kept window stays open until the head's next draft settles it; with a drafter outside, here.
@@ -169,6 +253,26 @@ pub fn Taps(comptime Cuda: type) type {
         }
 
         fn rows(self: *Cuda, l: anytype, start: u64, count: u32, is_prefill_chunk: bool) !be.Features {
+            if (sinkReadMatches(start, count, l.tap_sink_rows)) {
+                if (l.tap_sink) |sb| {
+                    const norm: ?be.Features.Normalized = if (wants_hc4) blk: {
+                        if (l.hc4_sink) |hb| {
+                            const hrb: u32 = @intCast(wt.wide * 2);
+                            break :blk .{ .buffer = hb.ptr, .byte_offset = start * hrb, .start = start, .rows = count, .row_bytes = hrb };
+                        }
+                        break :blk null;
+                    } else null;
+                    return .{
+                        .buffer = sb.ptr,
+                        .offset = start,
+                        .rows = count,
+                        .row_bytes = @intCast(taps.plan.rowBytes()),
+                        .space = .device,
+                        .dtype = .bf16,
+                        .normalized = norm,
+                    };
+                }
+            }
             const ring = l.taps orelse return error.NoTaps;
             return .{
                 .buffer = ring.ptr,
@@ -202,7 +306,8 @@ pub fn Taps(comptime Cuda: type) type {
                 const to: usize = l.filled orelse prompt_len;
                 // Q4-DSpark-16 has a 2048-token circular SWA KV ring; chunks strictly before the
                 // final 2048 prompt tokens are 100% overwritten and need zero drafter absorb work.
-                const skip_swa = wants_hc4 and prompt_len > 2048 and to <= prompt_len - 2048;
+                const needs_sink = wants_hc4 and dspark16.v19Dspark24Enabled() and at < photon_sink_rows;
+                const skip_swa = wants_hc4 and !needs_sink and prompt_len > 2048 and to <= prompt_len - 2048;
                 const skip_one = wants_hc4 and s.max_new <= 1 and dspark16.v18DsparkLazyPrefillEnabled() and @import("cuda_lanes.zig").v20SkipDeadDraftFeatsEnabled();
                 if (to > at and !skip_swa and !skip_one) try sink.take(sink.ptr, s, try rows(self, l, at, @intCast(to - at), true), at);
                 if (done) return;
@@ -392,10 +497,31 @@ test "V21 C128-safe tap ring sizing saves 76.8 GiB at C128 while preserving uncl
     try t.expectEqual(@as(usize, 32896), ringRowsPolicy(32768, true, true, true, null));
     // Explicit override always wins.
     try t.expectEqual(@as(usize, 4224), ringRowsPolicy(32768, false, true, true, "4096"));
-    // Prefill chunk clamp: standard Q4-DSpark-16 (dspark24=false) runs full 32768 chunk on 2176 ring; DSpark-24 clamps to 2048.
+    // Prefill chunk clamp: both Q4-DSpark-16 and DSpark-24 run full 32768 chunk on 2176 ring (sinks saved in Lane.tap_sink).
     try t.expectEqual(@as(usize, 32768), clampPrefillToRing(32768, 2176, true, true, true, false));
-    try t.expectEqual(@as(usize, 2048), clampPrefillToRing(32768, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 32768), clampPrefillToRing(32768, 2176, true, true, true, true));
     try t.expectEqual(@as(usize, 2048), clampPrefillToRing(32768, 2176, true, true, false, false));
+    try t.expectEqual(@as(usize, 2048), clampPrefillToRing(32768, 2176, true, false, true, true));
+    try t.expectEqual(@as(usize, 32768), clampPrefillToRing(32768, 2176, false, true, false, true));
+
+    // Sink split & dedicated [0..32) buffer indexing: split once at 32 iff chunk wraps compact ring.
+    try t.expectEqual(@as(usize, 32), sinkSplitStop(0, 32768, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 32800), sinkSplitStop(32, 32800, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 2048), sinkSplitStop(0, 2048, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 2176), sinkSplitStop(0, 2176, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 32), sinkSplitStop(16, 4096, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 32768), sinkSplitStop(0, 32768, 2176, true, true, true, false));
+    try t.expectEqual(@as(usize, 32768), sinkSplitStop(0, 32768, 32896, true, true, true, true));
+
+    // Sink buffer sizing (5 taps * 2048 dims * 2B bf16 = 20,480 B/row -> 655,360 B = 640 KiB) & OOB-safe matching.
+    try t.expectEqual(@as(usize, 655_360), sinkTapBytes(5 * 2048 * 2));
+    try t.expect(sinkReadMatches(0, 32, 32));
+    try t.expect(sinkReadMatches(16, 16, 32));
+    try t.expect(!sinkReadMatches(0, 33, 32));
+    try t.expect(!sinkReadMatches(32, 1, 32));
+    try t.expect(!sinkReadMatches(0, 0, 32));
+    try t.expect(!sinkReadMatches(0, 1, 0));
+    try t.expect(!sinkReadMatches(std.math.maxInt(u64), 1, 32));
 }
 
 test {

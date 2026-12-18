@@ -447,6 +447,19 @@ pub fn v24TreeM16Enabled() bool {
     return v24TreeM16EnabledFor(raw);
 }
 
+/// V24-W2A: Greedy best-first cumulative-probability ordering in `TreeProposal16.build`
+/// (`TF_THOR_V24_TREE_BESTFIRST=1`, default OFF) so any prefix `nodes[0..budget]` is the highest-expected-gain subtree.
+pub const v24_tree_bestfirst_env = "TF_THOR_V24_TREE_BESTFIRST";
+
+pub fn v24TreeBestFirstEnabledFor(raw: ?[]const u8) bool {
+    return parseBoolEnv(raw);
+}
+
+pub fn v24TreeBestFirstEnabled() bool {
+    const raw = if (std.c.getenv(v24_tree_bestfirst_env)) |v| std.mem.span(v) else null;
+    return v24TreeBestFirstEnabledFor(raw);
+}
+
 pub fn resolveTreeM(v19_raw: ?[]const u8, v24_m16_raw: ?[]const u8) u32 {
     const m19 = v19TreeMFor(v19_raw);
     if (m19 > 0) return m19;
@@ -569,6 +582,25 @@ pub const TreeProposal16 = struct {
     tree_mask: [16]u16 = @splat(0), // bitmask of ancestors (including self) for 10L DSA tree attention
     probs: [16]f32 = @splat(0.0), // cumulative survival probability per node (node 0 = 1.0)
 
+    fn findChild(t: *const TreeProposal16, par: u8, tok: u32) ?u8 {
+        const p_i8: i8 = @intCast(par);
+        for (1..t.nodes) |ni| {
+            if (t.parents[ni] == p_i8 and t.tokens[ni] == tok) return @intCast(ni);
+        }
+        return null;
+    }
+
+    fn appendNode(t: *TreeProposal16, par: u8, tok: u32, prob: f32) u8 {
+        const idx = t.nodes;
+        t.tokens[idx] = tok;
+        t.parents[idx] = @intCast(par);
+        t.depths[idx] = t.depths[par] + 1;
+        t.tree_mask[idx] = t.tree_mask[par] | (@as(u16, 1) << @intCast(idx));
+        t.probs[idx] = prob;
+        t.nodes += 1;
+        return idx;
+    }
+
     pub fn build(
         anchor_tok: u32,
         top_ids: []const [16]u32,
@@ -576,6 +608,18 @@ pub const TreeProposal16 = struct {
         max_steps: usize,
         graft_tokens: []const u32,
     ) TreeProposal16 {
+        return buildOrdered(anchor_tok, top_ids, top_probs, max_steps, graft_tokens, v24TreeBestFirstEnabled());
+    }
+
+    pub fn buildOrdered(
+        anchor_tok: u32,
+        top_ids: []const [16]u32,
+        top_probs: []const [16]f32,
+        max_steps: usize,
+        graft_tokens: []const u32,
+        best_first: bool,
+    ) TreeProposal16 {
+        if (best_first) return buildBestFirst(anchor_tok, top_ids, top_probs, max_steps, graft_tokens);
         var t: TreeProposal16 = .{};
         t.nodes = 1;
         t.tokens[0] = anchor_tok;
@@ -667,6 +711,128 @@ pub const TreeProposal16 = struct {
             t.tree_mask[idx] = t.tree_mask[best_parent] | (@as(u16, 1) << @intCast(idx));
             t.probs[idx] = best_score;
             t.nodes += 1;
+        }
+        return t;
+    }
+
+    /// Greedy best-first priority expansion from root (node 0): always appends the highest cumulative-probability
+    /// unplaced candidate whose parent is already placed (`parent < idx`), so any prefix slice `nodes[0..budget]`
+    /// is automatically a valid topological subtree maximizing expected accepted token count.
+    fn buildBestFirst(
+        anchor_tok: u32,
+        top_ids: []const [16]u32,
+        top_probs: []const [16]f32,
+        max_steps: usize,
+        graft_tokens: []const u32,
+    ) TreeProposal16 {
+        var t: TreeProposal16 = .{};
+        t.nodes = 1;
+        t.tokens[0] = anchor_tok;
+        t.parents[0] = -1;
+        t.depths[0] = 0;
+        t.tree_mask[0] = 1;
+        t.probs[0] = 1.0;
+
+        const steps = @min(@min(max_steps, @min(top_ids.len, top_probs.len)), 15);
+        var spine_nodes: [16]u8 = @splat(0);
+        var spine_placed: usize = 0;
+
+        // Track the Slot-SAM / Dual-SAM graft branch cursor; while it matches already-placed nodes, follow them.
+        var graft_off: usize = 0;
+        var graft_par: u8 = 0;
+        var graft_diverged: usize = 0;
+        const max_graft_div: usize = 6;
+
+        const CandKind = enum(u8) { none = 0, spine = 1, graft = 2, sibling = 3 };
+        while (t.nodes < 16) {
+            // Advance graft cursor through any already-placed matching child (spine or sibling).
+            while (graft_off < graft_tokens.len and graft_diverged == 0) {
+                if (findChild(&t, graft_par, graft_tokens[graft_off])) |child| {
+                    graft_par = child;
+                    graft_off += 1;
+                } else break;
+            }
+            while (graft_off < graft_tokens.len and graft_diverged > 0 and graft_diverged < max_graft_div) {
+                if (findChild(&t, graft_par, graft_tokens[graft_off])) |child| {
+                    graft_par = child;
+                    graft_off += 1;
+                    graft_diverged += 1;
+                } else break;
+            }
+
+            var best_kind: CandKind = .none;
+            var best_score: f32 = -1.0;
+            var best_par: u8 = 0;
+            var best_tok: u32 = 0;
+            var best_is_graft_div: bool = false;
+
+            // 1. Next unplaced primary spine node.
+            if (spine_placed < steps) {
+                const par: u8 = if (spine_placed == 0) 0 else spine_nodes[spine_placed - 1];
+                const tok = top_ids[spine_placed][0];
+                if (findChild(&t, par, tok)) |existing| {
+                    spine_nodes[spine_placed] = existing;
+                    spine_placed += 1;
+                    continue;
+                }
+                const sc = t.probs[par] * top_probs[spine_placed][0];
+                best_kind = .spine;
+                best_score = sc;
+                best_par = par;
+                best_tok = tok;
+            }
+
+            // 2. Next unplaced graft node (available once spine prefix up to divergence has been placed).
+            const graft_ready = graft_off < graft_tokens.len and
+                graft_diverged < max_graft_div and
+                (graft_diverged > 0 or graft_off >= steps or graft_off < spine_placed or
+                (graft_off == spine_placed and top_ids[graft_off][0] != graft_tokens[graft_off]));
+            if (graft_ready) {
+                const tok = graft_tokens[graft_off];
+                if (findChild(&t, graft_par, tok) == null) {
+                    const sc = t.probs[graft_par] * 0.45;
+                    if (sc > best_score) {
+                        best_kind = .graft;
+                        best_score = sc;
+                        best_par = graft_par;
+                        best_tok = tok;
+                        best_is_graft_div = true;
+                    }
+                }
+            }
+
+            // 3. Top-2/3/4 siblings off every already-reachable spine parent (s = 0..spine_placed).
+            const sib_steps = @min(spine_placed + 1, steps);
+            for (0..sib_steps) |s| {
+                const par: u8 = if (s == 0) 0 else spine_nodes[s - 1];
+                const par_p = t.probs[par];
+                for (1..4) |rank| {
+                    const tok = top_ids[s][rank];
+                    const sc = par_p * top_probs[s][rank];
+                    if (sc <= 0.02 or sc <= best_score) continue;
+                    if (findChild(&t, par, tok) != null) continue;
+                    best_kind = .sibling;
+                    best_score = sc;
+                    best_par = par;
+                    best_tok = tok;
+                    best_is_graft_div = false;
+                }
+            }
+
+            if (best_kind == .none) break;
+            const idx = appendNode(&t, best_par, best_tok, best_score);
+            switch (best_kind) {
+                .spine => {
+                    spine_nodes[spine_placed] = idx;
+                    spine_placed += 1;
+                },
+                .graft => {
+                    graft_par = idx;
+                    graft_off += 1;
+                    if (best_is_graft_div) graft_diverged += 1;
+                },
+                .sibling, .none => {},
+            }
         }
         return t;
     }
@@ -8050,4 +8216,70 @@ test "V24 SG-1/SG-3/SG-5: warm-sink KV prefix cache, 4-specialist HoldGraphKey, 
     var bad_tree = t_tok0;
     bad_tree.parents[2] = 5; // violates topological parents[i] < i
     try t.expect(!bad_tree.validate());
+}
+
+test "V24-W2A TreeProposal16 best-first ordering ranks high-prob depth-1/2 siblings above low-prob depth-4..6 spine" {
+    const t = std.testing;
+    try t.expect(!v24TreeBestFirstEnabledFor(null));
+    try t.expect(!v24TreeBestFirstEnabledFor("0"));
+    try t.expect(!v24TreeBestFirstEnabledFor("false"));
+    try t.expect(v24TreeBestFirstEnabledFor("1"));
+    try t.expect(v24TreeBestFirstEnabledFor("true"));
+    try t.expect(v24TreeBestFirstEnabledFor("ON"));
+
+    // Prose-like uncertain distribution: p0=0.50, p1=0.30, p2=0.15, p3=0.01.
+    // Cumulative probs: s0_r0=0.50, s0_r1=0.30, s1_r0=0.25, s0_r2=0.15, s1_r1=0.15, s2_r0=0.125, s3_r0=0.0625, s4_r0=0.03125.
+    var top_ids: [8][16]u32 = undefined;
+    var top_probs: [8][16]f32 = undefined;
+    for (0..8) |s| {
+        for (0..16) |r| {
+            top_ids[s][r] = @intCast(1000 + s * 20 + r);
+            top_probs[s][r] = if (r == 0) 0.50 else if (r == 1) 0.30 else if (r == 2) 0.15 else 0.01;
+        }
+    }
+
+    const legacy = TreeProposal16.buildOrdered(42, &top_ids, &top_probs, 8, &.{}, false);
+    const bf = TreeProposal16.buildOrdered(42, &top_ids, &top_probs, 8, &.{}, true);
+    try t.expect(legacy.validate());
+    try t.expect(bf.validate());
+    try t.expectEqual(@as(u8, 16), bf.nodes);
+
+    // Best-first order is strictly non-increasing in cumulative probability and topological (parent < idx).
+    for (1..bf.nodes) |i| {
+        try t.expect(bf.probs[i] <= bf.probs[i - 1] + 1e-6);
+        try t.expect(@as(usize, @intCast(bf.parents[i])) < i);
+    }
+
+    // Verify depth-1 sibling (1001, p=0.30) is placed at index 2 (inside M=4 truncation budget!),
+    // while depth-4 spine (1060, p=0.0625) sits at index 4 in legacy but far later in best-first.
+    try t.expectEqual(@as(u32, 1000), bf.tokens[1]); // depth 1 spine, 0.50
+    try t.expectEqual(@as(u32, 1001), bf.tokens[2]); // depth 1 sibling, 0.30
+    try t.expectEqual(@as(u32, 1020), bf.tokens[3]); // depth 2 spine, 0.25
+
+    // Expected accepted-token sum on truncated prefix M=4..8 must strictly exceed legacy spine-first order.
+    for ([_]usize{ 4, 5, 6, 7, 8 }) |m| {
+        var sum_bf: f32 = 0;
+        var sum_leg: f32 = 0;
+        for (1..m) |i| {
+            sum_bf += bf.probs[i];
+            sum_leg += legacy.probs[i];
+        }
+        try t.expect(sum_bf > sum_leg);
+    }
+
+    // With Slot-SAM graft branch matching step 0: stays valid DAG, deduplicates siblings, includes graft.
+    const graft = [_]u32{ 1000, 9901, 9902, 9903 };
+    const bf_g = TreeProposal16.buildOrdered(42, &top_ids, &top_probs, 8, &graft, true);
+    try t.expect(bf_g.validate());
+    var found_9901 = false;
+    for (1..bf_g.nodes) |i| {
+        try t.expect(bf_g.probs[i] <= bf_g.probs[i - 1] + 1e-6);
+        if (bf_g.tokens[i] == 9901) found_9901 = true;
+    }
+    try t.expect(found_9901);
+
+    // Degenerate max_steps=0 with and without graft.
+    const bf_empty = TreeProposal16.buildOrdered(42, &top_ids, &top_probs, 0, &.{}, true);
+    try t.expectEqual(@as(u8, 1), bf_empty.nodes);
+    try t.expect(bf_empty.validate());
 }
