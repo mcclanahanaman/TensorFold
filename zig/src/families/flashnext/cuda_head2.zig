@@ -446,6 +446,9 @@ pub const Head1b = struct {
     pub const v164_max_m_env = "TF_THOR_V164_HEAD1B_MAX_M";
     pub const v20_m32_env = "TF_THOR_V20_HEAD1B_M32";
     pub const v24_head1b_sat_env = "TF_THOR_V24_HEAD1B_SAT";
+    pub const v24_head1b_v2_env = "TF_THOR_V24_HEAD1B_V2";
+    pub const v24_v2_m1_smem: u32 = 1 * 1024 * 4 + 4 * 1 * 32 * 8; // 5,120 B (8+ CTAs/SM)
+    pub const v24_v2_m4_smem: u32 = 4 * 1024 * 4 + 4 * 4 * 32 * 8; // 20,480 B (6+ CTAs/SM)
     pub const v24_m4_smem: u32 = 4 * 1024 * 4 + 4 * 32 * 8 * 4; // 20,480 B (6+ CTAs/SM)
     pub const v24_m8_smem: u32 = 8 * 1024 * 4 + 4 * 32 * 8 * 4 + 4 * 8 * 32 * 8; // 45,056 B (5 CTAs/SM)
     pub const v24_m16_smem: u32 = 16 * 1024 * 4 + 8 * 32 * 8 * 4 + 8 * 16 * 32 * 8; // 106,496 B (2 CTAs/SM x 256T)
@@ -462,6 +465,9 @@ pub const Head1b = struct {
     stage1_m16_v24_fn: ?cuda.Function = null,
     stage1_m32_v24_fn: ?cuda.Function = null,
     v24_sat_enabled: bool = false,
+    stage1_m1_v24v2_fn: ?cuda.Function = null,
+    stage1_m4_v24v2_fn: ?cuda.Function = null,
+    v24_v2_enabled: bool = false,
     fill_ninf_fn: cuda.Function,
     merge_refine_fn: cuda.Function,
     w_q3_hot: cuda.DeviceBuffer,
@@ -544,12 +550,13 @@ pub const Head1b = struct {
         const stage1_m16_fn = try mod.function("tf_thor_head1b_stage1_m16_k");
         const stage1_m32_fn = mod.function("tf_thor_head1b_stage1_m32_k") catch null;
         const v24_sat_req = resolveV24Sat(if (std.c.getenv(v24_head1b_sat_env)) |p| std.mem.span(p) else null);
+        const v24_v2_req = resolveV24Sat(if (std.c.getenv(v24_head1b_v2_env)) |p| std.mem.span(p) else null);
         var stage1_m4_v24_fn: ?cuda.Function = null;
         var stage1_m8_v24_fn: ?cuda.Function = null;
         var stage1_m16_v24_fn: ?cuda.Function = null;
         var stage1_m32_v24_fn: ?cuda.Function = null;
         var v24_sat_ok = false;
-        if (v24_sat_req) {
+        if (v24_sat_req or v24_v2_req) {
             if (mod.function("tf_thor_head1b_stage1_m4_v24_k")) |fn4| {
                 if (mod.function("tf_thor_head1b_stage1_m8_v24_k")) |fn8| {
                     if (mod.function("tf_thor_head1b_stage1_m16_v24_k")) |fn16| {
@@ -565,6 +572,20 @@ pub const Head1b = struct {
                             v24_sat_ok = true;
                         } else |_| {}
                     } else |_| {}
+                } else |_| {}
+            } else |_| {}
+        }
+        var stage1_m1_v24v2_fn: ?cuda.Function = null;
+        var stage1_m4_v24v2_fn: ?cuda.Function = null;
+        var v24_v2_ok = false;
+        if (v24_v2_req) {
+            if (mod.function("tf_thor_head1b_stage1_m1_v24v2_k")) |fm1| {
+                if (mod.function("tf_thor_head1b_stage1_m4_v24v2_k")) |fm4| {
+                    try fm1.allowDynamicShared(v24_v2_m1_smem);
+                    try fm4.allowDynamicShared(v24_v2_m4_smem);
+                    stage1_m1_v24v2_fn = fm1;
+                    stage1_m4_v24v2_fn = fm4;
+                    v24_v2_ok = true;
                 } else |_| {}
             } else |_| {}
         }
@@ -664,7 +685,10 @@ pub const Head1b = struct {
             .stage1_m8_v24_fn = stage1_m8_v24_fn,
             .stage1_m16_v24_fn = stage1_m16_v24_fn,
             .stage1_m32_v24_fn = stage1_m32_v24_fn,
-            .v24_sat_enabled = v24_sat_ok,
+            .v24_sat_enabled = v24_sat_ok and (v24_sat_req or v24_v2_ok),
+            .stage1_m1_v24v2_fn = stage1_m1_v24v2_fn,
+            .stage1_m4_v24v2_fn = stage1_m4_v24v2_fn,
+            .v24_v2_enabled = v24_v2_ok,
             .fill_ninf_fn = fill_ninf_fn,
             .merge_refine_fn = merge_refine_fn,
             .w_q3_hot = w_q3_hot,
@@ -745,7 +769,11 @@ pub const Head1b = struct {
                 a.add(h1b.cta_top32.ptr + m0 * cta_grid * 32 * 8);
                 a.add(cint(mc));
                 a.add(cint(vocab));
-                if (h1b.v24_sat_enabled) {
+                if (h1b.v24_v2_enabled and mc == 1) {
+                    try cuda.launch.launch(h1b.stage1_m1_v24v2_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_v2_m1_smem }, st, &a);
+                } else if (h1b.v24_v2_enabled and mc <= 4) {
+                    try cuda.launch.launch(h1b.stage1_m4_v24v2_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_v2_m4_smem }, st, &a);
+                } else if (h1b.v24_sat_enabled) {
                     if (mc <= 4) {
                         try cuda.launch.launch(h1b.stage1_m4_v24_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_m4_smem }, st, &a);
                     } else if (mc <= 8) {
@@ -2350,4 +2378,15 @@ test "v24 Head1b saturation & PCA32 M=33..64 routing + /hf fallback" {
     try t.expect(dummy_p32.handles(64));
     try t.expect(!dummy_p32.handles(65));
     try t.expect(!dummy_p32.handles(128));
+}
+
+test "v24 Wave-2B Head1b V2 SMEM geometry and default-OFF flag" {
+    const t = std.testing;
+    try t.expectEqualStrings("TF_THOR_V24_HEAD1B_V2", Head1b.v24_head1b_v2_env);
+    try t.expectEqual(@as(u32, 5120), Head1b.v24_v2_m1_smem);
+    try t.expectEqual(@as(u32, 20480), Head1b.v24_v2_m4_smem);
+    try t.expect(Head1b.v24_v2_m1_smem * 12 <= 232448);
+    try t.expect(Head1b.v24_v2_m4_smem * 8 <= 232448);
+    try t.expect(!Head1b.resolveV24Sat(null));
+    try t.expect(Head1b.resolveV24Sat("1"));
 }

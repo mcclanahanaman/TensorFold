@@ -40,18 +40,27 @@ pub fn chain(k: anytype, stream: cuda.Stream, gq: u64, keep: parts.LayerKeep, st
 }
 
 /// Solo pending-row verify: uses Thor RecoverSSM (read-only state + fused keep/shift) when state_out == 0.
-pub fn runSolo(self: anytype, lw: *const Layer, li: usize, keep: parts.LayerKeep) !void {
+pub fn runSolo(self: anytype, lw: *const Layer, li: usize, keep: parts.LayerKeep, eps: f32) !bool {
     const s = self.s;
     const n = self.rows;
     try front(self.k, self.stream, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, keep);
     if (keep.state_out == 0) {
         const rec = self.k.gdn_recover orelse return error.UnexpectedTensor;
-        try rec.soloChainFmt(self.stream, s.gq, keep.log, keep.log_ctl, self.seq.state[li].ptr, n, s.ys, self.seq.gdn_state_fmt);
+        const sfmt = self.seq.gdn_state_fmt;
+        const fuse_norm = lw.heads.eql(.full) and rec.canFuseNorm(sfmt);
+        if (fuse_norm) {
+            try rec.soloChainFmtFusedNorm(self.stream, s.gq, keep.log, keep.log_ctl, self.seq.state[li].ptr, n, sfmt, .{
+                .proj = s.proj, .norm_w = lw.norm.ptr, .eps = eps, .out = s.gout, .xs = s.gxs,
+            });
+        } else {
+            try rec.soloChainFmt(self.stream, s.gq, keep.log, keep.log_ctl, self.seq.state[li].ptr, n, s.ys, sfmt);
+        }
         try rec.keepShiftSolo(self.stream, s.proj, self.seq.conv[li].ptr, keep.proj, keep.hist, n);
-        return;
+        return fuse_norm;
     }
     if (self.seq.gdn_state_fmt != .f32) return error.UnexpectedTensor;
     try chain(self.k, self.stream, s.gq, keep, self.seq.state[li].ptr, n, s.ys);
+    return false;
 }
 
 /// Per-lane shared-round fallback when gdn_lanes.once does not run (TP, >16 lanes, or TF_FLASHNEXT_GDN_LANES=0).

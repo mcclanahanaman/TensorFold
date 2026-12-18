@@ -650,7 +650,7 @@ __device__ __forceinline__ void qsa_scores_dec_v24_body(const __nv_bfloat16* __r
   if (m <= 0) return;
 
   const int pos0 = __ldg(POS0);
-  const int cmax = (pos0 + r_base + m) / RATIO;
+  const int cmax = min(NB, (pos0 + r_base + m) / RATIO);
   if (cmax <= TOP) return;
 
   const int stride_blks = static_cast<int>(gridDim.x) * BLK_STEP;
@@ -744,7 +744,7 @@ __device__ __forceinline__ void qsa_scores_dec_v24_body(const __nv_bfloat16* __r
         const int r_loc = 2 * rp + ri;
         if (r_loc >= m) break;
         const int r_glob = r_base + r_loc;
-        const int complete = (pos0 + r_glob + 1) / RATIO;
+        const int complete = min(NB, (pos0 + r_glob + 1) / RATIO);
         if (complete <= TOP || bw >= complete) continue;
         float* const dst = SC + static_cast<long long>(r_glob) * NB + bw;
         if (bw + BLK_PER_WARP <= complete && (reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) {

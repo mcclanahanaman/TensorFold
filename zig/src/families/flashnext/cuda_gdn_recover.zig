@@ -22,6 +22,13 @@ pub const v16_opt_env = "TF_THOR_V16_RECOVER_OPT";
 pub const v161_recover_64reg_env = "TF_THOR_V161_RECOVER_64REG";
 pub const v163_recover_smem_env = "TF_THOR_V163_RECOVER_SMEM";
 pub const v164_recover_fast_env = "TF_THOR_V164_RECOVER_FAST";
+/// V24 Wave-2B: fuse `tf_thor_gdn_norm_v32_v16` into recover chain epilogue (default OFF).
+pub const v24_gdn_norm_fuse_env = "TF_THOR_V24_GDN_NORM_FUSE";
+pub fn v24GdnNormFuseWanted(raw: ?[]const u8) bool {
+    const s0 = raw orelse return false;
+    const s = std.mem.trim(u8, s0, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
 pub const capability: usize = 110;
 /// Optimal Thor commit cadence (4): balances GDN DRAM writes vs replay compute across C1..C64 while 100% bit-exact.
 pub const default_commit: u32 = 4;
@@ -500,6 +507,13 @@ pub const RecoverSsm = struct {
     lanes_front_keep_shift_dev_v16: ?cuda.Function = null,
     gdn_norm_v16: ?cuda.Function = null,
     gdn_norm_v16_mx8: ?cuda.Function = null,
+    v24_gdn_norm_fuse: bool = false,
+    chain_norm_f16: ?cuda.Function = null,
+    lanes_chain_norm_f16: ?cuda.Function = null,
+    lanes_chain_dev_norm_f16: ?cuda.Function = null,
+    chain_norm_bf16: ?cuda.Function = null,
+    lanes_chain_norm_bf16: ?cuda.Function = null,
+    lanes_chain_dev_norm_bf16: ?cuda.Function = null,
     // V24-W3 solo B=1 M<=16 bit-exact tree verify & winning-path commit kernels (in thor_lane.fatbin).
     tree_front: ?cuda.Function = null,
     tree_verify_f32: ?cuda.Function = null,
@@ -531,6 +545,7 @@ pub const RecoverSsm = struct {
         const v161_64reg = v161Recover64RegWanted(envSlice(v161_recover_64reg_env));
         const v163_smem = v163RecoverSmemWanted(envSlice(v163_recover_smem_env));
         const v164_fast = v164RecoverFastWanted(envSlice(v164_recover_fast_env));
+        const v24_norm_fuse = v24GdnNormFuseWanted(envSlice(v24_gdn_norm_fuse_env));
         const loadOpt = struct {
             fn get(m: cuda.Module, use_v164: bool, use_v163: bool, use_v161: bool, use_v16: bool, use_v15: bool, v164_sym: [:0]const u8, v163_sym: [:0]const u8, v161_sym: [:0]const u8, v16_sym: [:0]const u8, v15_sym: [:0]const u8, base_sym: [:0]const u8) ?cuda.Function {
                 if (use_v164) {
@@ -582,6 +597,13 @@ pub const RecoverSsm = struct {
             .lanes_front_keep_shift_dev_v16 = if (v16_opt) (mod.function("tf_thor_gdn_lanes_front_keep_shift_dev_v32_v16") catch null) else null,
             .gdn_norm_v16 = if (v16_opt) (mod.function("tf_thor_gdn_norm_v32_v16") catch null) else null,
             .gdn_norm_v16_mx8 = if (v16_opt) (mod.function("tf_thor_gdn_norm_v32_v16_mx8") catch null) else null,
+            .v24_gdn_norm_fuse = v24_norm_fuse,
+            .chain_norm_f16 = if (v24_norm_fuse) (mod.function("tf_thor_gdn_recover_chain_norm_v32_f16_v24") catch null) else null,
+            .lanes_chain_norm_f16 = if (v24_norm_fuse) (mod.function("tf_thor_gdn_recover_lanes_chain_norm_v32_f16_v24") catch null) else null,
+            .lanes_chain_dev_norm_f16 = if (v24_norm_fuse) (mod.function("tf_thor_gdn_recover_lanes_chain_dev_norm_v32_f16_v24") catch null) else null,
+            .chain_norm_bf16 = if (v24_norm_fuse) (mod.function("tf_thor_gdn_recover_chain_norm_v32_bf16_v24") catch null) else null,
+            .lanes_chain_norm_bf16 = if (v24_norm_fuse) (mod.function("tf_thor_gdn_recover_lanes_chain_norm_v32_bf16_v24") catch null) else null,
+            .lanes_chain_dev_norm_bf16 = if (v24_norm_fuse) (mod.function("tf_thor_gdn_recover_lanes_chain_dev_norm_v32_bf16_v24") catch null) else null,
             .tree_front = mod.function("tf_thor_gdn_tree_front_v32") catch null,
             .tree_verify_f32 = mod.function("tf_thor_gdn_tree_verify_v32_f32") catch null,
             .tree_verify_f16 = mod.function("tf_thor_gdn_tree_verify_v32_f16") catch null,
@@ -647,6 +669,90 @@ pub const RecoverSsm = struct {
     /// Read-only verify recurrence on committed state + periodic in-place commit (ZERO state_out write).
     pub fn soloChain(r: RecoverSsm, stream: cuda.Stream, gq: u64, log: u64, ctl: u64, state: u64, rows: usize, ys: u64) !void {
         return r.soloChainFmt(stream, gq, log, ctl, state, rows, ys, .f32);
+    }
+
+    pub const FusedNormOut = struct {
+        proj: u64,
+        norm_w: u64,
+        eps: f32,
+        out: u64,
+        xs: u64,
+    };
+
+    pub fn canFuseNorm(r: RecoverSsm, fmt: GdnStateFmt) bool {
+        if (!r.v24_gdn_norm_fuse) return false;
+        if (cuda.thor_lane.v165DecodePrequantOn()) return false;
+        return switch (fmt) {
+            .f16 => r.chain_norm_f16 != null and r.lanes_chain_norm_f16 != null and r.lanes_chain_dev_norm_f16 != null,
+            .bf16 => r.chain_norm_bf16 != null and r.lanes_chain_norm_bf16 != null and r.lanes_chain_dev_norm_bf16 != null,
+            .f32 => false,
+        };
+    }
+
+    pub fn soloChainFmtFusedNorm(r: RecoverSsm, stream: cuda.Stream, gq: u64, log: u64, ctl: u64, state: u64, rows: usize, fmt: GdnStateFmt, fn_out: FusedNormOut) !void {
+        const f = switch (fmt) {
+            .f16 => r.chain_norm_f16 orelse return error.OptionNotBuilt,
+            .bf16 => r.chain_norm_bf16 orelse return error.OptionNotBuilt,
+            .f32 => return error.OptionNotBuilt,
+        };
+        var a: cuda.Args = .{};
+        a.add(gq);
+        a.add(log);
+        a.add(ctl);
+        a.add(cint(parts.late_rows));
+        a.add(@as(c_int, @intCast(r.store_above)));
+        a.add(state);
+        a.add(cint(rows));
+        a.add(fn_out.proj);
+        a.add(fn_out.norm_w);
+        a.add(fn_out.eps);
+        a.add(fn_out.out);
+        a.add(fn_out.xs);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = gdn.nv, .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, stream, &a);
+    }
+
+    pub fn lanesChainFmtFusedNorm(r: RecoverSsm, stream: cuda.Stream, gq: u64, gk: u64, gv: u64, ggb: u64, t: RecoverLanes, fmt: GdnStateFmt, fn_out: FusedNormOut) !void {
+        const f = switch (fmt) {
+            .f16 => r.lanes_chain_norm_f16 orelse return error.OptionNotBuilt,
+            .bf16 => r.lanes_chain_norm_bf16 orelse return error.OptionNotBuilt,
+            .f32 => return error.OptionNotBuilt,
+        };
+        var c: cuda.Args = .{};
+        c.add(gq);
+        c.add(gk);
+        c.add(gv);
+        c.add(ggb);
+        c.add(cint(parts.late_rows));
+        c.add(@as(c_int, @intCast(r.store_above)));
+        c.add(t);
+        c.add(fn_out.proj);
+        c.add(fn_out.norm_w);
+        c.add(fn_out.eps);
+        c.add(fn_out.out);
+        c.add(fn_out.xs);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = gdn.nv, .y = 1, .z = @intCast(t.n) }, .block = .{ .x = 1024 } }, stream, &c);
+    }
+
+    pub fn lanesChainDevFmtFusedNorm(r: RecoverSsm, stream: cuda.Stream, gq: u64, gk: u64, gv: u64, ggb: u64, n_lanes: usize, dev_ptr: u64, fmt: GdnStateFmt, fn_out: FusedNormOut) !void {
+        const f = switch (fmt) {
+            .f16 => r.lanes_chain_dev_norm_f16 orelse return error.OptionNotBuilt,
+            .bf16 => r.lanes_chain_dev_norm_bf16 orelse return error.OptionNotBuilt,
+            .f32 => return error.OptionNotBuilt,
+        };
+        var c: cuda.Args = .{};
+        c.add(gq);
+        c.add(gk);
+        c.add(gv);
+        c.add(ggb);
+        c.add(cint(parts.late_rows));
+        c.add(@as(c_int, @intCast(r.store_above)));
+        c.add(dev_ptr);
+        c.add(fn_out.proj);
+        c.add(fn_out.norm_w);
+        c.add(fn_out.eps);
+        c.add(fn_out.out);
+        c.add(fn_out.xs);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = gdn.nv, .y = 1, .z = @intCast(n_lanes) }, .block = .{ .x = 1024 } }, stream, &c);
     }
 
     pub fn soloChainFmt(r: RecoverSsm, stream: cuda.Stream, gq: u64, log: u64, ctl: u64, state: u64, rows: usize, ys: u64, fmt: GdnStateFmt) !void {
@@ -1965,4 +2071,15 @@ test "V24-W3 32 randomized tree topologies: 0-ULP bit-exact conv1d + DeltaNet DF
             }
         }
     }
+}
+
+test "V24 Wave-2B GDN norm fusion env parsing (default OFF)" {
+    const t = std.testing;
+    try t.expectEqualStrings("TF_THOR_V24_GDN_NORM_FUSE", v24_gdn_norm_fuse_env);
+    try t.expect(!v24GdnNormFuseWanted(null));
+    try t.expect(!v24GdnNormFuseWanted("0"));
+    try t.expect(!v24GdnNormFuseWanted("off"));
+    try t.expect(v24GdnNormFuseWanted("1"));
+    try t.expect(v24GdnNormFuseWanted("on"));
+    try t.expect(v24GdnNormFuseWanted("true"));
 }
