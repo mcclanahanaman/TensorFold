@@ -1,0 +1,28 @@
+{
+  "_comment": "External reference numbers for ALDRISE V8.1/V8.2 on NVIDIA DGX Spark. Transcribed verbatim from the coordinator brief (board #53), which cites the primary release notes below. These are NOT Thor measurements and are never mixed into Thor-derived values. Re-verify against the source pages before publication.",
+  "system": "ALDRISE on NVIDIA DGX Spark",
+  "hardware": {"price_usd": 6950, "cuda_cores": 6144, "sms": 48},
+  "sources": {
+    "V8.2": "https://aldrise.com/releases/v8-2/",
+    "V8.1": "https://aldrise.com/releases/v8-1/"
+  },
+  "prefill_tok_s": [
+    {"ctx_label": "8K",   "ctx_tokens": 8192,    "tok_s": 15115, "release": "V8.1"},
+    {"ctx_label": "32K",  "ctx_tokens": 32768,   "tok_s": 15663, "release": "V8.1"},
+    {"ctx_label": "64K",  "ctx_tokens": 65536,   "tok_s": 15828, "release": "V8.2"},
+    {"ctx_label": "128K", "ctx_tokens": 131072,  "tok_s": 15594, "release": "V8.2"},
+    {"ctx_label": "256K", "ctx_tokens": 262144,  "tok_s": 15059, "release": "V8.2"},
+    {"ctx_label": "1M",   "ctx_tokens": 1048576, "tok_s": 11555, "release": "V8.2", "wall_s": 87.1}
+  ],
+  "decode_tok_s": {
+    "code_ue58":        {"tok_s": 414.9, "release": "V8.2", "label": "UE5.8 code"},
+    "code_cpp20_ring":  {"tok_s": 358.4, "release": "V8.2", "label": "C++20 ring buffer"},
+    "structured":       {"tok_s": 412.7, "release": "V8.1", "label": "structured output"},
+    "sparse_12k_47k":   {"tok_s_lo": 242, "tok_s_hi": 254, "ctx_lo": 12288, "ctx_hi": 48128, "release": "V8.2", "label": "12K–47K sparse-attention decode"},
+    "prose":            {"tok_s": 134.7, "release": "V8.2", "label": "prose"},
+    "c8_total":         {"tok_s": 437.4, "peak_tok_s": 451.2, "release": "V8.2", "label": "8 concurrent streams"},
+    "decode_1m":        {"tok_s": null, "release": "V8.2", "label": "1M-context decode (unpublished)"}
+  },
+  "ttft": {"warm_434k_ms": 57.4, "approx": true, "release": "V8.2"},
+  "max_reported_concurrency": 8
+}

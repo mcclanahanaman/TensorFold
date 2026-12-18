@@ -1,0 +1,38 @@
+{
+  "_comment": "Inputs for the datacenter energy-per-token ESTIMATES. Formula (applied in derive_v24_evidence.py): E_mJ_per_tok = P_share_W * PUE * 1000 / R_tok_s_per_gpu. P_share comes from vendor system max power divided by GPUs per system, times a utilisation factor range. PUE is held at 1.0 so the comparison matches Thor's wall measurement, which also excludes facility overhead. E ranges are the published V23-card estimate envelope; the per-GPU throughput R implied by each envelope is back-solved and reported, so reviewers can challenge it directly. These rows are ESTIMATES: hatched and marked 'est.' on every card.",
+  "pue": 1.0,
+  "utilisation_factor_range": [0.8, 1.0],
+  "rows": [
+    {
+      "key": "h100",
+      "label": "1x H100 / H200 server share",
+      "system": "NVIDIA DGX H100 (8x H100 SXM)",
+      "system_max_kw": 10.2,
+      "gpus_per_system": 8,
+      "concurrency_note": "32-128 agents",
+      "e_mj_per_tok_envelope": [180, 340],
+      "citation": "https://docs.nvidia.com/dgx/dgxh100-user-guide/introduction-to-dgxh100.html (System power usage: 10.2 kW max)"
+    },
+    {
+      "key": "b200",
+      "label": "1x B200 / GB200 server share",
+      "system": "NVIDIA DGX B200 (8x B200)",
+      "system_max_kw": 14.3,
+      "gpus_per_system": 8,
+      "concurrency_note": "32-128 agents",
+      "e_mj_per_tok_envelope": [100, 225],
+      "citation": "https://www.nvidia.com/en-us/data-center/dgx-b200/ (System power usage: ~14.3 kW max)"
+    },
+    {
+      "key": "nvl72",
+      "label": "GB200 NVL72 rack batch farm",
+      "system": "NVIDIA GB200 NVL72 (72x B200, 36x Grace)",
+      "system_max_kw": 132.0,
+      "system_nominal_kw": 120.0,
+      "gpus_per_system": 72,
+      "concurrency_note": "256-1,024+ users",
+      "e_mj_per_tok_envelope": [25, 60],
+      "citation": "https://www.nvidia.com/en-us/data-center/gb200-nvl72/ (~120 kW nominal; 132 kW partner max-design figure, HPE/Supermicro)"
+    }
+  ]
+}

@@ -1,0 +1,84 @@
+{
+  "provenance": "m128_warmup:stage2_m128_warmup_fixed_v1",
+  "warmup_pt": 784,
+  "cold": {
+    "prose": {
+      "sha256": "0618dd7045bdbf83d11d35ccc27f9f16a51d4d999ada24cadac21af4ab5d7e8e",
+      "sha16": "0618dd7045bdbf83",
+      "tokens": 128,
+      "prompt_tokens": 98,
+      "cached_tokens": 15
+    },
+    "code_fresh": {
+      "sha256": "22f1b7ce0cd3d78b38b8351e44232626fd5615278f35b198c54ab231021325d9",
+      "sha16": "22f1b7ce0cd3d78b",
+      "tokens": 128,
+      "prompt_tokens": 109,
+      "cached_tokens": 15
+    },
+    "code_edit": {
+      "sha256": "55a14a711572fcdc7d0ec35a19e73a257053d7992300df5e520dbf55fcfa9fa0",
+      "sha16": "55a14a711572fcdc",
+      "tokens": 128,
+      "prompt_tokens": 753,
+      "cached_tokens": 15
+    },
+    "math": {
+      "sha256": "c85618402154a448955d28b71b00b8a063f962ac3d07d84ed2ade44c83b20e13",
+      "sha16": "c85618402154a448",
+      "tokens": 128,
+      "prompt_tokens": 115,
+      "cached_tokens": 15
+    },
+    "structured_json": {
+      "sha256": "80f7bb196fee8425eac809d8b52f1fbfebd1ba11a6334724c28b26cf80ed8413",
+      "sha16": "80f7bb196fee8425",
+      "tokens": 128,
+      "prompt_tokens": 168,
+      "cached_tokens": 15
+    }
+  },
+  "warm": {
+    "prose": {
+      "sha256": "318a4d84e09feff3335ad77cc75ec7188913d205a5395e4082ad2a3322270831",
+      "sha16": "318a4d84e09feff3",
+      "tokens": 128,
+      "prompt_tokens": 98,
+      "cached_tokens": 93
+    },
+    "code_fresh": {
+      "sha256": "b3a115dc90d53ac16be8c87f3f99285edb4fef7476e0db09d762b818de233298",
+      "sha16": "b3a115dc90d53ac1",
+      "tokens": 128,
+      "prompt_tokens": 109,
+      "cached_tokens": 104
+    },
+    "code_edit": {
+      "sha256": "55a14a711572fcdc7d0ec35a19e73a257053d7992300df5e520dbf55fcfa9fa0",
+      "sha16": "55a14a711572fcdc",
+      "tokens": 128,
+      "prompt_tokens": 753,
+      "cached_tokens": 748
+    },
+    "math": {
+      "sha256": "7bad39d3491cf2da29c7a5a6b26b8acf5b7e0e9141fc9c10df8adff0884bf680",
+      "sha16": "7bad39d3491cf2da",
+      "tokens": 128,
+      "prompt_tokens": 115,
+      "cached_tokens": 110
+    },
+    "structured_json": {
+      "sha256": "77c3ab8bcfe5b4982b7155a4f5cdcf2b491ebddd40f4267e56dd91b503880cf8",
+      "sha16": "77c3ab8bcfe5b498",
+      "tokens": 128,
+      "prompt_tokens": 168,
+      "cached_tokens": 163
+    }
+  },
+  "long4k_3156": {
+    "sha256": "c2e3ac47f4a325469c1a2d5f117e463ec943c721986d5d9f09ac4540b7d80526",
+    "sha16": "c2e3ac47f4a32546",
+    "tokens": 2,
+    "prompt_tokens": 4873
+  }
+}

@@ -1,0 +1,283 @@
+{
+  "phase_a_plain_m128_ref": {
+    "t0": 1797598772.267,
+    "t1": 1797598815.674,
+    "dur_s": 43.407
+  },
+  "phase_a_w3_m128_verify": {
+    "t0": 1797598864.34,
+    "t1": 1797598879.199,
+    "dur_s": 14.859
+  },
+  "stage2_c32_512t": {
+    "t0": 1797598926.828,
+    "t1": 1797598977.565,
+    "dur_s": 50.737,
+    "level": 32,
+    "rounds": 3,
+    "output_tokens": 512,
+    "seed": 77,
+    "total_completion_tokens": 48871,
+    "wall_tps": 977.56,
+    "wall_med_tok_s": 977.56,
+    "wall_samples": [
+      928.98,
+      985.42,
+      977.56
+    ],
+    "dec_med_tok_s": 997.78,
+    "ok_streams": "96/96"
+  },
+  "stage2_c128_512t": {
+    "t0": 1797599030.922,
+    "t1": 1797599107.653,
+    "dur_s": 76.731,
+    "level": 128,
+    "rounds": 2,
+    "output_tokens": 512,
+    "seed": 128,
+    "total_completion_tokens": 130051,
+    "wall_tps": 1694.94,
+    "wall_med_tok_s": 1694.94,
+    "wall_samples": [
+      1696.31,
+      1693.57
+    ],
+    "dec_med_tok_s": 1739.09,
+    "ok_streams": "256/256"
+  },
+  "stage2_pf_8k": {
+    "t0": 1797599215.294,
+    "t1": 1797599217.053,
+    "dur_s": 1.759,
+    "target_tokens": 8192,
+    "pt_median": 8191,
+    "reps": 3,
+    "wall_tps": 15291.83,
+    "srv_pf_tps": 15426.63
+  },
+  "stage2_dec_code_8k": {
+    "t0": 1797599217.053,
+    "t1": 1797599220.395,
+    "dur_s": 3.342,
+    "target_tokens": 8192,
+    "kind": "code",
+    "wall_tps": 123.83,
+    "dec_med_tok_s": 123.83
+  },
+  "stage2_dec_prose_8k": {
+    "t0": 1797599220.396,
+    "t1": 1797599223.896,
+    "dur_s": 3.5,
+    "target_tokens": 8192,
+    "kind": "prose",
+    "wall_tps": 113.06,
+    "dec_med_tok_s": 113.06
+  },
+  "stage2_pf_16k": {
+    "t0": 1797599223.897,
+    "t1": 1797599227.1,
+    "dur_s": 3.203,
+    "target_tokens": 16384,
+    "pt_median": 16377,
+    "reps": 3,
+    "wall_tps": 16266.71,
+    "srv_pf_tps": 16393.39
+  },
+  "stage2_dec_code_16k": {
+    "t0": 1797599227.101,
+    "t1": 1797599230.526,
+    "dur_s": 3.425,
+    "target_tokens": 16384,
+    "kind": "code",
+    "wall_tps": 120.06,
+    "dec_med_tok_s": 120.06
+  },
+  "stage2_dec_prose_16k": {
+    "t0": 1797599230.541,
+    "t1": 1797599233.881,
+    "dur_s": 3.341,
+    "target_tokens": 16384,
+    "kind": "prose",
+    "wall_tps": 119.31,
+    "dec_med_tok_s": 119.31
+  },
+  "stage2_pf_32k": {
+    "t0": 1797599233.882,
+    "t1": 1797599239.972,
+    "dur_s": 6.09,
+    "target_tokens": 32768,
+    "pt_median": 32776,
+    "reps": 3,
+    "wall_tps": 16730.13,
+    "srv_pf_tps": 16841.89
+  },
+  "stage2_dec_code_32k": {
+    "t0": 1797599239.972,
+    "t1": 1797599243.516,
+    "dur_s": 3.543,
+    "target_tokens": 32768,
+    "kind": "code",
+    "wall_tps": 115.39,
+    "dec_med_tok_s": 115.39
+  },
+  "stage2_dec_prose_32k": {
+    "t0": 1797599243.516,
+    "t1": 1797599247.12,
+    "dur_s": 3.604,
+    "target_tokens": 32768,
+    "kind": "prose",
+    "wall_tps": 110.94,
+    "dec_med_tok_s": 110.94
+  },
+  "stage2_pf_64k": {
+    "t0": 1797599247.122,
+    "t1": 1797599259.215,
+    "dur_s": 12.094,
+    "target_tokens": 65536,
+    "pt_median": 65542,
+    "reps": 3,
+    "wall_tps": 16564.81,
+    "srv_pf_tps": 16661.67
+  },
+  "stage2_dec_code_64k": {
+    "t0": 1797599259.216,
+    "t1": 1797599263.022,
+    "dur_s": 3.806,
+    "target_tokens": 65536,
+    "kind": "code",
+    "wall_tps": 107.82,
+    "dec_med_tok_s": 107.82
+  },
+  "stage2_dec_prose_64k": {
+    "t0": 1797599263.022,
+    "t1": 1797599267.208,
+    "dur_s": 4.186,
+    "target_tokens": 65536,
+    "kind": "prose",
+    "wall_tps": 95.93,
+    "dec_med_tok_s": 95.93
+  },
+  "stage2_pf_128k": {
+    "t0": 1797599267.21,
+    "t1": 1797599291.603,
+    "dur_s": 24.393,
+    "target_tokens": 131072,
+    "pt_median": 131079,
+    "reps": 3,
+    "wall_tps": 16314.27,
+    "srv_pf_tps": 16399.84
+  },
+  "stage2_dec_code_128k": {
+    "t0": 1797599291.603,
+    "t1": 1797599295.768,
+    "dur_s": 4.165,
+    "target_tokens": 131072,
+    "kind": "code",
+    "wall_tps": 99.63,
+    "dec_med_tok_s": 99.63
+  },
+  "stage2_dec_prose_128k": {
+    "t0": 1797599295.769,
+    "t1": 1797599300.735,
+    "dur_s": 4.966,
+    "target_tokens": 131072,
+    "kind": "prose",
+    "wall_tps": 81.83,
+    "dec_med_tok_s": 81.83
+  },
+  "stage2_pf_256k": {
+    "t0": 1797599300.737,
+    "t1": 1797599334.683,
+    "dur_s": 33.946,
+    "target_tokens": 262144,
+    "pt_median": 262145,
+    "reps": 2,
+    "wall_tps": 15594.95,
+    "srv_pf_tps": 15692.61
+  },
+  "stage2_dec_code_256k": {
+    "t0": 1797599334.684,
+    "t1": 1797599355.592,
+    "dur_s": 20.908,
+    "target_tokens": 262144,
+    "kind": "code",
+    "wall_tps": 98.31,
+    "dec_med_tok_s": 98.31
+  },
+  "stage2_dec_prose_256k": {
+    "t0": 1797599355.592,
+    "t1": 1797599377.131,
+    "dur_s": 21.539,
+    "target_tokens": 262144,
+    "kind": "prose",
+    "wall_tps": 82.96,
+    "dec_med_tok_s": 82.96
+  },
+  "stage2_pf_512k": {
+    "t0": 1797599377.133,
+    "t1": 1797599449.801,
+    "dur_s": 72.667,
+    "target_tokens": 524288,
+    "pt_median": 524281,
+    "reps": 2,
+    "wall_tps": 14530.98,
+    "srv_pf_tps": 14622.46
+  },
+  "stage2_dec_code_512k": {
+    "t0": 1797599449.801,
+    "t1": 1797599488.699,
+    "dur_s": 38.897,
+    "target_tokens": 524288,
+    "kind": "code",
+    "wall_tps": 85.89,
+    "dec_med_tok_s": 85.89
+  },
+  "stage2_dec_prose_512k": {
+    "t0": 1797599488.7,
+    "t1": 1797599528.413,
+    "dur_s": 39.713,
+    "target_tokens": 524288,
+    "kind": "prose",
+    "wall_tps": 71.47,
+    "dec_med_tok_s": 71.47
+  },
+  "stage2_pf_1m": {
+    "t0": 1797599528.419,
+    "t1": 1797599686.572,
+    "dur_s": 158.153,
+    "target_tokens": 1000000,
+    "pt_median": 1000007,
+    "reps": 2,
+    "wall_tps": 12723.48,
+    "srv_pf_tps": 12872.17
+  },
+  "stage2_dec_code_1m": {
+    "t0": 1797599686.572,
+    "t1": 1797599763.509,
+    "dur_s": 76.937,
+    "target_tokens": 1000000,
+    "kind": "code",
+    "wall_tps": 56.55,
+    "dec_med_tok_s": 56.55
+  },
+  "stage2_dec_prose_1m": {
+    "t0": 1797599763.51,
+    "t1": 1797599840.437,
+    "dur_s": 76.927,
+    "target_tokens": 1000000,
+    "kind": "prose",
+    "wall_tps": 51.21,
+    "dec_med_tok_s": 51.21
+  },
+  "stage2_niah_1m_1hop": {
+    "t0": 1797599840.604,
+    "t1": 1797600066.321,
+    "dur_s": 225.717
+  },
+  "stage2_niah_1m_2hop": {
+    "t0": 1797600066.322,
+    "t1": 1797600294.901,
+    "dur_s": 228.578
+  }
+}
