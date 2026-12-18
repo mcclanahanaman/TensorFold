@@ -1079,3 +1079,661 @@ extern "C" __global__ void __launch_bounds__(64)
     const uint32_t p23 = thor_kv4::pack_bf2(__fdiv_rn(o2, ll), __fdiv_rn(o3, ll));
     *reinterpret_cast<uint2*>(OUT + (static_cast<long long>(r) * H + head) * thor_kv4::HD + d0) = make_uint2(p01, p23);
 }
+
+// ---- V24 SG-6 Kernel A: 20-SM Split-KV G8 + Union-KV Batched M=2..16 NVFP4 Decode Attention ----
+namespace thor_kv4_v24 {
+
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    return policy;
+#else
+    return 0ULL;
+#endif
+}
+
+__device__ __forceinline__ void cp16z_evict_first(void* dst, const void* src, bool live, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n"
+                 :: "r"(s), "l"(src), "r"(live ? 16 : 0), "l"(policy) : "memory");
+#else
+    qmm_frag::cp16z(dst, src, live);
+#endif
+}
+
+// Kernel A1: 20-SM Split-KV G8 (G <= 8, 128 threads, ~24 KiB SMEM, 4+ CTAs/SM, evict_first KV loads).
+// Grid: (NCH, HK, R), Block: 128. Last chunk (c == NCH - 1) absorbs any trailing 0..3 unpooled tokens seamlessly.
+template <bool PAGED>
+__device__ __forceinline__ void kv4_chunks_g8_body(const __nv_bfloat16* __restrict__ Q,
+                                                   const unsigned char* __restrict__ KC,
+                                                   const unsigned char* __restrict__ VC, const int* __restrict__ POS0,
+                                                   float* __restrict__ PO, float* __restrict__ PM,
+                                                   float* __restrict__ PL, const int* __restrict__ IDS,
+                                                   const int* __restrict__ NKR, const int* __restrict__ SPR,
+                                                   int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
+                                                   int QSA, thor_kv4::Pg pg = {}) {
+    constexpr int QR_ACT = 8;
+    constexpr int TK = thor_kv4::TK;
+    constexpr int HD = thor_kv4::HD;
+    constexpr int KV4_B = thor_kv4::KV4_B;
+    constexpr int KV4_CHUNKS16 = thor_kv4::KV4_CHUNKS16;
+
+    __shared__ __align__(16) __nv_bfloat16 qs[QR_ACT][HD + 8];
+    __shared__ __align__(16) unsigned char ks[2][TK][KV4_B];
+    __shared__ __align__(16) unsigned char vs[2][TK][KV4_B];
+    __shared__ __align__(16) __nv_bfloat16 ps[QR_ACT][TK + 8];
+    __shared__ float red_m[4][QR_ACT], red_l[4][QR_ACT];
+    __shared__ int key_ids[2][TK];
+    __shared__ long long key_at[PAGED ? 2 : 1][PAGED ? TK : 1];
+
+    const int c = static_cast<int>(blockIdx.x);
+    const int hk = static_cast<int>(blockIdx.y);
+    const int r = static_cast<int>(blockIdx.z);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+
+    int n = __ldg(POS0) + r + 1;
+    bool sparse = false;
+    if (QSA) {
+        sparse = (__ldg(SPR + r) != 0);
+        if (sparse) n = __ldg(NKR + r);
+    }
+    const int start = c * CH;
+    if (start >= n) return;
+    const int end_k = (c + 1 == NCH) ? n : min(n, start + CH);
+    const int tiles = end_k - start;
+
+    for (int e = tid; e < QR_ACT * (HD / 8); e += 128) {
+        const int i = e / (HD / 8), v = e % (HD / 8);
+        qmm_frag::cp16z(&qs[i][8 * v], Q + (static_cast<long long>(r) * H + hk * G + min(i, G - 1)) * HD + 8 * v,
+                        i < G);
+    }
+
+    const uint64_t ev_pol = l2_evict_first_policy();
+    auto load_tile = [&](int t0, int buf) {
+        if (tid < TK) {
+            const int ki = start + t0 + tid;
+            const int key = (ki < end_k) ? (sparse ? __ldg(IDS + static_cast<long long>(r) * IDW + ki) : ki) : -1;
+            key_ids[buf][tid] = key;
+            if constexpr (PAGED) {
+                key_at[buf][tid] = thor_kv4::page_byte_kv4(pg, max(key, 0), HK) + static_cast<long long>(hk) * KV4_B;
+            }
+        }
+        __syncthreads();
+        for (int e = tid; e < TK * KV4_CHUNKS16; e += 128) {
+            const int k = e / KV4_CHUNKS16, ch16 = (e - k * KV4_CHUNKS16) * 16;
+            const int key = key_ids[buf][k];
+            const long long off = PAGED ? key_at[buf][k]
+                                        : (static_cast<long long>(max(key, 0)) * HK + hk) * KV4_B;
+            cp16z_evict_first(&ks[buf][k][ch16], KC + off + ch16, key >= 0, ev_pol);
+            cp16z_evict_first(&vs[buf][k][ch16], VC + off + ch16, key >= 0, ev_pol);
+        }
+        qmm_frag::commit();
+    };
+
+    float m = -INFINITY, l = 0.0f;
+    float o_ev[4][2] = {};
+    float o_od[4][2] = {};
+    load_tile(0, 0);
+    for (int t0 = 0, it = 0; t0 < tiles; t0 += TK, ++it) {
+        const int buf = it & 1;
+        const bool ahead = t0 + TK < tiles;
+        if (ahead) load_tile(t0 + TK, buf ^ 1);
+        if (ahead) qmm_frag::wait<1>();
+        else qmm_frag::wait<0>();
+        __syncthreads();
+
+        float s[2] = {0.0f, 0.0f};
+        const unsigned char* kr = ks[buf][warp * 8 + g];
+#pragma unroll 1
+        for (int q4 = 0; q4 < 4; ++q4) {
+            uint32_t sdup[4];
+            thor_kv4::e4m3_quad_dup_bf16x2(*reinterpret_cast<const uint32_t*>(kr + 128 + q4 * 4), sdup);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int kstep = q4 * 4 + j;
+                const uint32_t c0 = kr[8 * kstep + t];
+                const uint32_t c1 = kr[8 * kstep + 4 + t];
+                const uint32_t b0 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(c0), sdup[j]);
+                const uint32_t b1 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(c1), sdup[j]);
+                uint32_t a02[2];
+                qmm_frag::ldmatrix2(a02, &qs[lane & 7][kstep * 16 + ((lane >> 3) & 1) * 8]);
+                thor_kv4::mma_top8(s, a02, b0, b1);
+            }
+        }
+
+        float tile_m = -INFINITY;
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const bool valid = key_ids[buf][warp * 8 + 2 * t + e] >= 0;
+            s[e] = valid ? __fmul_rn(s[e], SCALE) : -INFINITY;
+            tile_m = fmaxf(tile_m, s[e]);
+        }
+        tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, 1));
+        tile_m = fmaxf(tile_m, __shfl_xor_sync(0xffffffffu, tile_m, 2));
+        if (t == 0) red_m[warp][g] = tile_m;
+        __syncthreads();
+
+        const float tm = fmaxf(fmaxf(red_m[0][g], red_m[1][g]), fmaxf(red_m[2][g], red_m[3][g]));
+        const bool active = tm != -INFINITY;
+        const float next_m = active ? fmaxf(m, tm) : m;
+        const float alpha = active ? (m == -INFINITY ? 0.0f : tf_glue::tf_exp(__fsub_rn(m, next_m))) : 1.0f;
+        float rows_l = 0.0f;
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const float p = (s[e] == -INFINITY) ? 0.0f : tf_glue::tf_exp(__fsub_rn(s[e], next_m));
+            rows_l = __fadd_rn(rows_l, p);
+            ps[g][warp * 8 + 2 * t + e] = __float2bfloat16_rn(p);
+        }
+        rows_l = __fadd_rn(rows_l, __shfl_xor_sync(0xffffffffu, rows_l, 1));
+        rows_l = __fadd_rn(rows_l, __shfl_xor_sync(0xffffffffu, rows_l, 2));
+        if (t == 0) red_l[warp][g] = rows_l;
+        __syncthreads();
+
+        const float sum = __fadd_rn(__fadd_rn(__fadd_rn(red_l[0][g], red_l[1][g]), red_l[2][g]), red_l[3][g]);
+        l = __fmaf_rn(l, alpha, sum);
+        m = next_m;
+
+#pragma unroll
+        for (int g4 = 0; g4 < 4; ++g4) {
+            o_ev[g4][0] = __fmul_rn(o_ev[g4][0], alpha);
+            o_ev[g4][1] = __fmul_rn(o_ev[g4][1], alpha);
+            o_od[g4][0] = __fmul_rn(o_od[g4][0], alpha);
+            o_od[g4][1] = __fmul_rn(o_od[g4][1], alpha);
+        }
+
+#pragma unroll
+        for (int kk = 0; kk < TK / 16; ++kk) {
+            uint32_t a_top8[2];
+            qmm_frag::ldmatrix2(a_top8, &ps[lane & 7][kk * 16 + ((lane >> 3) & 1) * 8]);
+            const int k0_v = kk * 16 + 2 * t;
+            const int k1_v = k0_v + 1;
+            const int k2_v = k0_v + 8;
+            const int k3_v = k0_v + 9;
+            const uint32_t sw0 = *reinterpret_cast<const uint32_t*>(&vs[buf][k0_v][128 + warp * 4]);
+            const uint32_t sw1 = *reinterpret_cast<const uint32_t*>(&vs[buf][k1_v][128 + warp * 4]);
+            const uint32_t sw2 = *reinterpret_cast<const uint32_t*>(&vs[buf][k2_v][128 + warp * 4]);
+            const uint32_t sw3 = *reinterpret_cast<const uint32_t*>(&vs[buf][k3_v][128 + warp * 4]);
+#pragma unroll
+            for (int h2 = 0; h2 < 2; ++h2) {
+                uint32_t s0[2], s1[2], s2[2], s3[2];
+                thor_kv4::e4m3_pair_dup_bf16x2(sw0 >> (16 * h2), s0[0], s0[1]);
+                thor_kv4::e4m3_pair_dup_bf16x2(sw1 >> (16 * h2), s1[0], s1[1]);
+                thor_kv4::e4m3_pair_dup_bf16x2(sw2 >> (16 * h2), s2[0], s2[1]);
+                thor_kv4::e4m3_pair_dup_bf16x2(sw3 >> (16 * h2), s3[0], s3[1]);
+#pragma unroll
+                for (int g2 = 0; g2 < 2; ++g2) {
+                    const int g4 = h2 * 2 + g2;
+                    const int col_b = (warp * 4 + g4) * 8 + g;
+                    const uint32_t p0 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(vs[buf][k0_v][col_b]), s0[g2]);
+                    const uint32_t p1 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(vs[buf][k1_v][col_b]), s1[g2]);
+                    const uint32_t p2 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(vs[buf][k2_v][col_b]), s2[g2]);
+                    const uint32_t p3 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(vs[buf][k3_v][col_b]), s3[g2]);
+                    const uint32_t ev0 = __byte_perm(p0, p1, 0x5410), ev1 = __byte_perm(p2, p3, 0x5410);
+                    const uint32_t od0 = __byte_perm(p0, p1, 0x7632), od1 = __byte_perm(p2, p3, 0x7632);
+                    thor_kv4::mma_top8(o_ev[g4], a_top8, ev0, ev1);
+                    thor_kv4::mma_top8(o_od[g4], a_top8, od0, od1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (g < G) {
+        const long long base = (static_cast<long long>(r) * NCH + c) * H + hk * G + g;
+#pragma unroll
+        for (int g4 = 0; g4 < 4; ++g4) {
+            const float4 v = make_float4(o_ev[g4][0], o_od[g4][0], o_ev[g4][1], o_od[g4][1]);
+            *reinterpret_cast<float4*>(PO + base * HD + warp * 64 + g4 * 16 + 4 * t) = v;
+        }
+        if (warp == 0 && t == 0) {
+            PM[base] = m;
+            PL[base] = l;
+        }
+    }
+}
+
+// Dynamic SMEM layout for Union-KV Batched M=2..16 (R_GRP = 4 rows/CTA -> 73,088 B = 71.4 KiB -> 3 CTAs/SM on Thor).
+struct UnionSmem {
+    __nv_bfloat16 qs[4][8][thor_kv4::HD + 8];            // 16,896 B
+    float os[4][8][thor_kv4::HD + 4];                    // 33,280 B
+    unsigned char ks[2][thor_kv4::TK][thor_kv4::KV4_B];  //  9,216 B
+    unsigned char vs[2][thor_kv4::TK][thor_kv4::KV4_B];  //  9,216 B
+    __nv_bfloat16 ps[4][8][thor_kv4::TK + 8];            //  2,560 B
+    float red_m[4][4][8];                                //    512 B
+    float red_l[4][4][8];                                //    512 B
+    long long key_at[2][thor_kv4::TK];                   //    512 B
+    int tok_ids[2][thor_kv4::TK];                        //    256 B
+    uint16_t tok_mask[2][thor_kv4::TK];                  //    128 B
+};
+static_assert(sizeof(UnionSmem) == 73088, "UnionSmem layout must stay 16B-aligned and <= 73088 B (3 CTAs/SM)");
+
+// Kernel A2b: Union-KV Batched M=2..16 NVFP4 Attention (reads each unioned KV token ONCE per row-group, L2-shared across row-groups).
+// Grid: (cdiv(M, 4), HK, NCH), Block: 128, Dynamic SMEM: sizeof(UnionSmem) = 73,088 B.
+template <bool PAGED>
+__device__ __forceinline__ void kv4_union_chunks_body(
+    const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC, const unsigned char* __restrict__ VC,
+    const int* __restrict__ U_BLKS, const uint16_t* __restrict__ U_BMASK, const int* __restrict__ U_TAIL_TOK,
+    const uint16_t* __restrict__ U_TAIL_MASK, const int* __restrict__ U_META, float* __restrict__ PO,
+    float* __restrict__ PM, float* __restrict__ PL, int M, int H, int HK, int G, int NCH, float SCALE,
+    thor_kv4::Pg pg = {}) {
+    constexpr int TK = thor_kv4::TK;
+    constexpr int HD = thor_kv4::HD;
+    constexpr int KV4_B = thor_kv4::KV4_B;
+    constexpr int KV4_CHUNKS16 = thor_kv4::KV4_CHUNKS16;
+
+    extern __shared__ uint4 smem_raw[];
+    UnionSmem& sm = *reinterpret_cast<UnionSmem*>(smem_raw);
+
+    const int rg = static_cast<int>(blockIdx.x);
+    const int hk = static_cast<int>(blockIdx.y);
+    const int c = static_cast<int>(blockIdx.z);
+    const int r0_grp = rg * 4;
+    if (r0_grp >= M) return;
+    const int r_cnt = min(4, M - r0_grp);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+
+    const int n_ublks = __ldg(U_META + 0);
+    const int n_utail = __ldg(U_META + 1);
+    const int n_blk_tok = n_ublks * 4;
+    const int n_utok = n_blk_tok + n_utail;
+    const int ch_tok = (n_utok + NCH - 1) / NCH;
+    const int start = c * ch_tok;
+    const int end_k = (c + 1 == NCH) ? n_utok : min(n_utok, start + ch_tok);
+
+    if (start >= end_k) {
+        if (warp == 0 && t == 0 && g < G) {
+            for (int rl = 0; rl < r_cnt; ++rl) {
+                const long long base = (static_cast<long long>(r0_grp + rl) * NCH + c) * H + hk * G + g;
+                PM[base] = -INFINITY;
+                PL[base] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    for (int e = tid; e < r_cnt * 8 * ((HD + 4) / 4); e += 128) {
+        reinterpret_cast<float4*>(sm.os)[e] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    for (int e = tid; e < r_cnt * 8 * (HD / 8); e += 128) {
+        const int v = e & 31;
+        const int tmp = e >> 5;
+        const int i = tmp & 7;
+        const int rl = tmp >> 3;
+        qmm_frag::cp16z(&sm.qs[rl][i][8 * v],
+                        Q + (static_cast<long long>(r0_grp + rl) * H + hk * G + min(i, G - 1)) * HD + 8 * v, i < G);
+    }
+
+    const uint16_t grp_mask = static_cast<uint16_t>(((1u << r_cnt) - 1u) << r0_grp);
+    const bool use_evict = (gridDim.x == 1);
+    const uint64_t ev_pol = use_evict ? l2_evict_first_policy() : 0ULL;
+
+    auto load_tile = [&](int t0, int buf) {
+        if (tid < TK) {
+            const int ui = start + t0 + tid;
+            int key = -1;
+            uint16_t rmask = 0;
+            if (ui < end_k) {
+                if (ui < n_blk_tok) {
+                    const int bi = ui >> 2;
+                    rmask = __ldg(U_BMASK + bi);
+                    if (rmask & grp_mask) key = (__ldg(U_BLKS + bi) << 2) | (ui & 3);
+                } else {
+                    const int ti = ui - n_blk_tok;
+                    rmask = __ldg(U_TAIL_MASK + ti);
+                    if (rmask & grp_mask) key = __ldg(U_TAIL_TOK + ti);
+                }
+            }
+            sm.tok_ids[buf][tid] = key;
+            sm.tok_mask[buf][tid] = (key >= 0) ? rmask : 0;
+            if constexpr (PAGED) {
+                sm.key_at[buf][tid] = thor_kv4::page_byte_kv4(pg, max(key, 0), HK) + static_cast<long long>(hk) * KV4_B;
+            }
+        }
+        __syncthreads();
+        for (int e = tid; e < TK * KV4_CHUNKS16; e += 128) {
+            const int k = e / KV4_CHUNKS16, ch16 = (e - k * KV4_CHUNKS16) * 16;
+            const int key = sm.tok_ids[buf][k];
+            const long long off = PAGED ? sm.key_at[buf][k]
+                                        : (static_cast<long long>(max(key, 0)) * HK + hk) * KV4_B;
+            if (use_evict) {
+                cp16z_evict_first(&sm.ks[buf][k][ch16], KC + off + ch16, key >= 0, ev_pol);
+                cp16z_evict_first(&sm.vs[buf][k][ch16], VC + off + ch16, key >= 0, ev_pol);
+            } else {
+                qmm_frag::cp16z(&sm.ks[buf][k][ch16], KC + off + ch16, key >= 0);
+                qmm_frag::cp16z(&sm.vs[buf][k][ch16], VC + off + ch16, key >= 0);
+            }
+        }
+        qmm_frag::commit();
+    };
+
+    float m[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int tiles = end_k - start;
+    load_tile(0, 0);
+
+    for (int t0 = 0, it = 0; t0 < tiles; t0 += TK, ++it) {
+        const int buf = it & 1;
+        const bool ahead = t0 + TK < tiles;
+        if (ahead) load_tile(t0 + TK, buf ^ 1);
+        if (ahead) qmm_frag::wait<1>();
+        else qmm_frag::wait<0>();
+        __syncthreads();
+
+        float s[4][2] = {};
+        const unsigned char* kr = sm.ks[buf][warp * 8 + g];
+#pragma unroll 1
+        for (int q4 = 0; q4 < 4; ++q4) {
+            uint32_t sdup[4];
+            thor_kv4::e4m3_quad_dup_bf16x2(*reinterpret_cast<const uint32_t*>(kr + 128 + q4 * 4), sdup);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int kstep = q4 * 4 + j;
+                const uint32_t c0 = kr[8 * kstep + t];
+                const uint32_t c1 = kr[8 * kstep + 4 + t];
+                const uint32_t b0 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(c0), sdup[j]);
+                const uint32_t b1 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(c1), sdup[j]);
+                const int q_col = kstep * 16 + ((lane >> 3) & 1) * 8;
+#pragma unroll
+                for (int rl = 0; rl < 4; ++rl) {
+                    if (rl < r_cnt) {
+                        uint32_t a02[2];
+                        qmm_frag::ldmatrix2(a02, &sm.qs[rl][lane & 7][q_col]);
+                        thor_kv4::mma_top8(s[rl], a02, b0, b1);
+                    }
+                }
+            }
+        }
+
+        const uint16_t km0 = sm.tok_mask[buf][warp * 8 + 2 * t];
+        const uint16_t km1 = sm.tok_mask[buf][warp * 8 + 2 * t + 1];
+#pragma unroll
+        for (int rl = 0; rl < 4; ++rl) {
+            if (rl < r_cnt) {
+                const uint16_t rbit = static_cast<uint16_t>(1u << (r0_grp + rl));
+                s[rl][0] = (km0 & rbit) ? __fmul_rn(s[rl][0], SCALE) : -INFINITY;
+                s[rl][1] = (km1 & rbit) ? __fmul_rn(s[rl][1], SCALE) : -INFINITY;
+                float tm_w = fmaxf(s[rl][0], s[rl][1]);
+                tm_w = fmaxf(tm_w, __shfl_xor_sync(0xffffffffu, tm_w, 1));
+                tm_w = fmaxf(tm_w, __shfl_xor_sync(0xffffffffu, tm_w, 2));
+                if (t == 0) sm.red_m[rl][warp][g] = tm_w;
+            }
+        }
+        __syncthreads();
+
+        float alpha[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        uint32_t active_mask = 0u;
+#pragma unroll
+        for (int rl = 0; rl < 4; ++rl) {
+            if (rl < r_cnt) {
+                const float tm = fmaxf(fmaxf(sm.red_m[rl][0][g], sm.red_m[rl][1][g]),
+                                       fmaxf(sm.red_m[rl][2][g], sm.red_m[rl][3][g]));
+                const bool act = (tm != -INFINITY);
+                if (act) active_mask |= (1u << rl);
+                const float next_m = act ? fmaxf(m[rl], tm) : m[rl];
+                alpha[rl] = act ? (m[rl] == -INFINITY ? 0.0f : tf_glue::tf_exp(__fsub_rn(m[rl], next_m))) : 1.0f;
+                const float p0 = (s[rl][0] == -INFINITY) ? 0.0f : tf_glue::tf_exp(__fsub_rn(s[rl][0], next_m));
+                const float p1 = (s[rl][1] == -INFINITY) ? 0.0f : tf_glue::tf_exp(__fsub_rn(s[rl][1], next_m));
+                float rl_sum = __fadd_rn(p0, p1);
+                sm.ps[rl][g][warp * 8 + 2 * t] = __float2bfloat16_rn(p0);
+                sm.ps[rl][g][warp * 8 + 2 * t + 1] = __float2bfloat16_rn(p1);
+                rl_sum = __fadd_rn(rl_sum, __shfl_xor_sync(0xffffffffu, rl_sum, 1));
+                rl_sum = __fadd_rn(rl_sum, __shfl_xor_sync(0xffffffffu, rl_sum, 2));
+                if (t == 0) sm.red_l[rl][warp][g] = rl_sum;
+                m[rl] = next_m;
+            }
+        }
+        __syncthreads();
+
+        const uint32_t warp_active = __reduce_or_sync(0xffffffffu, active_mask);
+#pragma unroll
+        for (int rl = 0; rl < 4; ++rl) {
+            if (rl < r_cnt && ((active_mask >> rl) & 1u)) {
+                const float sum = __fadd_rn(__fadd_rn(__fadd_rn(sm.red_l[rl][0][g], sm.red_l[rl][1][g]),
+                                                      sm.red_l[rl][2][g]),
+                                            sm.red_l[rl][3][g]);
+                l[rl] = __fmaf_rn(l[rl], alpha[rl], sum);
+            }
+        }
+
+        if (warp_active != 0u) {
+#pragma unroll 1
+            for (int g4 = 0; g4 < 4; ++g4) {
+                float o_ev[4][2];
+                float o_od[4][2];
+                const int d_off = warp * 64 + g4 * 16 + 4 * t;
+#pragma unroll
+                for (int rl = 0; rl < 4; ++rl) {
+                    if ((warp_active >> rl) & 1u) {
+                        const float4 cur = *reinterpret_cast<const float4*>(&sm.os[rl][g][d_off]);
+                        const float a = alpha[rl];
+                        o_ev[rl][0] = __fmul_rn(cur.x, a);
+                        o_od[rl][0] = __fmul_rn(cur.y, a);
+                        o_ev[rl][1] = __fmul_rn(cur.z, a);
+                        o_od[rl][1] = __fmul_rn(cur.w, a);
+                    }
+                }
+#pragma unroll
+                for (int kk = 0; kk < TK / 16; ++kk) {
+                    const int k0_v = kk * 16 + 2 * t;
+                    const int k1_v = k0_v + 1;
+                    const int k2_v = k0_v + 8;
+                    const int k3_v = k0_v + 9;
+                    const int sc_idx = 128 + warp * 4 + g4;
+                    const uint32_t s0 = thor_kv4::e4m3_dup_bf16x2(sm.vs[buf][k0_v][sc_idx]);
+                    const uint32_t s1 = thor_kv4::e4m3_dup_bf16x2(sm.vs[buf][k1_v][sc_idx]);
+                    const uint32_t s2 = thor_kv4::e4m3_dup_bf16x2(sm.vs[buf][k2_v][sc_idx]);
+                    const uint32_t s3 = thor_kv4::e4m3_dup_bf16x2(sm.vs[buf][k3_v][sc_idx]);
+                    const int col_b = (warp * 4 + g4) * 8 + g;
+                    const uint32_t p0 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(sm.vs[buf][k0_v][col_b]), s0);
+                    const uint32_t p1 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(sm.vs[buf][k1_v][col_b]), s1);
+                    const uint32_t p2 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(sm.vs[buf][k2_v][col_b]), s2);
+                    const uint32_t p3 = thor_kv4::mul_bf16x2(thor_kv4::unpack_e2m1x2_bf16x2(sm.vs[buf][k3_v][col_b]), s3);
+                    const uint32_t ev0 = __byte_perm(p0, p1, 0x5410), ev1 = __byte_perm(p2, p3, 0x5410);
+                    const uint32_t od0 = __byte_perm(p0, p1, 0x7632), od1 = __byte_perm(p2, p3, 0x7632);
+                    const int p_col = kk * 16 + ((lane >> 3) & 1) * 8;
+#pragma unroll
+                    for (int rl = 0; rl < 4; ++rl) {
+                        if ((warp_active >> rl) & 1u) {
+                            uint32_t a_top8[2];
+                            qmm_frag::ldmatrix2(a_top8, &sm.ps[rl][lane & 7][p_col]);
+                            thor_kv4::mma_top8(o_ev[rl], a_top8, ev0, ev1);
+                            thor_kv4::mma_top8(o_od[rl], a_top8, od0, od1);
+                        }
+                    }
+                }
+#pragma unroll
+                for (int rl = 0; rl < 4; ++rl) {
+                    if ((warp_active >> rl) & 1u) {
+                        *reinterpret_cast<float4*>(&sm.os[rl][g][d_off]) =
+                            make_float4(o_ev[rl][0], o_od[rl][0], o_ev[rl][1], o_od[rl][1]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (g < G) {
+        for (int rl = 0; rl < r_cnt; ++rl) {
+            const long long base = (static_cast<long long>(r0_grp + rl) * NCH + c) * H + hk * G + g;
+#pragma unroll
+            for (int g4 = 0; g4 < 4; ++g4) {
+                const int d_off = warp * 64 + g4 * 16 + 4 * t;
+                *reinterpret_cast<float4*>(PO + base * HD + d_off) =
+                    *reinterpret_cast<const float4*>(&sm.os[rl][g][d_off]);
+            }
+            if (warp == 0 && t == 0) {
+                PM[base] = m[rl];
+                PL[base] = l[rl];
+            }
+        }
+    }
+}
+
+}  // namespace thor_kv4_v24
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+    tf_thor_v24_kv4_chunks_g8(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
+                              const unsigned char* __restrict__ VC, const int* __restrict__ POS0,
+                              float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                              const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
+                              int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA) {
+    thor_kv4_v24::kv4_chunks_g8_body<false>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW,
+                                            QSA);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+    tf_thor_v24_kv4_chunks_g8_paged(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
+                                    const unsigned char* __restrict__ VC, const int* __restrict__ POS0,
+                                    float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                    const int* __restrict__ IDS, const int* __restrict__ NKR,
+                                    const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE,
+                                    int IDW, int QSA, thor_kv4::Pg pg) {
+    thor_kv4_v24::kv4_chunks_g8_body<true>(Q, KC, VC, POS0, PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW,
+                                           QSA, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1)
+    tf_thor_v24_qsa_union_build(const int* __restrict__ IDS, const int* __restrict__ POS0, int* __restrict__ U_BLKS,
+                                uint16_t* __restrict__ U_BMASK, int* __restrict__ U_TAIL_TOK,
+                                uint16_t* __restrict__ U_TAIL_MASK, int* __restrict__ U_META, int M, int IDW, int TOP,
+                                int RATIO) {
+    extern __shared__ uint32_t bmask_w[];
+    __shared__ int s_cnt;
+    __shared__ uint16_t s_tmask[32];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const int p0 = __ldg(POS0);
+    const int max_blk = min((p0 + M) / RATIO, 32768);
+    const int n_words = (max_blk + 1) >> 1;
+
+    for (int i = tid; i < n_words; i += 512) bmask_w[i] = 0u;
+    if (tid == 0) s_cnt = 0;
+    __syncthreads();
+
+    const int total = M * TOP;
+    for (int idx = tid; idx < total; idx += 512) {
+        const int r = idx / TOP;
+        const int p = idx - r * TOP;
+        const int b = __ldg(IDS + static_cast<long long>(r) * IDW + p * RATIO) / RATIO;
+        if (b >= 0 && b < max_blk) {
+            const uint32_t bit = 1u << (r + ((b & 1) << 4));
+            atomicOr(&bmask_w[b >> 1], bit);
+        }
+    }
+    __syncthreads();
+
+    for (int wbase = warp * 32; wbase < n_words; wbase += 16 * 32) {
+        const int wi = wbase + lane;
+        const uint32_t v = (wi < n_words) ? bmask_w[wi] : 0u;
+        const uint16_t m0 = static_cast<uint16_t>(v & 0xFFFFu);
+        const uint16_t m1 = static_cast<uint16_t>(v >> 16);
+        const unsigned bm0 = __ballot_sync(0xffffffffu, m0 != 0);
+        const unsigned bm1 = __ballot_sync(0xffffffffu, m1 != 0);
+        const int c0 = __popc(bm0);
+        const int c1 = __popc(bm1);
+        int base = 0;
+        if (lane == 0 && (c0 + c1) > 0) base = atomicAdd(&s_cnt, c0 + c1);
+        base = __shfl_sync(0xffffffffu, base, 0);
+        if (m0 != 0) {
+            const int off = base + __popc(bm0 & ((1u << lane) - 1u));
+            U_BLKS[off] = wi * 2;
+            U_BMASK[off] = m0;
+        }
+        if (m1 != 0) {
+            const int off = base + c0 + __popc(bm1 & ((1u << lane) - 1u));
+            U_BLKS[off] = wi * 2 + 1;
+            U_BMASK[off] = m1;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        const int t_min = ((p0 + 1) / RATIO) * RATIO;
+        const int t_max = p0 + M;
+        const int t_span = min(t_max - t_min, 32);
+        for (int j = 0; j < t_span; ++j) s_tmask[j] = 0;
+        for (int r = 0; r < M; ++r) {
+            const int n_tok = p0 + r + 1;
+            const int t0 = (n_tok / RATIO) * RATIO;
+            for (int tk = t0; tk < n_tok; ++tk) {
+                const int j = tk - t_min;
+                if (j >= 0 && j < t_span) s_tmask[j] |= static_cast<uint16_t>(1u << r);
+            }
+        }
+        int nt = 0;
+        for (int j = 0; j < t_span; ++j) {
+            if (s_tmask[j] != 0) {
+                U_TAIL_TOK[nt] = t_min + j;
+                U_TAIL_MASK[nt] = s_tmask[j];
+                ++nt;
+            }
+        }
+        U_META[0] = s_cnt;
+        U_META[1] = nt;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3)
+    tf_thor_v24_kv4_union_chunks(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
+                                 const unsigned char* __restrict__ VC, const int* __restrict__ U_BLKS,
+                                 const uint16_t* __restrict__ U_BMASK, const int* __restrict__ U_TAIL_TOK,
+                                 const uint16_t* __restrict__ U_TAIL_MASK, const int* __restrict__ U_META,
+                                 float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                 int M, int H, int HK, int G, int NCH, float SCALE) {
+    thor_kv4_v24::kv4_union_chunks_body<false>(Q, KC, VC, U_BLKS, U_BMASK, U_TAIL_TOK, U_TAIL_MASK, U_META, PO, PM, PL,
+                                               M, H, HK, G, NCH, SCALE);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3)
+    tf_thor_v24_kv4_union_chunks_paged(const __nv_bfloat16* __restrict__ Q, const unsigned char* __restrict__ KC,
+                                       const unsigned char* __restrict__ VC, const int* __restrict__ U_BLKS,
+                                       const uint16_t* __restrict__ U_BMASK, const int* __restrict__ U_TAIL_TOK,
+                                       const uint16_t* __restrict__ U_TAIL_MASK, const int* __restrict__ U_META,
+                                       float* __restrict__ PO, float* __restrict__ PM, float* __restrict__ PL,
+                                       int M, int H, int HK, int G, int NCH, float SCALE, thor_kv4::Pg pg) {
+    thor_kv4_v24::kv4_union_chunks_body<true>(Q, KC, VC, U_BLKS, U_BMASK, U_TAIL_TOK, U_TAIL_MASK, U_META, PO, PM, PL,
+                                              M, H, HK, G, NCH, SCALE, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(64, 4)
+    tf_thor_v24_attn_merge(const float* __restrict__ PO, const float* __restrict__ PM, const float* __restrict__ PL,
+                           const int* __restrict__ POS0, __nv_bfloat16* __restrict__ OUT, const int* __restrict__ NKR,
+                           const int* __restrict__ SPR, int H, int CH, int NCH, int QSA, int FIXED_CHUNKS) {
+    const int r = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int d0 = static_cast<int>(threadIdx.x) * 4;
+    int chunks = NCH;
+    if (FIXED_CHUNKS == 0) {
+        int n = __ldg(POS0) + r + 1;
+        if (QSA && __ldg(SPR + r) != 0) n = __ldg(NKR + r);
+        chunks = min(NCH, (n + CH - 1) / CH);
+    }
+    float m = -INFINITY, ll = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int c = 0; c < chunks; ++c) {
+        const long long base = (static_cast<long long>(r) * NCH + c) * H + head;
+        const float cl = __ldg(PL + base);
+        if (cl > 0.0f) {
+            const float cm = __ldg(PM + base);
+            const float4 co = __ldg(reinterpret_cast<const float4*>(PO + base * thor_kv4::HD + d0));
+            const float next = fmaxf(m, cm);
+            const float a = (m == -INFINITY) ? 0.0f : tf_glue::tf_exp(__fsub_rn(m, next));
+            const float b = tf_glue::tf_exp(__fsub_rn(cm, next));
+            o0 = __fmaf_rn(co.x, b, __fmul_rn(o0, a));
+            o1 = __fmaf_rn(co.y, b, __fmul_rn(o1, a));
+            o2 = __fmaf_rn(co.z, b, __fmul_rn(o2, a));
+            o3 = __fmaf_rn(co.w, b, __fmul_rn(o3, a));
+            ll = __fmaf_rn(cl, b, __fmul_rn(ll, a));
+            m = next;
+        }
+    }
+    const uint32_t p01 = thor_kv4::pack_bf2(__fdiv_rn(o0, ll), __fdiv_rn(o1, ll));
+    const uint32_t p23 = thor_kv4::pack_bf2(__fdiv_rn(o2, ll), __fdiv_rn(o3, ll));
+    *reinterpret_cast<uint2*>(OUT + (static_cast<long long>(r) * H + head) * thor_kv4::HD + d0) = make_uint2(p01, p23);
+}
