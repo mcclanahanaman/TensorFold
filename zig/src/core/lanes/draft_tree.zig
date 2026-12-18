@@ -456,3 +456,278 @@ test "rows apart walk as their words do: a chain, the planner's lanes and a grow
         try expectGrowTrace(64, b, 6, 2, 6, &capture);
     }
 }
+
+
+/// V24-W3: Pure M <= 16 branching tree geometry, exact ancestor masks, 4-tap GDN / dilated PLE conv sources,
+/// and Heavy-Child-Last DFS schedule (mathematically proven <= 3 SMEM checkpoints for every M <= 16 tree).
+pub const TreePlan16 = struct {
+    pub const max_nodes: usize = 16;
+    pub const max_dfs_slots: usize = 3;
+
+    nodes: u8 = 0,
+    parents: [max_nodes]i8 = @splat(-1),
+    depths: [max_nodes]u8 = @splat(0),
+    ancestor_mask: [max_nodes]u16 = @splat(0),
+    /// anc_paths[i][0 .. depths[i] + 1] = exact root-to-i node indices (anc_paths[i][0] == 0, last == i).
+    anc_paths: [max_nodes][max_nodes]u8 = @splat(@splat(0)),
+    /// Exact 4-tap GDN conv1d source per (node, tap 0..3): >= 0 => tree node in P, < 0 => conv_state[3 + src].
+    gdn_conv_src: [max_nodes][4]i8 = @splat(@splat(0)),
+    /// Exact 4-tap dilation-3 PLE conv source per (node, tap 0..3): >= 0 => tree node in GATED, < 0 => tail[9 + src].
+    ple_conv_src: [max_nodes][4]i8 = @splat(@splat(0)),
+    /// Heavy-Child-Last DFS schedule over all `nodes` nodes:
+    ///   - dfs_load[s] >= 0: restore state from SMEM slot before stepping dfs_node[s] (-1 = continue from current regs)
+    ///   - dfs_save[s] >= 0: save state after stepping dfs_node[s] into SMEM slot (-1 = no save)
+    dfs_node: [max_nodes]u8 = @splat(0),
+    dfs_load: [max_nodes]i8 = @splat(-1),
+    dfs_save: [max_nodes]i8 = @splat(-1),
+    dfs_max_slots: u8 = 0,
+
+    pub fn fromWindowParents(window_parents: []const i32) !TreePlan16 {
+        if (window_parents.len == 0 or window_parents.len > max_nodes) return error.InvalidTreeSize;
+        if (window_parents[0] != -1 and window_parents[0] != 0) return error.InvalidTreeRoot;
+
+        var plan: TreePlan16 = .{ .nodes = @intCast(window_parents.len) };
+        plan.parents[0] = -1;
+        plan.depths[0] = 0;
+        plan.ancestor_mask[0] = 1;
+        plan.anc_paths[0][0] = 0;
+
+        for (1..window_parents.len) |i| {
+            const p = window_parents[i];
+            if (p < 0 or p >= @as(i32, @intCast(i))) return error.InvalidTreeTopology;
+            const pu: usize = @intCast(p);
+            const d = plan.depths[pu] + 1;
+            if (d >= max_nodes) return error.InvalidTreeTopology;
+            plan.parents[i] = @intCast(p);
+            plan.depths[i] = d;
+            plan.ancestor_mask[i] = plan.ancestor_mask[pu] | (@as(u16, 1) << @intCast(i));
+            @memcpy(plan.anc_paths[i][0..d], plan.anc_paths[pu][0..d]);
+            plan.anc_paths[i][d] = @intCast(i);
+        }
+
+        // Exact ancestor-indexed 4-tap GDN conv1d (dilation 1) and 4-tap PLE conv (dilation 3, nt = 9).
+        for (0..window_parents.len) |i| {
+            var cur: i8 = @intCast(i);
+            plan.gdn_conv_src[i][3] = cur;
+            for (0..3) |step_back| {
+                cur = if (cur >= 0) plan.parents[@intCast(cur)] else cur - 1;
+                plan.gdn_conv_src[i][2 - step_back] = cur;
+            }
+
+            var pcur: i8 = @intCast(i);
+            plan.ple_conv_src[i][3] = pcur;
+            for (0..3) |tap_back| {
+                for (0..3) |_| {
+                    pcur = if (pcur >= 0) plan.parents[@intCast(pcur)] else pcur - 1;
+                }
+                plan.ple_conv_src[i][2 - tap_back] = pcur;
+            }
+        }
+
+        // Build adjacency + subtree sizes bottom-up (topological order guarantees children > parent).
+        var sub_size: [max_nodes]u8 = @splat(1);
+        var children: [max_nodes][max_nodes]u8 = @splat(@splat(0));
+        var child_n: [max_nodes]u8 = @splat(0);
+        {
+            var i: usize = window_parents.len;
+            while (i > 1) {
+                i -= 1;
+                const pu: usize = @intCast(plan.parents[i]);
+                sub_size[pu] += sub_size[i];
+                children[pu][child_n[pu]] = @intCast(i);
+                child_n[pu] += 1;
+            }
+        }
+        // Sort each node's children ascending by subtree size (largest/heaviest child LAST).
+        for (0..window_parents.len) |u| {
+            const cn: usize = child_n[u];
+            if (cn <= 1) continue;
+            var a: usize = 0;
+            while (a < cn) : (a += 1) {
+                var b: usize = a + 1;
+                while (b < cn) : (b += 1) {
+                    const ca = children[u][a];
+                    const cb = children[u][b];
+                    if (sub_size[cb] < sub_size[ca] or (sub_size[cb] == sub_size[ca] and cb < ca)) {
+                        children[u][a] = cb;
+                        children[u][b] = ca;
+                    }
+                }
+            }
+        }
+
+        const Emitter = struct {
+            plan: *TreePlan16,
+            children: *const [max_nodes][max_nodes]u8,
+            child_n: *const [max_nodes]u8,
+            step: usize = 0,
+            sp: usize = 0,
+
+            fn emit(self: *@This(), u: u8, load_slot: i8) !void {
+                const cn: usize = self.child_n[u];
+                var save_slot: i8 = -1;
+                if (cn > 1) {
+                    if (self.sp >= max_dfs_slots) return error.TreeDfsOverflow;
+                    save_slot = @intCast(self.sp);
+                    self.sp += 1;
+                    if (self.sp > self.plan.dfs_max_slots) self.plan.dfs_max_slots = @intCast(self.sp);
+                }
+                const st = self.step;
+                self.plan.dfs_node[st] = u;
+                self.plan.dfs_load[st] = load_slot;
+                self.plan.dfs_save[st] = save_slot;
+                self.step += 1;
+
+                if (cn == 0) return;
+                if (cn == 1) {
+                    try self.emit(self.children[u][0], -1);
+                    return;
+                }
+                // First (lightest) child consumes current register state directly; middle children restore save_slot;
+                // last (heaviest) child pops save_slot BEFORE descending so its subtree can reuse save_slot.
+                try self.emit(self.children[u][0], -1);
+                var ci: usize = 1;
+                while (ci + 1 < cn) : (ci += 1) {
+                    try self.emit(self.children[u][ci], save_slot);
+                }
+                self.sp -= 1;
+                try self.emit(self.children[u][cn - 1], save_slot);
+            }
+        };
+
+        var em: Emitter = .{ .plan = &plan, .children = &children, .child_n = &child_n };
+        try em.emit(0, -1);
+        if (em.step != window_parents.len or em.sp != 0) return error.InvalidTreeTopology;
+        return plan;
+    }
+
+    pub fn isChain(self: *const TreePlan16) bool {
+        if (self.nodes <= 1) return true;
+        for (1..self.nodes) |i| {
+            if (self.parents[i] != @as(i8, @intCast(i - 1))) return false;
+        }
+        return true;
+    }
+
+    pub fn maxDepth(self: *const TreePlan16) u8 {
+        var md: u8 = 0;
+        for (self.depths[0..self.nodes]) |d| md = @max(md, d);
+        return md;
+    }
+
+    pub fn validateWindowPositions(self: *const TreePlan16, base_pos: u64, positions: []const u64) bool {
+        if (positions.len != self.nodes) return false;
+        for (0..self.nodes) |i| {
+            if (positions[i] != base_pos + 1 + @as(u64, self.depths[i])) return false;
+        }
+        return true;
+    }
+
+    pub fn validateAcceptedPath(self: *const TreePlan16, path: []const u32) bool {
+        if (path.len == 0 or path.len > self.nodes) return false;
+        if (path[0] != 0) return false;
+        for (1..path.len) |i| {
+            const cur = path[i];
+            const prev = path[i - 1];
+            if (cur >= self.nodes or cur <= prev) return false;
+            if (self.parents[cur] != @as(i8, @intCast(prev))) return false;
+        }
+        return true;
+    }
+};
+
+test "V24-W3 TreePlan16: ancestor masks, conv taps, and <=3-slot Heavy-Child-Last DFS across 32 randomized trees" {
+    const t = std.testing;
+
+    try t.expectError(error.InvalidTreeSize, TreePlan16.fromWindowParents(&.{}));
+    const too_big = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+    try t.expectError(error.InvalidTreeSize, TreePlan16.fromWindowParents(&too_big));
+    try t.expectError(error.InvalidTreeRoot, TreePlan16.fromWindowParents(&.{ 1, 0 }));
+    try t.expectError(error.InvalidTreeTopology, TreePlan16.fromWindowParents(&.{ -1, 1 }));
+    try t.expectError(error.InvalidTreeTopology, TreePlan16.fromWindowParents(&.{ -1, 0, -1 }));
+
+    const p1a = try TreePlan16.fromWindowParents(&.{-1});
+    const p1b = try TreePlan16.fromWindowParents(&.{0});
+    try t.expectEqual(@as(u8, 1), p1a.nodes);
+    try t.expectEqual(@as(u8, 0), p1a.dfs_max_slots);
+    try t.expectEqual(p1a.ancestor_mask[0], p1b.ancestor_mask[0]);
+    try t.expectEqualSlices(i8, &.{ -3, -2, -1, 0 }, &p1a.gdn_conv_src[0]);
+    try t.expectEqualSlices(i8, &.{ -9, -6, -3, 0 }, &p1a.ple_conv_src[0]);
+
+    var prng = std.Random.DefaultPrng.init(0x5EED_24_16);
+    const rng = prng.random();
+    const fixed_cases = [_][]const i32{
+        &.{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 },
+        &.{ -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        &.{ -1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7 },
+        &.{ -1, 0, 1, 1, 0, 4 },
+    };
+
+    var case_idx: usize = 0;
+    while (case_idx < fixed_cases.len + 32) : (case_idx += 1) {
+        var par_buf: [16]i32 = undefined;
+        const parents: []const i32 = if (case_idx < fixed_cases.len) fixed_cases[case_idx] else blk: {
+            const m = 1 + rng.uintLessThan(usize, 16);
+            par_buf[0] = -1;
+            const bf = 1 + rng.uintLessThan(usize, 4);
+            var deg: [16]u8 = @splat(0);
+            for (1..m) |i| {
+                var chosen: usize = rng.uintLessThan(usize, i);
+                var tries: usize = 0;
+                while (deg[chosen] >= bf and tries < 16) : (tries += 1) {
+                    chosen = rng.uintLessThan(usize, i);
+                }
+                par_buf[i] = @intCast(chosen);
+                deg[chosen] += 1;
+            }
+            break :blk par_buf[0..m];
+        };
+
+        const plan = try TreePlan16.fromWindowParents(parents);
+        try t.expectEqual(@as(u8, @intCast(parents.len)), plan.nodes);
+        try t.expect(plan.dfs_max_slots <= TreePlan16.max_dfs_slots);
+        if (case_idx == 0) try t.expectEqual(@as(u8, 0), plan.dfs_max_slots);
+
+        var pos_buf: [16]u64 = undefined;
+        const base_pos: u64 = 1234;
+        for (0..parents.len) |i| {
+            pos_buf[i] = base_pos + 1 + plan.depths[i];
+            const d: usize = plan.depths[i];
+            try t.expectEqual(@as(u8, 0), plan.anc_paths[i][0]);
+            try t.expectEqual(@as(u8, @intCast(i)), plan.anc_paths[i][d]);
+            var mask: u16 = 0;
+            for (0..d + 1) |k| {
+                const anc = plan.anc_paths[i][k];
+                mask |= @as(u16, 1) << @intCast(anc);
+                if (k > 0) try t.expectEqual(@as(i8, @intCast(plan.anc_paths[i][k - 1])), plan.parents[anc]);
+            }
+            try t.expectEqual(mask, plan.ancestor_mask[i]);
+            var path_u32: [16]u32 = undefined;
+            for (0..d + 1) |k| path_u32[k] = plan.anc_paths[i][k];
+            try t.expect(plan.validateAcceptedPath(path_u32[0 .. d + 1]));
+        }
+        try t.expect(plan.validateWindowPositions(base_pos, pos_buf[0..parents.len]));
+
+        const Hist = struct { len: u8 = 0, seq: [16]u8 = @splat(0) };
+        var cur_state: Hist = .{};
+        var slots: [TreePlan16.max_dfs_slots]Hist = @splat(.{});
+        var visited: [16]bool = @splat(false);
+        for (0..plan.nodes) |st| {
+            const u = plan.dfs_node[st];
+            try t.expect(!visited[u]);
+            visited[u] = true;
+            if (plan.dfs_load[st] >= 0) {
+                cur_state = slots[@intCast(plan.dfs_load[st])];
+            }
+            cur_state.seq[cur_state.len] = u;
+            cur_state.len += 1;
+            const d: usize = plan.depths[u];
+            try t.expectEqual(@as(u8, @intCast(d + 1)), cur_state.len);
+            try t.expectEqualSlices(u8, plan.anc_paths[u][0 .. d + 1], cur_state.seq[0 .. d + 1]);
+            if (plan.dfs_save[st] >= 0) {
+                slots[@intCast(plan.dfs_save[st])] = cur_state;
+            }
+        }
+        for (0..plan.nodes) |i| try t.expect(visited[i]);
+    }
+}

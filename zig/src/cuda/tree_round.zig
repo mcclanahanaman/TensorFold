@@ -114,3 +114,139 @@ test "the kernels' layouts" {
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(Result, "tokens"));
     try std.testing.expectEqual(@as(usize, 20), @sizeOf(Tree));
 }
+
+
+/// Exact host twin of `tf_tree_round_match` (`zig/kernels/cuda/tree_round.cu:102-164`):
+/// walks the tree from node 0 following the first child (by row index) whose token matches `picks[node].token`.
+pub fn matchHost(
+    tokens: []const u32,
+    parents: []const i32,
+    picks: []const Pick,
+    eos: []const u32,
+    budget: u32,
+    vocab: u32,
+) Result {
+    var out: Result = std.mem.zeroes(Result);
+    const rows = tokens.len;
+    if (rows == 0 or rows > max_rows or parents.len != rows or picks.len != rows or vocab == 0) {
+        out.status = 2;
+        out.stop = 3;
+        return out;
+    }
+    if (parents[0] != -1) {
+        out.status = 2;
+        out.stop = 3;
+        return out;
+    }
+    for (0..rows) |row| {
+        if (tokens[row] >= vocab) {
+            out.status = 2;
+            out.stop = 3;
+            return out;
+        }
+        if (row > 0 and (parents[row] < 0 or parents[row] >= @as(i32, @intCast(row)))) {
+            out.status = 2;
+            out.stop = 3;
+            return out;
+        }
+    }
+    for (eos) |stop_id| {
+        if (stop_id >= vocab) {
+            out.status = 2;
+            out.stop = 3;
+            return out;
+        }
+    }
+    var bad_pick = false;
+    for (0..rows) |row| {
+        out.nonfinite |= picks[row].nonfinite & 7;
+        bad_pick = bad_pick or (picks[row].nonfinite & ~@as(u32, 7)) != 0 or (picks[row].nonfinite == 0 and picks[row].token >= vocab);
+    }
+    if (bad_pick or out.nonfinite != 0) {
+        out.status = if (bad_pick) 3 else 1;
+        out.stop = 3;
+        return out;
+    }
+    if (budget == 0) {
+        out.stop = 1;
+        return out;
+    }
+    out.path[out.consumed_count] = 0;
+    out.consumed_count += 1;
+    var node: u32 = 0;
+    while (true) {
+        const token = picks[node].token;
+        var child: ?u32 = null;
+        var row: usize = node + 1;
+        while (row < rows) : (row += 1) {
+            if (parents[row] == @as(i32, @intCast(node)) and tokens[row] == token) {
+                child = @intCast(row);
+                break;
+            }
+        }
+        out.tokens[out.emitted_count] = token;
+        out.emitted_count += 1;
+        if (child == null) out.bonus_emitted = 1 else out.matched_count += 1;
+        var hit_eos = false;
+        for (eos) |stop_id| hit_eos = hit_eos or stop_id == token;
+        if (hit_eos) {
+            out.stop = 2;
+            return out;
+        }
+        if (out.emitted_count == budget) {
+            out.stop = 1;
+            return out;
+        }
+        const next_node = child orelse {
+            out.pending_valid = 1;
+            out.pending_token = token;
+            return out;
+        };
+        out.path[out.consumed_count] = next_node;
+        out.consumed_count += 1;
+        node = next_node;
+    }
+}
+
+/// Exact host twin of `tf_round_keep_rows`: returns kept count and writes round row indices (-1 past kept).
+pub fn keepRowsHost(res: Result, first: u32, tree_rows: u32, keep_out: *[max_rows]i32) u32 {
+    const valid = res.status == 0 and res.nonfinite == 0 and res.consumed_count > 0 and res.consumed_count <= tree_rows;
+    const n: u32 = if (valid) res.consumed_count else 0;
+    for (0..max_rows) |i| {
+        keep_out[i] = if (i < n) @intCast(first + res.path[i]) else -1;
+    }
+    return n;
+}
+
+test "V24-W3 tree_round matchHost and keepRowsHost match tf_tree_round_match contract" {
+    const t = std.testing;
+    const tokens = [_]u32{ 5, 11, 22, 33, 44, 55 };
+    const parents = [_]i32{ -1, 0, 0, 2, 2, 4 };
+    const picks = [_]Pick{
+        .{ .token = 22, .nonfinite = 0 },
+        .{ .token = 99, .nonfinite = 0 },
+        .{ .token = 44, .nonfinite = 0 },
+        .{ .token = 88, .nonfinite = 0 },
+        .{ .token = 77, .nonfinite = 0 },
+        .{ .token = 66, .nonfinite = 0 },
+    };
+    const res = matchHost(&tokens, &parents, &picks, &.{2}, 16, 100);
+    try t.expectEqual(@as(u32, 0), res.status);
+    try t.expectEqual(@as(u32, 3), res.consumed_count);
+    try t.expectEqual(@as(u32, 2), res.matched_count);
+    try t.expectEqual(@as(u32, 1), res.bonus_emitted);
+    try t.expectEqual(@as(u32, 77), res.pending_token);
+    try t.expectEqualSlices(u32, &.{ 0, 2, 4 }, res.path[0..res.consumed_count]);
+    try t.expectEqualSlices(u32, &.{ 22, 44, 77 }, res.tokens[0..res.emitted_count]);
+
+    var keep: [max_rows]i32 = undefined;
+    const cnt = keepRowsHost(res, 10, 6, &keep);
+    try t.expectEqual(@as(u32, 3), cnt);
+    try t.expectEqualSlices(i32, &.{ 10, 12, 14, -1 }, keep[0..4]);
+
+    var bad_picks = picks;
+    bad_picks[3].nonfinite = 1;
+    const bad = matchHost(&tokens, &parents, &bad_picks, &.{}, 16, 100);
+    try t.expectEqual(@as(u32, 1), bad.status);
+    try t.expectEqual(@as(u32, 0), keepRowsHost(bad, 0, 6, &keep));
+}

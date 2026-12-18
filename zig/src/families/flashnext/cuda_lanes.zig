@@ -156,6 +156,27 @@ pub fn resolveSharedHc4(sh: SharedHc4, start: u64, count: u32, row_bytes: u32) ?
     };
 }
 
+/// V24-W3: Exact 2-token PLE 3-gram ancestor history `(anc2, anc1)` for tree node `r` (0-bleed vs sequential chain).
+pub fn treeNodePleHistory(
+    base_history: [2]i64,
+    ids: []const u32,
+    plan: *const lanes.draft_tree.TreePlan16,
+    r: usize,
+) [2]i64 {
+    if (r == 0) return base_history;
+    const p1: usize = @intCast(plan.parents[r]);
+    if (p1 == 0) return .{ base_history[1], @intCast(ids[0]) };
+    const p2: usize = @intCast(plan.parents[p1]);
+    return .{ @intCast(ids[p2]), @intCast(ids[p1]) };
+}
+
+/// V24-W3: True iff `[start, start + count)` lies within the last solo tree window's uncompacted feature ring
+/// (required when an external drafter like Q4-DSpark-16 absorbs a non-prefix accepted path `rows = [0, 3, 7]`).
+pub fn treeFeaturesInBounds(tree_feat_fed0: usize, tree_feat_rows: usize, start: u64, count: u32) bool {
+    if (tree_feat_rows == 0 or count == 0) return false;
+    return start == tree_feat_fed0 and count <= tree_feat_rows;
+}
+
 fn v161PrefillManyEnabled() bool {
     const v = if (std.c.getenv(v161_prefill_many_env)) |p| std.mem.span(p) else null;
     return v161PrefillManyEnabledFor(v);
@@ -424,6 +445,14 @@ pub fn Namespace(comptime Tri: type) type {
             taps: ?cuda.DeviceBuffer = null, // an external drafter's tap ring (cuda_lanes_taps.zig)
             shared_hc4: SharedHc4 = .{}, // V16.2: transient slice into head.prefill_streams for batched drafter absorb
             prefill_best: ?u32 = null, // V18: GPU-computed exact greedy first token from prefillManyFn
+            // V24-W3: Solo B=1 M<=16 branching tree verification & uncompacted post-L39 feature ring window.
+            tree_open: bool = false,
+            tree_fed0: usize = 0,
+            tree_rows: usize = 0,
+            tree_ids: [16]u32 = @splat(0),
+            tree_plan: lanes.draft_tree.TreePlan16 = .{},
+            tree_feat_fed0: usize = 0,
+            tree_feat_rows: usize = 0,
         };
         /// V16.4-L3a: Recycled contiguous `(seq, draft)` pair + backing `Parts` blocks (bounded <= `round_streams`).
         /// Keeping `seq`, `draft`, `part_seq`, and `part_draft` paired is strictly safe even if `Draft.settle`
@@ -526,6 +555,11 @@ pub fn Namespace(comptime Tri: type) type {
                     .prefill_features = lane_taps.prefill,
                     .post_first = postFirstFn,
                 };
+                const scoring_tree_table = comptime blk: {
+                    var t = scoring_table;
+                    t.features = featuresTreeFn;
+                    break :blk t;
+                };
                 const scoring_many_table = comptime blk: {
                     var t = scoring_table;
                     t.prefill_many = prefillManyFn;
@@ -534,7 +568,14 @@ pub fn Namespace(comptime Tri: type) type {
                     break :blk t;
                 };
                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
-                const vt = if (self.ranks != null) &ranked_table else if (prefillManyEnabled()) &scoring_many_table else &scoring_table;
+                const vt = if (self.ranks != null)
+                    &ranked_table
+                else if (prefillManyEnabled())
+                    &scoring_many_table
+                else if (lanes.windows.v24TreeM16Enabled())
+                    &scoring_tree_table
+                else
+                    &scoring_table;
                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .vtable = vt };
             }
 
@@ -1012,12 +1053,50 @@ pub fn Namespace(comptime Tri: type) type {
             return @ptrCast(@alignCast(ptr));
         }
 
+        fn treeFeaturesView(self: *Cuda, s: *lanes.Stream, layers: []const u32, start: u64, count: u32) anyerror!?be.Features {
+            const taps_mod = @import("cuda_batch_taps.zig");
+            if (layers.len != taps_mod.plan.n) return error.TapsMismatch;
+            const l = try self.lane(s);
+            if (!treeFeaturesInBounds(l.tree_feat_fed0, l.tree_feat_rows, start, count)) return null;
+            const ring_buf = l.taps orelse return error.NoTaps;
+            const norm: ?be.Features.Normalized = if (@import("cuda_lanes_taps.zig").wants_hc4) blk: {
+                const d = l.draft orelse break :blk null;
+                break :blk .{
+                    .buffer = d.streams.ptr,
+                    .byte_offset = 0,
+                    .start = start,
+                    .rows = count,
+                    .row_bytes = @intCast(weights.wide * 2),
+                };
+            } else null;
+            return .{
+                .buffer = ring_buf.ptr,
+                .offset = start,
+                .rows = count,
+                .row_bytes = @intCast(taps_mod.plan.rowBytes()),
+                .space = .device,
+                .dtype = .bf16,
+                .normalized = norm,
+            };
+        }
+
+        /// V24-W3: serves uncompacted solo-tree tap & HC4 stream rows `[tree_feat_fed0 .. tree_feat_fed0 + tree_feat_rows)`
+        /// for non-prefix accepted paths (`drafted.zig` -> `DSpark16.absorbOneRange(rows = path)`), else `lane_taps.features`.
+        fn featuresTreeFn(ptr: *anyopaque, s: *lanes.Stream, layers: []const u32, start: u64, count: u32) anyerror!be.Features {
+            const self = of(ptr);
+            if (try treeFeaturesView(self, s, layers, start, count)) |f| return f;
+            return lane_taps.features(ptr, s, layers, start, count);
+        }
+
         /// V16.2 / V16.3: resolves post-L39 HC4 streams from `l.shared_hc4` (`head.prefill_streams`) when `prefillManyFn`
         /// handled a suffix exceeding `d.rows_cap`, preserving exact `lane_taps.features` when OFF or cleared.
         fn featuresManyFn(ptr: *anyopaque, s: *lanes.Stream, layers: []const u32, start: u64, count: u32) anyerror!be.Features {
+            const self = of(ptr);
+            if (lanes.windows.v24TreeM16Enabled()) {
+                if (try treeFeaturesView(self, s, layers, start, count)) |f| return f;
+            }
             var f = try lane_taps.features(ptr, s, layers, start, count);
             if (v162OrV163PrefillManyEnabled() and @import("cuda_lanes_taps.zig").wants_hc4) {
-                const self = of(ptr);
                 const l = try self.lane(s);
                 if (resolveSharedHc4(l.shared_hc4, start, count, @intCast(weights.wide * 2))) |norm| {
                     f.normalized = norm;
@@ -1237,7 +1316,9 @@ pub fn Namespace(comptime Tri: type) type {
             for (0..n) |i| {
                 const l = lane_ptrs[i];
                 const it = plan.items[i];
+                if (l.tree_open) return error.CannotRewind;
                 l.shared_hc4 = .{};
+                l.tree_feat_rows = 0;
                 if (l.draft) |*d| {
                     if (it.use_shared_streams) {
                         const src = lane_streams[i] + (it.rows - 1) * weights.wide * 2;
@@ -1359,9 +1440,408 @@ pub fn Namespace(comptime Tri: type) type {
             return self.drawn[handle % ring];
         }
 
+        /// V24-W3: Draw solo tree logits at each node's true tree-depth keyed position `w.positions[r] = base_pos + 1 + depths[r]`.
+        fn drawTreeRows(self: *Cuda, d: *mtp.Draft, w: be.Window, out_sampled: []u32) anyerror!void {
+            const h = self.head orelse return error.NoDraftHead;
+            const draw_mod = @import("cuda_mtp_draw.zig");
+            const mtp_draft = @import("cuda_mtp_draft.zig");
+            const st = self.stream;
+            const n = d.rows;
+            const sm = w.stream.sampling;
+            const masks = w.masks;
+            // Greedy unmasked draws are position-independent: reuse fast GPU `h.best` path directly.
+            if (!mtp.isSampled(sm) and masks.len == 0) {
+                return self.ops().draws(d, null, &.{}, out_sampled[0..n]);
+            }
+            // Sampled top-k on GPU (when unmasked & top_k <= topk_max), keyed strictly at `w.positions[r]`.
+            if (masks.len == 0) if (sm) |s| if (draw_mod.usable(s)) {
+                const k: usize = s.top_k;
+                const tv = d.best.ptr + mtp_draft.valsAt(d.layout.rows);
+                const tc = d.best.ptr + mtp_draft.colsAt(d.layout.rows);
+                try h.topk(st, d.logits.ptr, weights.vocab, weights.vocab, n, k, tv, tc);
+                const vals = d.host[0 .. n * k];
+                const cols: []i32 = @alignCast(std.mem.bytesAsSlice(i32, std.mem.sliceAsBytes(d.host[d.layout.rows * draw_mod.topk_max ..][0 .. 2 * n * k])));
+                try st.synchronize();
+                try cuda.memory.download(st.d, tv, std.mem.sliceAsBytes(vals));
+                try cuda.memory.download(st.d, tc, std.mem.sliceAsBytes(cols));
+                for (0..n) |r| {
+                    out_sampled[r] = draw_mod.drawTopk(self.gpa, vals[r * k ..][0..k], cols[r * k ..][0..k], null, w.positions[r], s) catch |err| {
+                        if (err == error.ProposalNonfinite) try draw_mod.badCandidates(h, st, d, r);
+                        return err;
+                    };
+                }
+                return;
+            };
+            // Full row download + optional grammar mask + keyed draw at `w.positions[r]`.
+            const rows_buf = d.host[0 .. n * weights.vocab];
+            try st.synchronize();
+            try cuda.memory.download(st.d, d.logits.ptr, std.mem.sliceAsBytes(rows_buf));
+            const words = if (masks.len > 0) masks.len / n else 0;
+            for (0..n) |r| {
+                const row = rows_buf[r * weights.vocab ..][0..weights.vocab];
+                if (words > 0) mtp.maskRow(row, masks[r * words ..][0..words]);
+                for (row) |b| {
+                    const v = mtp.promote(b);
+                    if (std.math.isNan(v) or v == std.math.inf(f32)) return error.ProposalNonfinite;
+                }
+                out_sampled[r] = try mtp.drawRow(self.gpa, row, null, w.positions[r], sm);
+            }
+        }
+
+        /// V24-W3: 100% bit-exact Solo `B=1` `M <= 16` branching tree verify (`Plain === Tree === Spec`, 0 ULP).
+        /// Leaves 30L GDN states, 3-tap conv windows, Layer-1 PLE tail/history, and RecoverSSM journal UNMUTATED;
+        /// stages K/V/IKC at `base_pos + r` with true RoPE position `base_pos + depths[r]`.
+        fn verifyTreeSolo(self: *Cuda, w: be.Window, o: *be.Verified) anyerror!void {
+            if (self.ranks != null) return error.HeldDraftsNotBuilt;
+            const gdn_rec = @import("cuda_gdn_recover.zig");
+            const ple_mod = @import("cuda_ple.zig");
+            const gdn_fused = @import("cuda_gdn_fused.zig");
+            const split_lane = @import("cuda_split_lane.zig");
+            const thor_pass = @import("cuda_thor_pass.zig");
+            const zs = @import("cuda_zero_slice.zig");
+
+            const l = try self.lane(w.stream);
+            if (l.tree_open) return error.CannotRewind;
+            const d = if (l.draft) |*x| x else return error.CannotRewind;
+            if (l.seq.media != null) return error.HeldDraftsNotBuilt;
+            if (!l.seq.heads.eql(.full)) return error.DraftHeads;
+
+            const parents = w.parents orelse return error.HeldDraftsNotBuilt;
+            const rows = w.rows();
+            if (rows == 0 or rows > gdn_rec.tree_max_nodes or parents.len != rows or w.positions.len != rows) {
+                return error.WindowTooWide;
+            }
+            if (rows > mtp.window() or l.seq.fed + rows > l.seq.cap) return error.WindowTooWide;
+
+            const rec = self.engine.batch_k.gdn_recover orelse return error.HeldDraftsNotBuilt;
+            if (!rec.supportsTree(l.seq.gdn_state_fmt, l.seq.kv_nvfp4, l.seq.pg().pt != 0)) {
+                return error.HeldDraftsNotBuilt;
+            }
+
+            const plan = try lanes.draft_tree.TreePlan16.fromWindowParents(parents);
+            if (!plan.validateWindowPositions(l.seq.fed, w.positions)) return error.PositionMismatch;
+
+            l.shared_hc4 = .{};
+            l.tree_feat_rows = 0;
+            try lane_taps.settle(self, l);
+            d.settle(&l.seq);
+
+            const base_pos = l.seq.fed;
+            if (d.log) |log_buf| {
+                if (d.pending + rows > prompt.batch.late_rows) {
+                    try self.ops().flushLate(&l.seq, d);
+                }
+                const word: u32 = d.log_first | (d.pending << 16);
+                try self.stream.d.check(
+                    self.stream.d.api.cuMemsetD32Async(log_buf.ptr, word, 1, self.stream.handle),
+                    "cuMemsetD32Async",
+                );
+            }
+
+            var ids_buf: [16]u32 = @splat(0);
+            ids_buf[0] = w.pending;
+            if (w.tokens.len > 0) {
+                @memcpy(ids_buf[1..rows], w.tokens);
+                @memcpy(o.drafts[0..w.tokens.len], w.tokens);
+            }
+            const ids = ids_buf[0..rows];
+
+            const e = self.engine;
+            const s = try e.reserve(rows);
+            const scores = try e.reserveScores(l.seq.cap, s.cap);
+            var p: prompt.batch.Pass(Tri) = .{
+                .gpa = e.gpa,
+                .io = e.io,
+                .stream = self.stream,
+                .tri = self.tri(),
+                .k = &e.batch_k,
+                .s = s,
+                .m = if (l.seq.untaught) e.shipped() else e.model(),
+                .seq = l.seq.view(scores),
+                .hooks = .{
+                    .logits = .all,
+                    .logits_out = d.logits.ptr,
+                    .streams = d.streams.ptr,
+                    .host_logits = false,
+                },
+                .rows = rows,
+                .pos0 = base_pos,
+            };
+
+            cuda.thor_lane.clearPrequantGlobal();
+            defer cuda.thor_lane.clearPrequantGlobal();
+
+            // Stage token IDs and base_pos (s.pos[0] = base_pos).
+            try s.ready();
+            const id32 = s.hostIds(rows);
+            for (id32, ids) |*dst, v| dst.* = @intCast(v);
+            try p.upload(s.ids, std.mem.sliceAsBytes(id32));
+            const pos_h = s.hostPos(4);
+            @memset(pos_h, 0);
+            pos_h[0] = @intCast(base_pos);
+            try p.upload(s.pos, std.mem.sliceAsBytes(pos_h));
+            try s.uploaded();
+
+            if (p.m.table_dense) {
+                try p.tri.embedDense(s.ids, p.m.table_w, s.h, weights.dims, weights.streams, rows);
+            } else {
+                try p.tri.embed(s.ids, p.m.table_w, p.m.table_s, p.m.table_b, s.h, weights.dims, weights.streams, rows);
+            }
+
+            const gdn_conv_plan = gdn_rec.TreeConvPlan.fromGdn(&plan);
+            const ple_conv_plan = gdn_rec.TreeConvPlan.fromPle(&plan);
+            const dfs_plan = gdn_rec.TreeDfsPlan.fromTree(&plan);
+            const attn_plan = gdn_rec.TreeAttnPlan.fromTree(&plan, base_pos);
+            const max_end = base_pos + @as(usize, plan.maxDepth()) + 1;
+            const nb = prompt.batch.scoreStride(l.seq.cap);
+            const prefix_blocks = base_pos / weights.index_ratio;
+            const chunks = (@min(max_end, weights.dense_keys) + 511) / 512;
+
+            for (p.m.layers, 0..) |*lw, layer| {
+                if (layer == weights.ple_layer) {
+                    // Exact per-node 3-gram PLE embeddings from ancestor history (read-only l.seq.history).
+                    if (p.m.ngram.hasGpuPle4()) {
+                        const heads = p.m.ngram.hash.heads;
+                        var row_ids: [16 * 16]i64 = undefined;
+                        for (0..rows) |r| {
+                            const h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
+                            try ple_mod.lastIds(p.m.ngram.hash, &h_pair, @intCast(ids[r]), row_ids[r * heads ..][0..heads]);
+                        }
+                        const dev_host = s.hostLanesDev();
+                        const bytes_n = rows * heads * @sizeOf(i64);
+                        @memcpy(dev_host[0..bytes_n], std.mem.sliceAsBytes(row_ids[0 .. rows * heads]));
+                        try p.upload(s.lanes_dev, dev_host[0..bytes_n]);
+                        try s.uploaded();
+                        try p.m.ngram.gatherGpuRows(p.stream, s.lanes_dev, s.ple_emb, s.ple_xs, rows);
+                    } else {
+                        const w_ple = p.m.ngram.width();
+                        const emb_h = s.hostEmb(rows);
+                        const xs_h = s.hostXs(rows);
+                        for (0..rows) |r| {
+                            var h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
+                            try p.m.ngram.rows(
+                                &h_pair,
+                                ids[r..][0..1],
+                                emb_h[r * w_ple ..][0..w_ple],
+                                xs_h[r * (w_ple / 32) ..][0 .. w_ple / 32],
+                            );
+                        }
+                        try p.upload(s.ple_emb, std.mem.sliceAsBytes(emb_h));
+                        try p.upload(s.ple_xs, std.mem.sliceAsBytes(xs_h));
+                        try s.uploaded();
+                    }
+                    if (p.pending != null) try p.writeback(0, rows);
+                    _ = try p.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, rows, 1);
+                    const vsk = try p.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, rows, 4);
+                    try p.sumSlices(s.ple_part, s.ple_vals, true, rows * weights.dims, vsk);
+                    try p.tri.pleGate(s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, weights.eps, rows, weights.dims, weights.streams);
+                    try rec.pleTreeConv(
+                        p.stream,
+                        s.ple_gated,
+                        s.ple_pss,
+                        lw.nc.ptr,
+                        l.seq.tail.ptr,
+                        lw.ple_cw.ptr,
+                        s.h,
+                        s.h,
+                        d.saved.ptr + d.layout.nrow_at,
+                        weights.eps,
+                        weights.dims,
+                        weights.streams,
+                        ple_conv_plan,
+                    );
+                }
+
+                try p.writeback(0, rows);
+                try p.readoutKeep(lw.attn_hc, 0, rows, .{});
+                try @import("cuda_batch_taps.zig").capture(&p, layer, rows);
+                p.zero_slices = zs.usable(s.part_zero, 0, false, lw.out.native != null or lw.out.exl3 != null) and
+                    !zs.usesRht4Slices(lw.out.native, rows, s.cap);
+
+                if (lw.linear) {
+                    const li = weights.linearIndex(layer);
+                    const lk = d.keep.layers[layer];
+                    _ = try p.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, rows, 1);
+                    try p.copy(lk.proj, s.proj, rows * lw.heads.projWidth() * 2);
+                    try rec.treeFront(p.stream, s.proj, l.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb, gdn_conv_plan);
+                    const log_ptr: u64 = if (d.log != null) lk.log else 0;
+                    const ctl_ptr: u64 = if (d.log != null) lk.log_ctl else 0;
+                    try rec.treeVerifyFmt(p.stream, s.gq, s.gk, s.gv, s.ggb, log_ptr, ctl_ptr, l.seq.state[li].ptr, dfs_plan, s.ys, l.seq.gdn_state_fmt);
+                    if (rec.gdn_norm_v16 != null) {
+                        try rec.gdnNormV16(p.stream, s.ys, s.proj, lw.norm.ptr, weights.eps, s.gout, s.gxs, rows);
+                    } else {
+                        const g_set = try p.k.gdnSet(lw.heads);
+                        try gdn_fused.norm(g_set.norm, p.stream, s.ys, s.proj, lw.norm.ptr, s.gout, s.gxs, rows, lw.heads);
+                    }
+                    p.out_slices = try split_lane.out(&p, s.gout, s.gxs, lw);
+                } else {
+                    const ai = weights.attnIndex(layer);
+                    const h = lw.heads;
+                    const pn = h.projN();
+                    const kc = l.seq.kc[ai].ptr;
+                    const vc = l.seq.vc[ai].ptr;
+                    const ikc = l.seq.ikc[ai].ptr;
+                    const pooled = l.seq.pooled[ai].ptr;
+                    const pg = l.seq.pg();
+                    _ = try p.lane(s.mixed, s.xsm, lw.proj, s.proj, s.dummy, rows, 1);
+                    if (l.seq.kv_nvfp4) {
+                        try rec.attnTreePrepKv4(p.stream, s.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, kc, vc, s.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_plan, pg);
+                    } else {
+                        try rec.attnTreePrepBf16(p.stream, s.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, s.inv, s.q, kc, vc, s.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_plan, pg);
+                    }
+                    if (max_end > weights.dense_keys and prefix_blocks > 0) {
+                        try p.tri.qsaScores(s.iq, pooled, s.pos, p.seq.scores, nb, rows, prefix_blocks, pg);
+                    }
+                    try rec.attnTreeQsaBuild(p.stream, s.iq, ikc, lw.ik_scale.ptr, s.inv, p.seq.scores, s.qids, s.qnk, s.qspr, weights.eps, nb, weights.index_idw, weights.index_top, weights.index_ratio, weights.index_heads, weights.index_dim, weights.half, attn_plan, pg);
+                    try thor_pass.attnChunks(&p, s.q, kc, vc, s.pos, s.po, s.pm, s.pl, s.qids, s.qnk, s.qspr, rows, h, chunks, true, pg);
+                    try p.tri.attnMerge(s.po, s.pm, s.pl, s.pos, s.ao, s.qnk, s.qspr, rows, h, true);
+                    try p.tri.attnGate(s.ao, s.proj, s.gated, s.gxs_attn, rows, pn, h.q, weights.head_dim);
+                    p.out_slices = try split_lane.out(&p, s.gated, s.gxs_attn, lw);
+                }
+
+                const zero = p.zero_slices;
+                const sl = zs.slices(zero, s.cap, rows, p.out_slices);
+                p.zero_slices = false;
+                if (!try thor_pass.writebackSlices(&p, sl.stride, rows, sl.count, zero)) {
+                    try p.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, rows, weights.dims, weights.streams, 4, 1, 1, sl.count);
+                }
+                try p.readoutKeep(lw.mlp_hc, 0, rows, .{});
+                try p.moeBlockKeep(lw, .{});
+                try p.moeAdds(layer, .{});
+                p.pending = layer;
+            }
+
+            try p.head(null);
+
+            d.fed0 = base_pos;
+            d.rows = rows;
+            d.open = false;
+            d.best_queued = false;
+            try drawTreeRows(self, d, w, o.sampled[0..rows]);
+
+            l.tree_open = true;
+            l.tree_fed0 = base_pos;
+            l.tree_rows = rows;
+            l.tree_plan = plan;
+            l.tree_ids = ids_buf;
+        }
+
+        /// V24-W3: Commit strictly the accepted root-to-leaf winning path `path[0..kept]` across:
+        ///   1) Layer-1 PLE history & 9-tap tail,
+        ///   2) 30L GDN RecoverSSM journal (or in-place state fallback) + 3-tap conv_state (2 batched launches),
+        ///   3) 10L DSA Attention in-place ascending KV/IKC compaction (1 launch) + QSA pooling.
+        fn keepTreeSolo(self: *Cuda, l: *Lane, path: []const u32) anyerror!void {
+            if (!l.tree_open) return error.CannotRewind;
+            if (!l.tree_plan.validateAcceptedPath(path)) return error.CannotRewind;
+            const gdn_rec = @import("cuda_gdn_recover.zig");
+            const rec = self.engine.batch_k.gdn_recover orelse return error.CannotRewind;
+            const d = if (l.draft) |*x| x else return error.CannotRewind;
+            const e = self.engine;
+            const s = try e.reserve(path.len);
+            const path_plan = gdn_rec.TreePathPlan.fromPath(path);
+
+            // 1. Layer-1 PLE history & 9-tap tail commit.
+            var hist = l.seq.history;
+            for (path) |node| hist = .{ hist[1], @intCast(l.tree_ids[node]) };
+            l.seq.history = hist;
+            try rec.pleTreeShiftTail(self.stream, l.seq.tail.ptr, d.saved.ptr + d.layout.nrow_at, weights.wide, path_plan);
+
+            // 2. 30L GDN winning-path commit + 3-tap conv shift.
+            var shift_batch: gdn_rec.TreeShiftBatch = .{};
+            var commit_batch: gdn_rec.TreeCommitBatch = .{ .log_rows = @intCast(prompt.batch.late_rows) };
+            var li_cnt: usize = 0;
+            for (e.layers[0..e.n_layers], 0..) |*lw, layer| {
+                if (!lw.linear) continue;
+                const lk = d.keep.layers[layer];
+                shift_batch.l[li_cnt] = .{ .conv = l.seq.conv[li_cnt].ptr, .proj = lk.proj };
+                if (d.log != null) {
+                    commit_batch.l[li_cnt] = .{
+                        .proj = lk.proj,
+                        .conv = l.seq.conv[li_cnt].ptr,
+                        .cw = lw.cw.ptr,
+                        .a_log = lw.a_log.ptr,
+                        .dt = lw.dt.ptr,
+                        .log = lk.log,
+                        .ctl = lk.log_ctl,
+                    };
+                }
+                li_cnt += 1;
+            }
+            shift_batch.n_layers = @intCast(li_cnt);
+            commit_batch.n_layers = @intCast(li_cnt);
+
+            if (d.log != null) {
+                // `verifyTreeSolo` was read-only (did NOT flush old pending rows into state), so `treeCommitLog30L`
+                // appends `path.len` rows after `(log_first + pending) % late_rows`, increasing `d.pending` by `path.len`.
+                try rec.treeCommitLog30L(self.stream, commit_batch, path_plan);
+                try rec.treeShift30L(self.stream, shift_batch, path_plan);
+                d.pending += @intCast(path.len);
+                if (d.pending > rec.store_above or d.pending + gdn_rec.tree_max_nodes > prompt.batch.late_rows) {
+                    try self.ops().flushLate(&l.seq, d);
+                }
+            } else {
+                var li: usize = 0;
+                for (e.layers[0..e.n_layers], 0..) |*lw, layer| {
+                    if (!lw.linear) continue;
+                    defer li += 1;
+                    const lk = d.keep.layers[layer];
+                    try rec.treeCommitFront1L(self.stream, lk.proj, l.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb, path_plan);
+                    var rt: gdn_rec.RecoverLanes = .{ .n = 1 };
+                    rt.l[0] = .{ .state = l.seq.state[li].ptr, .log = 0, .ctl = 0, .row0 = 0, .rows = @intCast(path.len) };
+                    try rec.lanesChainFmt(self.stream, s.gq, s.gk, s.gv, s.ggb, s.ys, rt, l.seq.gdn_state_fmt);
+                }
+                try rec.treeShift30L(self.stream, shift_batch, path_plan);
+            }
+
+            // 3. 10L DSA Attention in-place ascending KV/IKC compaction + QSA pooling on `[tree_fed0 .. tree_fed0 + path.len)`.
+            var kv_batch: gdn_rec.TreeKvCompactBatch = .{
+                .pg = l.seq.pg(),
+                .base_pos = @intCast(l.tree_fed0),
+                .nkv = @intCast(l.seq.heads.kv),
+                .kv_nvfp4 = @intFromBool(l.seq.kv_nvfp4),
+            };
+            var ai_cnt: usize = 0;
+            for (e.layers[0..e.n_layers]) |*lw| {
+                if (lw.linear) continue;
+                kv_batch.l[ai_cnt] = .{
+                    .kc = l.seq.kc[ai_cnt].ptr,
+                    .vc = l.seq.vc[ai_cnt].ptr,
+                    .ikc = l.seq.ikc[ai_cnt].ptr,
+                };
+                ai_cnt += 1;
+            }
+            kv_batch.n_layers = @intCast(ai_cnt);
+            try rec.attnTreeCompactKv10L(self.stream, kv_batch, path_plan);
+
+            try s.ready();
+            const pos_h = s.hostPos(4);
+            @memset(pos_h, 0);
+            pos_h[0] = @intCast(l.tree_fed0);
+            try s.upload(s.pos, std.mem.sliceAsBytes(pos_h));
+            try s.uploaded();
+            const tri_ops = self.tri();
+            var ai: usize = 0;
+            for (e.layers[0..e.n_layers]) |*lw| {
+                if (lw.linear) continue;
+                defer ai += 1;
+                try tri_ops.qsaPool(l.seq.ikc[ai].ptr, l.seq.pooled[ai].ptr, s.pos, lw.ik_scale.ptr, s.inv, weights.eps, path.len, l.seq.pg());
+            }
+
+            l.seq.fed = l.tree_fed0 + path.len;
+            d.rows = path.len;
+            l.tree_feat_fed0 = l.tree_fed0;
+            l.tree_feat_rows = l.tree_rows;
+            l.tree_open = false;
+            e.round_graph.clear();
+        }
+
         /// A drafting stream's window in one batched pass; streams without drafts share rounds, each row its own bits.
         fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
             const self = of(ptr);
+            if (windows.len == 1 and lanes.windows.soloTreeWindowEligible(windows.len, windows[0], lanes.windows.v24TreeM16Enabled())) {
+                try verifyTreeSolo(self, windows[0], &out[0]);
+                return;
+            }
             var seqs_stk: [round_streams]*prompt.Seq = undefined;
             var ids_stk: [round_streams]u32 = undefined;
             var at_win_stk: [round_streams]usize = undefined;
@@ -1408,9 +1888,20 @@ pub fn Namespace(comptime Tri: type) type {
             if (plain > 0) try @import("cuda_plain_round.zig").run(self, Tri, windows, out, seqs[0..plain], ids[0..plain], at_window[0..plain]);
         }
 
-        /// Each window keeps its first rows (a chain's prefix): the DeltaNet states replayed over them alone.
+        /// Each window keeps its first rows (a chain's prefix) or a V24-W3 solo tree's accepted root-to-leaf path.
         fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
             const self = of(ptr);
+            if (windows.len == 1 and paths.len == 1) {
+                const l = try self.lane(windows[0].stream);
+                if (l.tree_open) {
+                    try keepTreeSolo(self, l, paths[0]);
+                    return;
+                }
+                if (windows[0].parents != null and l.tree_feat_rows > 0 and l.seq.fed == l.tree_fed0 + paths[0].len) {
+                    if (!l.tree_plan.validateAcceptedPath(paths[0])) return error.CannotRewind;
+                    return;
+                }
+            }
             var seqs: [round_streams]*prompt.Seq = undefined;
             var ds: [round_streams]*mtp.Draft = undefined;
             var keeps: [round_streams]usize = undefined;
@@ -1445,8 +1936,11 @@ pub fn Namespace(comptime Tri: type) type {
                 if (r.lanes != null) return error.TreesNotBuilt;
                 const l = try self.lane(r.stream);
                 const d = if (l.draft) |*x| x else return error.NoDraftHead;
-                // the window's kept rows: rollback is idempotent, so a later keep finds it done
-                if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else {
+                // the window's kept rows: rollback/keepTreeSolo is idempotent, so a later keep finds it done
+                if (l.tree_open) {
+                    const path = r.rows orelse return error.CannotRewind;
+                    try keepTreeSolo(self, l, path);
+                } else if (r.rows) |path| try self.ops().rollback(&l.seq, d, path.len) else {
                     if (d.open) try self.ops().rollback(&l.seq, d, d.rows);
                 }
                 if (r.position != l.seq.fed + 1) return error.PositionMismatch;
@@ -1514,6 +2008,7 @@ pub fn Namespace(comptime Tri: type) type {
         }
 
         test {
+            _ = @import("cuda_gdn_recover.zig");
             _ = @import("cuda_images_test.zig").Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_lanes_restore_test.zig").Cases(Cuda, Cuda.open, snaps.restore, dropLane);
             _ = @import("cuda_lanes_admission_test.zig").Cases(Cuda, Cuda.open, dropLane);
@@ -1876,6 +2371,67 @@ pub fn Namespace(comptime Tri: type) type {
                 defer _ = env.unsetenv(bad[0]);
                 try std.testing.expectError(bad[2], open(std.testing.allocator, std.testing.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = true }));
             }
+        }
+
+        test "V24-W3 TF_THOR_V24_TREE_M16 default-OFF vtable invariance, tree PLE history, and non-prefix feature bounds" {
+            const t = std.testing;
+            const env = @import("sys").env;
+            var self: Cuda = undefined;
+            self.head = null;
+            self.ranks = null;
+
+            const old_tree = if (std.c.getenv(lanes.windows.v24_tree_m16_env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+            defer {
+                if (old_tree) |v| {
+                    _ = env.setenv(lanes.windows.v24_tree_m16_env, v, 1);
+                    t.allocator.free(v);
+                } else _ = env.unsetenv(lanes.windows.v24_tree_m16_env);
+            }
+            _ = env.unsetenv(prefill_many_env);
+            _ = env.unsetenv(v161_prefill_many_env);
+            _ = env.unsetenv(v162_prefill_many_env);
+            _ = env.unsetenv(v163_prefill_many_env);
+            _ = env.unsetenv(lanes.windows.v24_tree_m16_env);
+
+            // Default OFF: exact V23-Final vtable (`lane_taps.features`).
+            const off_b = self.backend();
+            try t.expect(off_b.vtable.features == lane_taps.features);
+
+            // Opt-in ON (without prefill_many): `featuresTreeFn` serves uncompacted tree features.
+            _ = env.setenv(lanes.windows.v24_tree_m16_env, "1", 1);
+            const on_b = self.backend();
+            try t.expect(on_b.vtable.features == featuresTreeFn);
+
+            // Combined ON + prefill_many: `featuresManyFn` serves both tree features and shared HC4.
+            _ = env.setenv(v163_prefill_many_env, "1", 1);
+            defer _ = env.unsetenv(v163_prefill_many_env);
+            const both_b = self.backend();
+            try t.expect(both_b.vtable.features == featuresManyFn);
+
+            // TP=2 ranks remain strictly excluded.
+            self.ranks = @ptrFromInt(0x1000);
+            const rank_b = self.backend();
+            try t.expect(rank_b.vtable.features == lane_taps.features);
+
+            // Tree PLE 3-gram history matches exact root-to-node chain with zero sibling bleed.
+            const parents = [_]i32{ -1, 0, 0, 1, 2, 4 };
+            const ids = [_]u32{ 100, 101, 202, 103, 204, 205 };
+            const base_hist = [2]i64{ 10, 20 };
+            const plan = try lanes.draft_tree.TreePlan16.fromWindowParents(&parents);
+            try t.expectEqual([2]i64{ 10, 20 }, treeNodePleHistory(base_hist, &ids, &plan, 0));
+            try t.expectEqual([2]i64{ 20, 100 }, treeNodePleHistory(base_hist, &ids, &plan, 1));
+            try t.expectEqual([2]i64{ 20, 100 }, treeNodePleHistory(base_hist, &ids, &plan, 2)); // sibling of 1!
+            try t.expectEqual([2]i64{ 100, 101 }, treeNodePleHistory(base_hist, &ids, &plan, 3));
+            try t.expectEqual([2]i64{ 100, 202 }, treeNodePleHistory(base_hist, &ids, &plan, 4)); // zero bleed from 101/103!
+            try t.expectEqual([2]i64{ 202, 204 }, treeNodePleHistory(base_hist, &ids, &plan, 5));
+
+            // Uncompacted feature ring bounds for non-prefix accepted paths (e.g. path [0, 2, 4, 5] -> count=6 <= 16).
+            try t.expect(treeFeaturesInBounds(100, 16, 100, 6));
+            try t.expect(treeFeaturesInBounds(100, 16, 100, 16));
+            try t.expect(!treeFeaturesInBounds(100, 16, 100, 17));
+            try t.expect(!treeFeaturesInBounds(100, 16, 101, 5));
+            try t.expect(!treeFeaturesInBounds(100, 0, 100, 1));
+            try t.expect(!treeFeaturesInBounds(100, 16, 100, 0));
         }
     };
 }

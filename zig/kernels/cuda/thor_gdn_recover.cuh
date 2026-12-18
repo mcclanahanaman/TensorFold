@@ -3647,3 +3647,1322 @@ extern "C" __global__ void __launch_bounds__(128, 10)
         inplace_chain_body_qw_v164<SF_BF16>(smem, qn, kn, v, gb, l.state, l.row0, l.rows, ys);
     }
 }
+
+// ---- V24-W3: Solo M <= 16 Branching Tree (30L GDN TREEWY32/DFS + L1 PLE Tree Conv + 10L DSA Tree Prep/QSA/Compact) ----
+// Strictly 0 B STACK & 0 B LOCAL spills, 100% bit-exact Plain === Tree === Spec across F32/F16/BF16 GDN & NVFP4/BF16 KV.
+
+namespace thor_gdn_tree {
+
+using namespace thor_gdn_rec;
+
+constexpr int TREE_MAX_NODES = 16;
+constexpr int TREE_MAX_GDN_LAYERS = 36;
+constexpr int TREE_MAX_ATTN_LAYERS = 12;
+constexpr int TREE_DFS_SLOTS = 3;
+
+// Bit-packed register-only plan structs (ZERO dynamic struct indexing -> strictly 0 B STACK & 0 B LOCAL spills!).
+struct alignas(16) TreeConvPlan {
+    uint64_t r01, r23, r45, r67;  // rows 0..7: 2 rows per u64 (lo32=even row, hi32=odd row; 4 x int8_t taps/row)
+    uint64_t r89, rab, rcd, ref;  // rows 8..15
+    int32_t rows;
+    int32_t _pad[3];
+};
+
+struct alignas(16) TreeDfsPlan {
+    uint64_t node_lo;      // bytes 0..7 = dfs_node[0..7]
+    uint64_t node_hi;      // bytes 8..15 = dfs_node[8..15]
+    uint32_t load_packed;  // 2 bits/step: 0 => -1 (none), 1..3 => slot 0..2
+    uint32_t save_packed;  // 2 bits/step: 0 => -1 (none), 1..3 => slot 0..2
+    int32_t rows;
+    int32_t _pad;
+};
+
+struct alignas(16) TreePathPlan {
+    uint64_t path_lo;  // bytes 0..7 = path[0..7]
+    uint64_t path_hi;  // bytes 8..15 = path[8..15]
+    int32_t kept;
+    int32_t _pad[3];
+};
+
+struct alignas(8) TreeCommitLayer {
+    const __nv_bfloat16* proj;
+    const __nv_bfloat16* conv;
+    const __nv_bfloat16* cw;
+    const float* a_log;
+    const float* dt;
+    float* log;
+    const unsigned* ctl;
+};
+
+struct alignas(16) TreeCommitBatch {
+    TreeCommitLayer l[TREE_MAX_GDN_LAYERS];
+    int32_t n_layers;
+    int32_t log_rows;
+    int32_t _pad[2];
+};
+
+struct alignas(16) TreeShiftLayer {
+    __nv_bfloat16* conv;
+    const __nv_bfloat16* proj;
+};
+
+struct alignas(16) TreeShiftBatch {
+    TreeShiftLayer l[TREE_MAX_GDN_LAYERS];
+    int32_t n_layers;
+    int32_t _pad[3];
+};
+
+struct alignas(16) TreeAttnPlan {
+    uint8_t depths[TREE_MAX_NODES];
+    uint16_t ancestor_mask[TREE_MAX_NODES];
+    uint8_t anc_path[TREE_MAX_NODES][TREE_MAX_NODES];
+    int32_t base_pos;
+    int32_t rows;
+    int32_t _pad[2];
+};
+
+struct alignas(16) TreeKvLayer {
+    unsigned char* kc;
+    unsigned char* vc;
+    __nv_bfloat16* ikc;
+    uint64_t _pad;
+};
+
+struct alignas(16) TreeKvCompactBatch {
+    TreeKvLayer l[TREE_MAX_ATTN_LAYERS];
+    thor_kv4::Pg pg;
+    int32_t n_layers;
+    int32_t base_pos;
+    int32_t nkv;
+    int32_t kv_nvfp4;
+    int32_t _pad[2];
+};
+
+static_assert(sizeof(TreeConvPlan) == 80, "TreeConvPlan ABI");
+static_assert(sizeof(TreeDfsPlan) == 32, "TreeDfsPlan ABI");
+static_assert(sizeof(TreePathPlan) == 32, "TreePathPlan ABI");
+static_assert(sizeof(TreeCommitLayer) == 56, "TreeCommitLayer ABI");
+static_assert(sizeof(TreeCommitBatch) == 2032, "TreeCommitBatch ABI");
+static_assert(sizeof(TreeShiftLayer) == 16, "TreeShiftLayer ABI");
+static_assert(sizeof(TreeShiftBatch) == 592, "TreeShiftBatch ABI");
+static_assert(sizeof(TreeAttnPlan) == 320, "TreeAttnPlan ABI");
+static_assert(sizeof(TreeKvLayer) == 32, "TreeKvLayer ABI");
+static_assert(sizeof(TreeKvCompactBatch) == 432, "TreeKvCompactBatch ABI");
+
+__device__ __forceinline__ uint32_t conv_row_word(const TreeConvPlan& p, int r) {
+    const uint64_t q0 = (r < 4) ? ((r < 2) ? p.r01 : p.r23) : ((r < 6) ? p.r45 : p.r67);
+    const uint64_t q1 = (r < 12) ? ((r < 10) ? p.r89 : p.rab) : ((r < 14) ? p.rcd : p.ref);
+    const uint64_t q = (r < 8) ? q0 : q1;
+    return static_cast<uint32_t>((r & 1) ? (q >> 32) : q);
+}
+
+__device__ __forceinline__ int conv_tap_src(uint32_t row_word, int tap) {
+    return static_cast<int>(static_cast<int8_t>((row_word >> (tap << 3)) & 0xFFu));
+}
+
+__device__ __forceinline__ int path_at(const TreePathPlan& p, int i) {
+    const uint64_t w = (i < 8) ? p.path_lo : p.path_hi;
+    return static_cast<int>((w >> ((i & 7) << 3)) & 0xFFull);
+}
+
+__device__ __forceinline__ int dfs_node_at(const TreeDfsPlan& p, int st) {
+    const uint64_t w = (st < 8) ? p.node_lo : p.node_hi;
+    return static_cast<int>((w >> ((st & 7) << 3)) & 0xFFull);
+}
+
+__device__ __forceinline__ int dfs_load_at(const TreeDfsPlan& p, int st) {
+    return static_cast<int>((p.load_packed >> (st << 1)) & 3u) - 1;
+}
+
+__device__ __forceinline__ int dfs_save_at(const TreeDfsPlan& p, int st) {
+    return static_cast<int>((p.save_packed >> (st << 1)) & 3u) - 1;
+}
+
+__device__ __forceinline__ float tree_conv_act_rn(
+    const __nv_bfloat16* __restrict__ P,
+    const __nv_bfloat16* __restrict__ cs,
+    const __nv_bfloat16* __restrict__ cw,
+    uint32_t row_word,
+    int c
+) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int tap = 0; tap < TAPS; ++tap) {
+        const int src = conv_tap_src(row_word, tap);
+        const float x = (src < 0)
+                            ? __bfloat162float(cs[(TAPS - 1 + src) * C_DIM + c])
+                            : __bfloat162float(P[static_cast<size_t>(src) * PW_DIM + c]);
+        acc = __fadd_rn(acc, __fmul_rn(__bfloat162float(cw[c * TAPS + tap]), x));
+    }
+    return bf_rn(__fdiv_rn(acc, __fadd_rn(1.0f, expf(-acc))));
+}
+
+// Winning-path compact chain conv1d (exact bit-match to conv_act_rn on [cs[0..2], P[path[0]], ..., P[path[i]]]).
+__device__ __forceinline__ float path_conv_act_rn(
+    const __nv_bfloat16* __restrict__ P,
+    const __nv_bfloat16* __restrict__ cs,
+    const __nv_bfloat16* __restrict__ cw,
+    const TreePathPlan& path,
+    int i,
+    int c
+) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int tap = 0; tap < TAPS; ++tap) {
+        const int at = i + tap;
+        const float x = (at < TAPS - 1)
+                            ? __bfloat162float(cs[at * C_DIM + c])
+                            : __bfloat162float(P[static_cast<size_t>(path_at(path, at - (TAPS - 1))) * PW_DIM + c]);
+        acc = __fadd_rn(acc, __fmul_rn(__bfloat162float(cw[c * TAPS + tap]), x));
+    }
+    return bf_rn(__fdiv_rn(acc, __fadd_rn(1.0f, expf(-acc))));
+}
+
+// Heavy-Child-Last DFS GDN tree verify for compact FP16/BF16 states (12 KiB 0-BC SMEM, 0 B spills, 0 ULP vs Plain).
+template <StateFmt FMT>
+__device__ __forceinline__ void tree_verify_body_qw(
+    const float* __restrict__ qn,
+    const float* __restrict__ kn,
+    const float* __restrict__ v,
+    const float* __restrict__ gb,
+    const float* __restrict__ log,
+    const unsigned* __restrict__ ctl,
+    int log_rows,
+    const void* __restrict__ state,
+    const TreeDfsPlan& plan,
+    float* __restrict__ ys_out
+) {
+    if (plan.rows <= 0) return;
+    __shared__ uint32_t ckpt[TREE_DFS_SLOTS][8][128];
+
+    const int hv = static_cast<int>(blockIdx.x);
+    const int hk = hv / (NV / NK);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int qwarp = tid >> 3;
+    const int qlane = tid & 7;
+    const int row = static_cast<int>(blockIdx.y) * 16 + qwarp;
+
+    const size_t row_u4_off = (static_cast<size_t>(hv) * DV + static_cast<size_t>(row)) * (DK / 8);
+    const uint4* const state_u4 = reinterpret_cast<const uint4*>(state) + row_u4_off;
+
+    float s[16];
+    {
+        const uint4 raw0 = load_u4_cs(state_u4 + qlane);
+        const uint4 raw1 = load_u4_cs(state_u4 + 8 + qlane);
+        unpack_u4_to_f8<FMT>(raw0, &s[0]);
+        unpack_u4_to_f8<FMT>(raw1, &s[8]);
+    }
+
+    // Phase 1: Replay pending RecoverSSM journal rows (read-only on state & log).
+    if (log != nullptr && ctl != nullptr) {
+        const unsigned cword = __shfl_sync(0xffffffffu, __ldg(ctl), 0);
+        const unsigned first = cword & 0xffffu;
+        const unsigned np = cword >> 16;
+        if (np > 0u) {
+            const float* const vl = log + static_cast<size_t>(log_rows) * NK * DK;
+            const float* const gl = vl + static_cast<size_t>(log_rows) * NV * DV;
+            const unsigned u_log_rows = static_cast<unsigned>(log_rows);
+            unsigned lr = (first < u_log_rows) ? first : (first % u_log_rows);
+            for (unsigned p = 0u; p < np; ++p) {
+                const float2 gb2 = __ldg(reinterpret_cast<const float2*>(gl + (static_cast<size_t>(lr) * NV + hv) * 2));
+                const float v_val = __ldg(vl + static_cast<size_t>(lr) * NV * DV + hv * DV + row);
+                const float4* const k4_row =
+                    reinterpret_cast<const float4*>(log + (static_cast<size_t>(lr) * NK + hk) * DK);
+                gdn_step_qw(s, k4_row, qlane, v_val, gb2.x, gb2.y);
+                const uint4 raw0 = pack_f8_to_u4<FMT>(&s[0]);
+                const uint4 raw1 = pack_f8_to_u4<FMT>(&s[8]);
+                unpack_u4_to_f8<FMT>(raw0, &s[0]);
+                unpack_u4_to_f8<FMT>(raw1, &s[8]);
+                ++lr;
+                if (lr == u_log_rows) lr = 0u;
+            }
+        }
+    }
+
+    // Phase 2: Exact Heavy-Child-Last DFS tree walk with exact inter-step FMT quantization.
+    for (int st = 0; st < plan.rows; ++st) {
+        const int ld = dfs_load_at(plan, st);
+        if (ld >= 0) {
+            uint4 raw0, raw1;
+            raw0.x = ckpt[ld][0][tid];
+            raw0.y = ckpt[ld][1][tid];
+            raw0.z = ckpt[ld][2][tid];
+            raw0.w = ckpt[ld][3][tid];
+            raw1.x = ckpt[ld][4][tid];
+            raw1.y = ckpt[ld][5][tid];
+            raw1.z = ckpt[ld][6][tid];
+            raw1.w = ckpt[ld][7][tid];
+            unpack_u4_to_f8<FMT>(raw0, &s[0]);
+            unpack_u4_to_f8<FMT>(raw1, &s[8]);
+        }
+
+        const int r = dfs_node_at(plan, st);
+        const float2 gb2 = __ldg(reinterpret_cast<const float2*>(gb + (static_cast<size_t>(r) * NV + hv) * 2));
+        const float v_val = __ldg(v + static_cast<size_t>(r) * NV * DV + hv * DV + row);
+        const float4* const k4_row = reinterpret_cast<const float4*>(kn + (static_cast<size_t>(r) * NK + hk) * DK);
+        gdn_step_qw(s, k4_row, qlane, v_val, gb2.x, gb2.y);
+
+        const float4* const q4_row = reinterpret_cast<const float4*>(qn + (static_cast<size_t>(r) * NK + hk) * DK);
+        const float o = gdn_readout_qw(s, q4_row, qlane);
+        if (qlane == 0) {
+            ys_out[(static_cast<size_t>(r) * NV + hv) * DV + row] = o;
+        }
+
+        const int sv = dfs_save_at(plan, st);
+        const bool next_continues = (st + 1 < plan.rows) && (dfs_load_at(plan, st + 1) < 0);
+        if (sv >= 0 || next_continues) {
+            const uint4 raw0 = pack_f8_to_u4<FMT>(&s[0]);
+            const uint4 raw1 = pack_f8_to_u4<FMT>(&s[8]);
+            if (sv >= 0) {
+                ckpt[sv][0][tid] = raw0.x;
+                ckpt[sv][1][tid] = raw0.y;
+                ckpt[sv][2][tid] = raw0.z;
+                ckpt[sv][3][tid] = raw0.w;
+                ckpt[sv][4][tid] = raw1.x;
+                ckpt[sv][5][tid] = raw1.y;
+                ckpt[sv][6][tid] = raw1.z;
+                ckpt[sv][7][tid] = raw1.w;
+            }
+            if (next_continues) {
+                unpack_u4_to_f8<FMT>(raw0, &s[0]);
+                unpack_u4_to_f8<FMT>(raw1, &s[8]);
+            }
+        }
+    }
+}
+
+// Heavy-Child-Last DFS GDN tree verify for FP32 state (24 KiB 0-BC SMEM, 0 B spills, 0 ULP vs Plain).
+__device__ __forceinline__ void tree_verify_body_f32(
+    const float* __restrict__ qn,
+    const float* __restrict__ kn,
+    const float* __restrict__ v,
+    const float* __restrict__ gb,
+    const float* __restrict__ log,
+    const unsigned* __restrict__ ctl,
+    int log_rows,
+    const void* __restrict__ state,
+    const TreeDfsPlan& plan,
+    float* __restrict__ ys_out
+) {
+    if (plan.rows <= 0) return;
+    __shared__ float ckpt[TREE_DFS_SLOTS][16][128];
+
+    const int hv = static_cast<int>(blockIdx.x);
+    const int hk = hv / (NV / NK);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = static_cast<int>(blockIdx.y) * 16 + warp * 4;
+    const size_t sbase = static_cast<size_t>(hv) * DV * DK;
+
+    float s[4][4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        load_state4<SF_F32>(state, sbase + static_cast<size_t>(row0 + j) * DK + lane * 4, s[j]);
+    }
+
+    // Phase 1: Replay pending RecoverSSM journal rows (read-only).
+    if (log != nullptr && ctl != nullptr) {
+        const unsigned cword = __shfl_sync(0xffffffffu, __ldg(ctl), 0);
+        const unsigned first = cword & 0xffffu;
+        const unsigned np = cword >> 16;
+        if (np > 0u) {
+            const float* const vl = log + static_cast<size_t>(log_rows) * NK * DK;
+            const float* const gl = vl + static_cast<size_t>(log_rows) * NV * DV;
+            const unsigned u_log_rows = static_cast<unsigned>(log_rows);
+            unsigned lr = (first < u_log_rows) ? first : (first % u_log_rows);
+            for (unsigned p = 0u; p < np; ++p) {
+                const size_t lrs = static_cast<size_t>(lr);
+                const float4 k4 = *reinterpret_cast<const float4*>(log + (lrs * NK + hk) * DK + lane * 4);
+                const float4 v4 = *reinterpret_cast<const float4*>(vl + lrs * NV * DV + hv * DV + row0);
+                const float2 gb2 = *reinterpret_cast<const float2*>(gl + (lrs * NV + hv) * 2);
+                const float kk[4] = {k4.x, k4.y, k4.z, k4.w};
+                const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+                gdn_step_rn(s, kk, vv, gb2.x, gb2.y);
+                ++lr;
+                if (lr == u_log_rows) lr = 0u;
+            }
+        }
+    }
+
+    // Phase 2: Exact Heavy-Child-Last DFS tree walk (0 ULP vs sequential gdn_step_rn).
+    for (int st = 0; st < plan.rows; ++st) {
+        const int ld = dfs_load_at(plan, st);
+        if (ld >= 0) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    s[j][i] = ckpt[ld][j * 4 + i][tid];
+                }
+            }
+        }
+        const int r = dfs_node_at(plan, st);
+        const size_t rs = static_cast<size_t>(r);
+        const float4 k4 = *reinterpret_cast<const float4*>(kn + (rs * NK + hk) * DK + lane * 4);
+        const float4 v4 = *reinterpret_cast<const float4*>(v + rs * NV * DV + hv * DV + row0);
+        const float2 gb2 = *reinterpret_cast<const float2*>(gb + (rs * NV + hv) * 2);
+        const float4 q4 = *reinterpret_cast<const float4*>(qn + (rs * NK + hk) * DK + lane * 4);
+        const float kk[4] = {k4.x, k4.y, k4.z, k4.w};
+        const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+        const float qq[4] = {q4.x, q4.y, q4.z, q4.w};
+
+        gdn_step_rn(s, kk, vv, gb2.x, gb2.y);
+        float o4[4];
+        gdn_readout_rn(s, qq, o4);
+        if (lane == 0) {
+            *reinterpret_cast<float4*>(ys_out + (rs * NV + hv) * DV + row0) =
+                make_float4(o4[0], o4[1], o4[2], o4[3]);
+        }
+
+        const int sv = dfs_save_at(plan, st);
+        if (sv >= 0) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    ckpt[sv][j * 4 + i][tid] = s[j][i];
+                }
+            }
+        }
+    }
+}
+
+// ---- 10L DSA Attention Tree Prep (NVFP4 & BF16, contiguous & paged) ----
+
+template <bool PAGED>
+__device__ __forceinline__ void attn_tree_prep_kv4_body(
+    const __nv_bfloat16* __restrict__ P,
+    const float* __restrict__ QW,
+    const float* __restrict__ KW,
+    const float* __restrict__ IW,
+    const float* __restrict__ INV,
+    __nv_bfloat16* __restrict__ Q,
+    unsigned char* __restrict__ KC,
+    unsigned char* __restrict__ VC,
+    __nv_bfloat16* __restrict__ IQ,
+    __nv_bfloat16* __restrict__ IKC,
+    float eps,
+    int PW,
+    int NQ,
+    int NKV,
+    int NI,
+    int IHD,
+    int HALF,
+    const TreeAttnPlan& plan,
+    const thor_kv4::Pg& pg
+) {
+    using namespace thor_kv4;
+    __shared__ float xs[4][256];
+    __shared__ float rc[4][32];
+    __shared__ float rs[4][32];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 4 + warp;
+    if (r >= plan.rows) return;
+    const int head = blockIdx.y;
+    const int rope_pos = plan.base_pos + static_cast<int>(plan.depths[r]);
+    const int store_pos = plan.base_pos + r;
+    const long long row = static_cast<long long>(r) * PW;
+
+    if (head >= NQ + NKV + NI) {
+        const long long at = PAGED ? page_row_bf16(pg, store_pos, pg.ptok, IHD) : static_cast<long long>(store_pos) * IHD;
+        const int d0 = lane * 8;
+        if (d0 < IHD) {
+            const uint4 v = *reinterpret_cast<const uint4*>(P + row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d0);
+            st_cs_v4(IKC + at + d0, v);
+        }
+        return;
+    }
+
+    const bool index = head >= NQ + NKV;
+    const int width = index ? IHD : HD;
+    const int d0 = lane * 8;
+    const bool live = d0 < width;
+    const long long src = row + (head < NQ ? head * 2 * HD
+                                           : (head < NQ + NKV ? NQ * 2 * HD + (head - NQ) * HD
+                                                              : NQ * 2 * HD + 2 * NKV * HD + (head - NQ - NKV) * IHD));
+    const float* w = head < NQ ? QW : (head < NQ + NKV ? KW : IW);
+    const bool fast_rope = (HALF == 32 && width >= 64);
+    float x[8], ss[8];
+    if (live) {
+        const uint4 v = *reinterpret_cast<const uint4*>(P + src + d0);
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = __uint_as_float(words[j] << 16);
+            const float b = __uint_as_float(words[j] & 0xFFFF0000u);
+            x[2 * j] = a;
+            x[2 * j + 1] = b;
+            ss[2 * j] = __fmul_rn(a, a);
+            ss[2 * j + 1] = __fmul_rn(b, b);
+            if (!fast_rope) {
+                xs[warp][d0 + 2 * j] = a;
+                xs[warp][d0 + 2 * j + 1] = b;
+            }
+        }
+    } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) { x[e] = 0.0f; ss[e] = 0.0f; }
+    }
+    const float rinv = inv_rms(slice_sum_vec8(ss), width, eps);
+    if (HALF <= 32) {
+        if (lane < HALF) {
+            const double ang = static_cast<double>(__fmul_rn(static_cast<float>(rope_pos), __ldg(INV + lane)));
+            const double q = rint(ang * 0.15915494309189533577);
+            const float rem = static_cast<float>(fma(-q, 6.2831853071795864769, ang));
+            float sv, cv;
+            __sincosf(rem, &sv, &cv);
+            rc[warp][lane] = cv;
+            rs[warp][lane] = sv;
+        }
+    }
+    __syncwarp();
+    if (!live) return;
+
+    const float4 w0 = __ldg(reinterpret_cast<const float4*>(w + d0));
+    const float4 w1 = __ldg(reinterpret_cast<const float4*>(w + d0 + 4));
+    const float wd[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    float out_f[8];
+    if (HALF == 32 && width >= 64) {
+        float xn_v[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) xn_v[e] = tf_glue::rbf(__fmul_rn(__fmul_rn(x[e], rinv), wd[e]));
+        if (lane < 8) {
+            const int base_i = (lane & 3) * 8;
+            const bool lo_half = lane < 4;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const float xpn = __shfl_xor_sync(0x000000ffu, xn_v[e], 4);
+                const float cv = rc[warp][base_i + e];
+                const float sv = rs[warp][base_i + e];
+                out_f[e] = lo_half ? __fsub_rn(__fmul_rn(xn_v[e], cv), __fmul_rn(xpn, sv))
+                                   : __fadd_rn(__fmul_rn(xpn, sv), __fmul_rn(xn_v[e], cv));
+            }
+        } else {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) out_f[e] = xn_v[e];
+        }
+    } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const int d = d0 + e;
+            const float xn = tf_glue::rbf(__fmul_rn(__fmul_rn(x[e], rinv), wd[e]));
+            if (d < 2 * HALF) {
+                const int p = partner(d, HALF);
+                const float xpn = tf_glue::rbf(__fmul_rn(__fmul_rn(xs[warp][p], rinv), __ldg(w + p)));
+                const int idx = d < HALF ? d : d - HALF;
+                const float cv = HALF <= 32 ? rc[warp][idx] : 0.0f;
+                const float sv = HALF <= 32 ? rs[warp][idx] : 0.0f;
+                out_f[e] = HALF <= 32
+                               ? (d < HALF ? __fsub_rn(__fmul_rn(xn, cv), __fmul_rn(xpn, sv))
+                                           : __fadd_rn(__fmul_rn(xpn, sv), __fmul_rn(xn, cv)))
+                               : rope(xn, xpn, d, HALF, rope_pos, INV);
+            } else {
+                out_f[e] = xn;
+            }
+        }
+    }
+
+    if (head < NQ) {
+        const uint4 p = make_uint4(pack_bf2(out_f[0], out_f[1]), pack_bf2(out_f[2], out_f[3]),
+                                   pack_bf2(out_f[4], out_f[5]), pack_bf2(out_f[6], out_f[7]));
+        st_cs_v4(Q + (static_cast<long long>(r) * NQ + head) * HD + d0, p);
+    } else if (!index) {
+        const int hk = head - NQ;
+        const long long off = PAGED ? page_byte_kv4(pg, store_pos, NKV) + static_cast<long long>(hk) * KV4_B
+                                    : (static_cast<long long>(store_pos) * NKV + hk) * KV4_B;
+        uint32_t qw_k, qw_v;
+        uint8_t sf8_k, sf8_v;
+        quant_store_warp_ret(KC + off, out_f, lane, qw_k, sf8_k);
+        const uint4 vv = *reinterpret_cast<const uint4*>(P + row + NQ * 2 * HD + NKV * HD + hk * HD + d0);
+        const uint32_t vw[4] = {vv.x, vv.y, vv.z, vv.w};
+        float vf[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            vf[2 * j] = __uint_as_float(vw[j] << 16);
+            vf[2 * j + 1] = __uint_as_float(vw[j] & 0xFFFF0000u);
+        }
+        quant_store_warp_ret(VC + off, vf, lane, qw_v, sf8_v);
+    } else {
+        const uint4 p = make_uint4(pack_bf2(out_f[0], out_f[1]), pack_bf2(out_f[2], out_f[3]),
+                                   pack_bf2(out_f[4], out_f[5]), pack_bf2(out_f[6], out_f[7]));
+        st_cs_v4(IQ + (static_cast<long long>(r) * NI + (head - NQ - NKV)) * IHD + d0, p);
+    }
+}
+
+template <bool PAGED>
+__device__ __forceinline__ void attn_tree_prep_bf16_body(
+    const __nv_bfloat16* __restrict__ P,
+    const float* __restrict__ QW,
+    const float* __restrict__ KW,
+    const float* __restrict__ IW,
+    const float* __restrict__ INV,
+    __nv_bfloat16* __restrict__ Q,
+    __nv_bfloat16* __restrict__ KC,
+    __nv_bfloat16* __restrict__ VC,
+    __nv_bfloat16* __restrict__ IQ,
+    __nv_bfloat16* __restrict__ IKC,
+    float eps,
+    int PW,
+    int NQ,
+    int NKV,
+    int NI,
+    int IHD,
+    int HALF,
+    const TreeAttnPlan& plan,
+    const thor_kv4::Pg& pg
+) {
+    using namespace thor_kv4;
+    __shared__ float scratch[32];
+    __shared__ float xs[256];
+    const int r = blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    if (r >= plan.rows) return;
+    const int rope_pos = plan.base_pos + static_cast<int>(plan.depths[r]);
+    const int store_pos = plan.base_pos + r;
+    const long long row = static_cast<long long>(r) * PW;
+
+    if (head >= NQ + NKV + NI) {
+        if (d < IHD) {
+            const long long at = PAGED ? page_row_bf16(pg, store_pos, pg.ptok, IHD) : static_cast<long long>(store_pos) * IHD;
+            IKC[at + d] = P[row + NQ * 2 * HD + 2 * NKV * HD + NI * IHD + d];
+        }
+        return;
+    }
+    const bool index = head >= NQ + NKV;
+    const int width = index ? IHD : HD;
+    const long long src = row + (head < NQ ? head * 2 * HD
+                                           : (head < NQ + NKV ? NQ * 2 * HD + (head - NQ) * HD
+                                                              : NQ * 2 * HD + 2 * NKV * HD + (head - NQ - NKV) * IHD));
+    const float* w = head < NQ ? QW : (head < NQ + NKV ? KW : IW);
+    const float x = d < width ? tf_glue::bf(P[src + d]) : 0.0f;
+    if (d < width) xs[d] = x;
+    const float rinv = inv_rms(tf_common::block_sum_serial(__fmul_rn(x, x), scratch), width, eps);
+    if (d >= width) return;
+    const int p = partner(d, HALF);
+    const float xn = tf_glue::rbf(__fmul_rn(__fmul_rn(x, rinv), w[d]));
+    const float xpn = tf_glue::rbf(__fmul_rn(__fmul_rn(xs[p], rinv), w[p]));
+    float out_v = xn;
+    if (d < 2 * HALF) {
+        const int i = d < HALF ? d : d - HALF;
+        float sv, cv;
+        sincosf(__fmul_rn(static_cast<float>(rope_pos), INV[i]), &sv, &cv);
+        out_v = d < HALF ? __fsub_rn(__fmul_rn(xn, cv), __fmul_rn(xpn, sv))
+                         : __fadd_rn(__fmul_rn(xpn, sv), __fmul_rn(xn, cv));
+    }
+    const __nv_bfloat16 out_bf = __float2bfloat16_rn(out_v);
+    if (head < NQ) {
+        Q[(static_cast<long long>(r) * NQ + head) * HD + d] = out_bf;
+    } else if (!index) {
+        const int hk = head - NQ;
+        const long long at = PAGED ? page_row_bf16(pg, store_pos, pg.ptok, static_cast<long long>(NKV) * HD) + hk * HD
+                                   : (static_cast<long long>(store_pos) * NKV + hk) * HD;
+        KC[at + d] = out_bf;
+        VC[at + d] = P[row + NQ * 2 * HD + NKV * HD + hk * HD + d];
+    } else {
+        IQ[(static_cast<long long>(r) * NI + (head - NQ - NKV)) * IHD + d] = out_bf;
+    }
+}
+
+// ---- 10L DSA Tree QSA Builder (Exact Dense + Sparse QSA with On-The-Fly Boundary Block Pool/Score + Remap) ----
+
+__device__ __forceinline__ uint32_t tree_qsa_key(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+}
+
+__device__ __forceinline__ int tree_block_scan(int v, int* warp_sums, int* total) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    for (int o = 1; o < 32; o <<= 1) {
+        const int n = __shfl_up_sync(0xffffffffu, v, o);
+        if (lane >= o) v += n;
+    }
+    if (lane == 31) warp_sums[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        int w = lane < warps ? warp_sums[lane] : 0;
+        for (int o = 1; o < 32; o <<= 1) {
+            const int n = __shfl_up_sync(0xffffffffu, w, o);
+            if (lane >= o) w += n;
+        }
+        if (lane < warps) warp_sums[lane] = w;
+    }
+    __syncthreads();
+    if (warp > 0) v += warp_sums[warp - 1];
+    *total = warp_sums[warps - 1];
+    __syncthreads();
+    return v;
+}
+
+__device__ __forceinline__ void tree_qsa_bin_cut(const int* hist, int need, uint32_t cut, int shift,
+                                                 uint32_t* cut_s, int* need_s) {
+    const int lane = threadIdx.x & 31;
+    int c[8], local = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        c[j] = hist[lane * 8 + j];
+        local += c[j];
+    }
+    int above = local;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_down_sync(0xffffffffu, above, o);
+        if (lane + o < 32) above += v;
+    }
+    above -= local;
+    int best = -1, rest = 0, s = above;
+#pragma unroll
+    for (int j = 7; j >= 0; --j) {
+        const int d = lane * 8 + j;
+        if (best < 0 && d >= 1 && s + c[j] >= need) {
+            best = d;
+            rest = need - s;
+        }
+        s += c[j];
+    }
+    const int top_d = __reduce_max_sync(0xffffffffu, best);
+    const int got = top_d >= 0 ? top_d : 0;
+    const int rem = top_d >= 0 ? __shfl_sync(0xffffffffu, rest, top_d / 8)
+                               : need - __shfl_sync(0xffffffffu, above + local, 0) + hist[0];
+    if (lane == 0) {
+        *cut_s = cut | (static_cast<uint32_t>(got) << shift);
+        *need_s = rem;
+    }
+}
+
+template <bool PAGED>
+__device__ __forceinline__ void attn_tree_qsa_build_body(
+    const __nv_bfloat16* __restrict__ IQ,
+    const __nv_bfloat16* __restrict__ IKC,
+    const float* __restrict__ IK_W,
+    const float* __restrict__ INV,
+    float* __restrict__ SC,
+    int* __restrict__ IDS,
+    int* __restrict__ NKR,
+    int* __restrict__ SPR,
+    float eps,
+    int nb,
+    int idw,
+    int top,
+    int ratio,
+    int hi,
+    int di,
+    int half,
+    const TreeAttnPlan& plan,
+    const thor_kv4::Pg& pg
+) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= plan.rows) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int base_pos = plan.base_pos;
+    const int depth = static_cast<int>(plan.depths[r]);
+    const int end = base_pos + depth + 1;
+    const int complete = end / ratio;
+    int* const out = IDS + static_cast<long long>(r) * idw;
+
+    auto phys = [&](int logical_k) -> int {
+        return (logical_k < base_pos) ? logical_k : (base_pos + static_cast<int>(plan.anc_path[r][logical_k - base_pos]));
+    };
+
+    if (complete <= top) {
+        for (int k = tid; k < end; k += static_cast<int>(blockDim.x)) {
+            out[k] = phys(k);
+        }
+        if (tid == 0) {
+            NKR[r] = end;
+            SPR[r] = 1;
+        }
+        return;
+    }
+
+    __shared__ float pool_xs[128];
+    __shared__ float pool_scratch[32];
+    __shared__ __nv_bfloat16 bpool[128];
+    __shared__ int hist[256];
+    __shared__ int warp_sums[32];
+    __shared__ uint32_t cut_s;
+    __shared__ int need_s;
+
+    const int b_start = base_pos / ratio;
+    const float scale = __fsqrt_rn(static_cast<float>(di));
+    for (int b = b_start; b < complete; ++b) {
+        float x = 0.0f;
+        if (tid < di) {
+            const int pk0 = phys(ratio * b);
+            const long long at0 = PAGED ? thor_kv4::page_row_bf16(pg, pk0, pg.ptok, di) : static_cast<long long>(pk0) * di;
+            float acc = tf_glue::bf(IKC[at0 + tid]);
+            for (int k = 1; k < ratio; ++k) {
+                const int pk = phys(ratio * b + k);
+                const long long atk = PAGED ? thor_kv4::page_row_bf16(pg, pk, pg.ptok, di) : static_cast<long long>(pk) * di;
+                acc = __fadd_rn(acc, tf_glue::bf(IKC[atk + tid]));
+            }
+            x = tf_glue::rbf(__fdiv_rn(acc, static_cast<float>(ratio)));
+            pool_xs[tid] = x;
+        }
+        if (tid < 128) {
+            float sq = __fmul_rn(x, x);
+            sq = tf_common::warp_sum(sq);
+            if ((tid & 31) == 0) pool_scratch[tid >> 5] = sq;
+        }
+        __syncthreads();
+        if (tid < di) {
+            float tot = __fadd_rn(__fadd_rn(__fadd_rn(pool_scratch[0], pool_scratch[1]), pool_scratch[2]), pool_scratch[3]);
+            const float rinv = thor_kv4::inv_rms(tot, di, eps);
+            const int p = thor_kv4::partner(tid, half);
+            const float xn = tf_glue::rbf(__fmul_rn(__fmul_rn(x, rinv), IK_W[tid]));
+            const float xpn = tf_glue::rbf(__fmul_rn(__fmul_rn(pool_xs[p], rinv), IK_W[p]));
+            float rv = xn;
+            if (tid < 2 * half) {
+                const int i = tid < half ? tid : tid - half;
+                float sv, cv;
+                sincosf(__fmul_rn(static_cast<float>(ratio * b), INV[i]), &sv, &cv);
+                rv = tid < half ? __fsub_rn(__fmul_rn(xn, cv), __fmul_rn(xpn, sv))
+                                : __fadd_rn(__fmul_rn(xpn, sv), __fmul_rn(xn, cv));
+            }
+            bpool[tid] = __float2bfloat16_rn(rv);
+        }
+        __syncthreads();
+        if (tid < 32) {
+            float total = 0.0f;
+            for (int h = 0; h < hi; ++h) {
+                const __nv_bfloat16* qrow = IQ + (static_cast<long long>(r) * hi + h) * di;
+                float part = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    part = __fmaf_rn(tf_glue::bf(bpool[4 * tid + e]), tf_glue::bf(qrow[4 * tid + e]), part);
+                }
+                total = __fadd_rn(total, fmaxf(tf_common::warp_sum(part), 0.0f));
+            }
+            if (tid == 0) SC[static_cast<long long>(r) * nb + b] = __fdiv_rn(total, scale);
+        }
+        __syncthreads();
+    }
+
+    const float* const row_sc = SC + static_cast<long long>(r) * nb;
+    uint32_t cut = 0;
+    int need = top;
+    const int lane = tid & 31;
+    for (int p = 0; p < 4; ++p) {
+        const int shift = 24 - 8 * p;
+        for (int i = tid; i < 256; i += static_cast<int>(blockDim.x)) hist[i] = 0;
+        __syncthreads();
+        constexpr int U = 4;
+        for (int b0 = 0; b0 < complete; b0 += U * static_cast<int>(blockDim.x)) {
+            float v[U];
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int b = b0 + u * static_cast<int>(blockDim.x) + tid;
+                v[u] = b < complete ? row_sc[b] : 0.0f;
+            }
+#pragma unroll
+            for (int u = 0; u < U; ++u) {
+                const int b = b0 + u * static_cast<int>(blockDim.x) + tid;
+                const uint32_t k = tree_qsa_key(v[u]);
+                if (b < complete && (p == 0 || (k >> (shift + 8)) == (cut >> (shift + 8)))) {
+                    atomicAdd(&hist[(k >> shift) & 0xFF], 1);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < 32) tree_qsa_bin_cut(hist, need, cut, shift, &cut_s, &need_s);
+        __syncthreads();
+        cut = cut_s;
+        need = need_s;
+        __syncthreads();
+    }
+
+    const int warps = static_cast<int>(blockDim.x) >> 5;
+    const int warp = tid >> 5;
+    const int steps = (complete + 32 * warps - 1) / (32 * warps);
+    const int w0 = warp * steps * 32;
+    const unsigned below = (1u << lane) - 1u;
+    int na = 0, ne = 0;
+    for (int st = 0; st < steps; ++st) {
+        const int b = w0 + st * 32 + lane;
+        const uint32_t k = b < complete ? tree_qsa_key(row_sc[b]) : 0u;
+        na += __popc(__ballot_sync(0xffffffffu, b < complete && k > cut));
+        ne += __popc(__ballot_sync(0xffffffffu, b < complete && k == cut));
+    }
+    int total = 0;
+    const int eq_before = __shfl_sync(0xffffffffu, tree_block_scan(lane == 0 ? ne : 0, warp_sums, &total), 0) - ne;
+    const int take = max(0, min(ne, need - eq_before));
+    const int mine = na + take;
+    int place = __shfl_sync(0xffffffffu, tree_block_scan(lane == 0 ? mine : 0, warp_sums, &total), 0) - mine;
+    int eq_seen = 0;
+    for (int st = 0; st < steps; ++st) {
+        const int b = w0 + st * 32 + lane;
+        const uint32_t k = b < complete ? tree_qsa_key(row_sc[b]) : 0u;
+        const unsigned eq = __ballot_sync(0xffffffffu, b < complete && k == cut);
+        const bool chosen = b < complete && (k > cut || (k == cut && eq_seen + __popc(eq & below) < take));
+        const unsigned ch = __ballot_sync(0xffffffffu, chosen);
+        if (chosen) {
+            const int at = place + __popc(ch & below);
+            for (int j = 0; j < ratio; ++j) out[at * ratio + j] = phys(b * ratio + j);
+        }
+        place += __popc(ch);
+        eq_seen += __popc(eq);
+    }
+    if (tid < ratio) {
+        const int tail = ratio * complete + tid;
+        if (tail < end) out[top * ratio + tid] = phys(tail);
+    }
+    if (tid == 0) {
+        NKR[r] = top * ratio + end - ratio * complete;
+        SPR[r] = 1;
+    }
+}
+
+}  // namespace thor_gdn_tree
+
+// ---- Exported V24-W3 Tree Kernels (embedded in thor_lane.fatbin) ----
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_thor_gdn_tree_front_v32(
+    const __nv_bfloat16* __restrict__ P,
+    const __nv_bfloat16* __restrict__ cs,
+    const __nv_bfloat16* __restrict__ cw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ qn,
+    float* __restrict__ kn,
+    float* __restrict__ v,
+    float* __restrict__ gb,
+    const thor_gdn_tree::TreeConvPlan plan
+) {
+    using namespace thor_gdn_rec;
+    using namespace thor_gdn_tree;
+    const int r = static_cast<int>(blockIdx.x);
+    const int u = static_cast<int>(blockIdx.y);
+    const int t = static_cast<int>(threadIdx.x);
+    if (r >= plan.rows) return;
+    const uint32_t row_word = conv_row_word(plan, r);
+    const int warp = t >> 5, lane = t & 31;
+    if (u < NK) {
+        __shared__ float x[2][DK];
+        const int hk = u;
+        x[0][t] = tree_conv_act_rn(P, cs, cw, row_word, hk * DK + t);
+        x[1][t] = tree_conv_act_rn(P, cs, cw, row_word, NK * DK + hk * DK + t);
+        __syncthreads();
+        if (warp < 2) {
+            float v4[4], ss = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v4[i] = x[warp][lane * 4 + i];
+                ss = __fadd_rn(ss, __fmul_rn(v4[i], v4[i]));
+            }
+            ss = warp_sum_rn(ss);
+            float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(ss, 1e-6f)));
+            if (warp == 0) inv = __fmul_rn(inv, __fdiv_rn(1.0f, __fsqrt_rn(static_cast<float>(DK))));
+            float* dst = warp == 0 ? qn + (static_cast<size_t>(r) * NK + hk) * DK
+                                   : kn + (static_cast<size_t>(r) * NK + hk) * DK;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = __fmul_rn(v4[i], inv);
+        }
+    } else {
+        const int hv = u - NK;
+        v[static_cast<size_t>(r) * NV * DV + hv * DV + t] =
+            tree_conv_act_rn(P, cs, cw, row_word, 2 * NK * DK + hv * DV + t);
+        if (t == 0) {
+            const float b = __bfloat162float(P[static_cast<size_t>(r) * PW_DIM + C_DIM + NV * DV + hv]);
+            const float a = __bfloat162float(P[static_cast<size_t>(r) * PW_DIM + C_DIM + NV * DV + NV + hv]);
+            const float sp = __fadd_rn(a, dt_bias[hv]);
+            const float softp = sp > 20.0f ? sp : log1pf(expf(sp));
+            gb[(static_cast<size_t>(r) * NV + hv) * 2] = expf(__fmul_rn(-expf(a_log[hv]), softp));
+            gb[(static_cast<size_t>(r) * NV + hv) * 2 + 1] = bf_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-b))));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4)
+tf_thor_gdn_tree_verify_v32_f32(
+    const float* __restrict__ qn,
+    const float* __restrict__ kn,
+    const float* __restrict__ v,
+    const float* __restrict__ gb,
+    const float* __restrict__ log,
+    const unsigned* __restrict__ ctl,
+    int log_rows,
+    const void* __restrict__ state,
+    const thor_gdn_tree::TreeDfsPlan plan,
+    float* __restrict__ ys_out
+) {
+    thor_gdn_tree::tree_verify_body_f32(qn, kn, v, gb, log, ctl, log_rows, state, plan, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+tf_thor_gdn_tree_verify_v32_f16(
+    const float* __restrict__ qn,
+    const float* __restrict__ kn,
+    const float* __restrict__ v,
+    const float* __restrict__ gb,
+    const float* __restrict__ log,
+    const unsigned* __restrict__ ctl,
+    int log_rows,
+    const void* __restrict__ state,
+    const thor_gdn_tree::TreeDfsPlan plan,
+    float* __restrict__ ys_out
+) {
+    thor_gdn_tree::tree_verify_body_qw<thor_gdn_rec::SF_F16>(qn, kn, v, gb, log, ctl, log_rows, state, plan, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8)
+tf_thor_gdn_tree_verify_v32_bf16(
+    const float* __restrict__ qn,
+    const float* __restrict__ kn,
+    const float* __restrict__ v,
+    const float* __restrict__ gb,
+    const float* __restrict__ log,
+    const unsigned* __restrict__ ctl,
+    int log_rows,
+    const void* __restrict__ state,
+    const thor_gdn_tree::TreeDfsPlan plan,
+    float* __restrict__ ys_out
+) {
+    thor_gdn_tree::tree_verify_body_qw<thor_gdn_rec::SF_BF16>(qn, kn, v, gb, log, ctl, log_rows, state, plan, ys_out);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_thor_gdn_tree_commit_log_30l_v32(
+    const thor_gdn_tree::TreeCommitBatch batch,
+    const thor_gdn_tree::TreePathPlan path
+) {
+    using namespace thor_gdn_rec;
+    using namespace thor_gdn_tree;
+    const int i = static_cast<int>(blockIdx.x);
+    const int u = static_cast<int>(blockIdx.y);
+    const int li = static_cast<int>(blockIdx.z);
+    const int t = static_cast<int>(threadIdx.x);
+    if (i >= path.kept || li >= batch.n_layers) return;
+
+    const TreeCommitLayer& L = batch.l[li];
+    const unsigned cword = __ldg(L.ctl);
+    const unsigned kr = ((cword & 0xffffu) + (cword >> 16) + static_cast<unsigned>(i)) %
+                        static_cast<unsigned>(batch.log_rows);
+    float* const kn = L.log;
+    float* const vl = kn + static_cast<size_t>(batch.log_rows) * NK * DK;
+    float* const gl = vl + static_cast<size_t>(batch.log_rows) * NV * DV;
+    const int warp = t >> 5, lane = t & 31;
+
+    if (u < NK) {
+        __shared__ float xk[DK];
+        const int hk = u;
+        xk[t] = path_conv_act_rn(L.proj, L.conv, L.cw, path, i, NK * DK + hk * DK + t);
+        __syncthreads();
+        if (warp == 0) {
+            float v4[4], ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v4[j] = xk[lane * 4 + j];
+                ss = __fadd_rn(ss, __fmul_rn(v4[j], v4[j]));
+            }
+            ss = warp_sum_rn(ss);
+            const float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(ss, 1e-6f)));
+            float* const dst = kn + (static_cast<size_t>(kr) * NK + hk) * DK;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = __fmul_rn(v4[j], inv);
+        }
+    } else {
+        const int hv = u - NK;
+        vl[static_cast<size_t>(kr) * NV * DV + hv * DV + t] =
+            path_conv_act_rn(L.proj, L.conv, L.cw, path, i, 2 * NK * DK + hv * DV + t);
+        if (t == 0) {
+            const int r = path_at(path, i);
+            const float b = __bfloat162float(L.proj[static_cast<size_t>(r) * PW_DIM + C_DIM + NV * DV + hv]);
+            const float a = __bfloat162float(L.proj[static_cast<size_t>(r) * PW_DIM + C_DIM + NV * DV + NV + hv]);
+            const float sp = __fadd_rn(a, L.dt[hv]);
+            const float softp = sp > 20.0f ? sp : log1pf(expf(sp));
+            gl[(static_cast<size_t>(kr) * NV + hv) * 2] = expf(__fmul_rn(-expf(L.a_log[hv]), softp));
+            gl[(static_cast<size_t>(kr) * NV + hv) * 2 + 1] = bf_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-b))));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_thor_gdn_tree_commit_front_1l_v32(
+    const __nv_bfloat16* __restrict__ P,
+    const __nv_bfloat16* __restrict__ cs,
+    const __nv_bfloat16* __restrict__ cw,
+    const float* __restrict__ a_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ qn,
+    float* __restrict__ kn,
+    float* __restrict__ v,
+    float* __restrict__ gb,
+    const thor_gdn_tree::TreePathPlan path
+) {
+    using namespace thor_gdn_rec;
+    using namespace thor_gdn_tree;
+    const int i = static_cast<int>(blockIdx.x);
+    const int u = static_cast<int>(blockIdx.y);
+    const int t = static_cast<int>(threadIdx.x);
+    if (i >= path.kept) return;
+    const int warp = t >> 5, lane = t & 31;
+    if (u < NK) {
+        __shared__ float x[2][DK];
+        const int hk = u;
+        x[0][t] = path_conv_act_rn(P, cs, cw, path, i, hk * DK + t);
+        x[1][t] = path_conv_act_rn(P, cs, cw, path, i, NK * DK + hk * DK + t);
+        __syncthreads();
+        if (warp < 2) {
+            float v4[4], ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v4[j] = x[warp][lane * 4 + j];
+                ss = __fadd_rn(ss, __fmul_rn(v4[j], v4[j]));
+            }
+            ss = warp_sum_rn(ss);
+            float inv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(ss, 1e-6f)));
+            if (warp == 0) inv = __fmul_rn(inv, __fdiv_rn(1.0f, __fsqrt_rn(static_cast<float>(DK))));
+            float* dst = warp == 0 ? qn + (static_cast<size_t>(i) * NK + hk) * DK
+                                   : kn + (static_cast<size_t>(i) * NK + hk) * DK;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) dst[lane * 4 + j] = __fmul_rn(v4[j], inv);
+        }
+    } else {
+        const int hv = u - NK;
+        v[static_cast<size_t>(i) * NV * DV + hv * DV + t] =
+            path_conv_act_rn(P, cs, cw, path, i, 2 * NK * DK + hv * DV + t);
+        if (t == 0) {
+            const int r = path_at(path, i);
+            const float b = __bfloat162float(P[static_cast<size_t>(r) * PW_DIM + C_DIM + NV * DV + hv]);
+            const float a = __bfloat162float(P[static_cast<size_t>(r) * PW_DIM + C_DIM + NV * DV + NV + hv]);
+            const float sp = __fadd_rn(a, dt_bias[hv]);
+            const float softp = sp > 20.0f ? sp : log1pf(expf(sp));
+            gb[(static_cast<size_t>(i) * NV + hv) * 2] = expf(__fmul_rn(-expf(a_log[hv]), softp));
+            gb[(static_cast<size_t>(i) * NV + hv) * 2 + 1] = bf_rn(__fdiv_rn(1.0f, __fadd_rn(1.0f, expf(-b))));
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_thor_gdn_tree_shift_30l_v32(
+    const thor_gdn_tree::TreeShiftBatch batch,
+    const thor_gdn_tree::TreePathPlan path
+) {
+    using namespace thor_gdn_rec;
+    using namespace thor_gdn_tree;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int li = static_cast<int>(blockIdx.y);
+    if (c >= C_DIM || li >= batch.n_layers || path.kept <= 0) return;
+
+    __nv_bfloat16* const win = batch.l[li].conv;
+    const __nv_bfloat16* const P = batch.l[li].proj;
+    const int k = path.kept;
+    __nv_bfloat16 out[3];
+#pragma unroll
+    for (int t = 0; t < 3; ++t) {
+        const int src = t + k;
+        out[t] = (src < 3) ? win[src * C_DIM + c]
+                           : P[static_cast<size_t>(path_at(path, src - 3)) * PW_DIM + c];
+    }
+#pragma unroll
+    for (int t = 0; t < 3; ++t) win[t * C_DIM + c] = out[t];
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_thor_ple_tree_conv(
+    const __nv_bfloat16* __restrict__ GATED,
+    const float* __restrict__ PSS,
+    const float* __restrict__ NC,
+    const __nv_bfloat16* __restrict__ TAIL,
+    const __nv_bfloat16* __restrict__ CW,
+    const __nv_bfloat16* __restrict__ H,
+    __nv_bfloat16* __restrict__ HOUT,
+    __nv_bfloat16* __restrict__ NROW,
+    float eps,
+    int D,
+    int S,
+    const thor_gdn_tree::TreeConvPlan plan
+) {
+    using namespace thor_gdn_tree;
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= plan.rows) return;
+    const uint32_t row_word = conv_row_word(plan, r);
+    const int w = S * D;
+    const int e = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
+    if (e >= w) return;
+    const int s = e / D;
+    const float fd = static_cast<float>(D);
+    float acc = 0.0f;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+        const int src = conv_tap_src(row_word, t);
+        float xv;
+        if (src < 0) {
+            xv = tf_glue::bf(TAIL[static_cast<long long>(9 + src) * w + e]);
+        } else {
+            const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[src * S + s], fd), eps)));
+            xv = tf_glue::rbf(__fmul_rn(__fmul_rn(tf_glue::bf(GATED[static_cast<long long>(src) * w + e]), rinv), NC[e]));
+        }
+        acc = __fmaf_rn(tf_glue::bf(CW[static_cast<long long>(e) * 4 + t]), xv, acc);
+    }
+    const float act = tf_glue::rbf(tf_glue::tf_silu(tf_glue::rbf(acc)));
+    const float g = tf_glue::bf(GATED[static_cast<long long>(r) * w + e]);
+    const float ple = tf_glue::rbf(__fadd_rn(g, act));
+    const long long at = static_cast<long long>(r) * w + e;
+    HOUT[at] = __float2bfloat16_rn(__fadd_rn(tf_glue::bf(H[at]), ple));
+    const float rinv = __fdiv_rn(1.0f, __fsqrt_rn(__fadd_rn(__fdiv_rn(PSS[r * S + s], fd), eps)));
+    NROW[at] = __float2bfloat16_rn(__fmul_rn(__fmul_rn(g, rinv), NC[e]));
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_thor_ple_tree_shift_tail(
+    __nv_bfloat16* __restrict__ tail,
+    const __nv_bfloat16* __restrict__ nrow,
+    int wide,
+    const thor_gdn_tree::TreePathPlan path
+) {
+    using namespace thor_gdn_tree;
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (c >= wide || path.kept <= 0) return;
+    const int k = path.kept;
+    __nv_bfloat16 out[9];
+#pragma unroll
+    for (int t = 0; t < 9; ++t) {
+        const int src = t + k;
+        out[t] = (src < 9) ? tail[static_cast<long long>(src) * wide + c]
+                           : nrow[static_cast<long long>(path_at(path, src - 9)) * wide + c];
+    }
+#pragma unroll
+    for (int t = 0; t < 9; ++t) tail[static_cast<long long>(t) * wide + c] = out[t];
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_thor_attn_tree_prep_kv4(
+    const __nv_bfloat16* __restrict__ P, const float* __restrict__ QW, const float* __restrict__ KW,
+    const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+    unsigned char* __restrict__ KC, unsigned char* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+    __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
+    const thor_gdn_tree::TreeAttnPlan plan
+) {
+    thor_gdn_tree::attn_tree_prep_kv4_body<false>(P, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD,
+                                                  HALF, plan, thor_kv4::Pg{});
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_thor_attn_tree_prep_kv4_paged(
+    const __nv_bfloat16* __restrict__ P, const float* __restrict__ QW, const float* __restrict__ KW,
+    const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+    unsigned char* __restrict__ KC, unsigned char* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+    __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
+    const thor_gdn_tree::TreeAttnPlan plan, thor_kv4::Pg pg
+) {
+    thor_gdn_tree::attn_tree_prep_kv4_body<true>(P, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD,
+                                                 HALF, plan, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_thor_attn_tree_prep_bf16(
+    const __nv_bfloat16* __restrict__ P, const float* __restrict__ QW, const float* __restrict__ KW,
+    const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+    __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+    __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
+    const thor_gdn_tree::TreeAttnPlan plan
+) {
+    thor_gdn_tree::attn_tree_prep_bf16_body<false>(P, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD,
+                                                   HALF, plan, thor_kv4::Pg{});
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_thor_attn_tree_prep_bf16_paged(
+    const __nv_bfloat16* __restrict__ P, const float* __restrict__ QW, const float* __restrict__ KW,
+    const float* __restrict__ IW, const float* __restrict__ INV, __nv_bfloat16* __restrict__ Q,
+    __nv_bfloat16* __restrict__ KC, __nv_bfloat16* __restrict__ VC, __nv_bfloat16* __restrict__ IQ,
+    __nv_bfloat16* __restrict__ IKC, float eps, int PW, int NQ, int NKV, int NI, int IHD, int HALF,
+    const thor_gdn_tree::TreeAttnPlan plan, thor_kv4::Pg pg
+) {
+    thor_gdn_tree::attn_tree_prep_bf16_body<true>(P, QW, KW, IW, INV, Q, KC, VC, IQ, IKC, eps, PW, NQ, NKV, NI, IHD,
+                                                  HALF, plan, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+tf_thor_attn_tree_qsa_build(
+    const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ IKC,
+    const float* __restrict__ IK_W, const float* __restrict__ INV,
+    float* __restrict__ SC, int* __restrict__ IDS, int* __restrict__ NKR, int* __restrict__ SPR,
+    float eps, int nb, int idw, int top, int ratio, int hi, int di, int half,
+    const thor_gdn_tree::TreeAttnPlan plan
+) {
+    thor_gdn_tree::attn_tree_qsa_build_body<false>(IQ, IKC, IK_W, INV, SC, IDS, NKR, SPR, eps, nb, idw, top, ratio, hi,
+                                                   di, half, plan, thor_kv4::Pg{});
+}
+
+extern "C" __global__ void __launch_bounds__(1024)
+tf_thor_attn_tree_qsa_build_paged(
+    const __nv_bfloat16* __restrict__ IQ, const __nv_bfloat16* __restrict__ IKC,
+    const float* __restrict__ IK_W, const float* __restrict__ INV,
+    float* __restrict__ SC, int* __restrict__ IDS, int* __restrict__ NKR, int* __restrict__ SPR,
+    float eps, int nb, int idw, int top, int ratio, int hi, int di, int half,
+    const thor_gdn_tree::TreeAttnPlan plan, thor_kv4::Pg pg
+) {
+    thor_gdn_tree::attn_tree_qsa_build_body<true>(IQ, IKC, IK_W, INV, SC, IDS, NKR, SPR, eps, nb, idw, top, ratio, hi,
+                                                  di, half, plan, pg);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_thor_attn_tree_compact_kv_10l(
+    const thor_gdn_tree::TreeKvCompactBatch batch,
+    const thor_gdn_tree::TreePathPlan path
+) {
+    using namespace thor_kv4;
+    using namespace thor_gdn_tree;
+    const int ai = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (ai >= batch.n_layers || path.kept <= 0) return;
+
+    unsigned char* const kc = batch.l[ai].kc;
+    unsigned char* const vc = batch.l[ai].vc;
+    __nv_bfloat16* const ikc = batch.l[ai].ikc;
+    const int* const pg_pt = batch.pg.pt;
+    const long long pg_ps = batch.pg.ps;
+    const unsigned pg_ptok = static_cast<unsigned>(batch.pg.ptok);
+    const bool paged = (pg_pt != nullptr);
+    const bool p2 = paged && ((pg_ptok & (pg_ptok - 1u)) == 0u);
+    const int pshift = p2 ? (__ffs(static_cast<int>(pg_ptok)) - 1) : 0;
+    const unsigned pmask = pg_ptok - 1u;
+    const int nkv = batch.nkv;
+    const int kv_row_u4 = batch.kv_nvfp4 ? (nkv * KV4_CHUNKS16) : (nkv * (HD / 8));
+    const long long kv_stride_b = batch.kv_nvfp4
+        ? static_cast<long long>(nkv) * KV4_B
+        : static_cast<long long>(nkv) * HD * 2;
+    constexpr int IKC_U4 = DI / 8;
+
+    for (int i = 0; i < path.kept; ++i) {
+        const int src_rel = path_at(path, i);
+        if (src_rel == i) continue;
+        const unsigned dst_pos = static_cast<unsigned>(batch.base_pos + i);
+        const unsigned src_pos = static_cast<unsigned>(batch.base_pos + src_rel);
+
+        long long dst_kv_b, src_kv_b, d_i, s_i;
+        if (paged) {
+            const unsigned dp = p2 ? (dst_pos >> pshift) : (dst_pos / pg_ptok);
+            const unsigned doff = p2 ? (dst_pos & pmask) : (dst_pos - dp * pg_ptok);
+            const unsigned sp = p2 ? (src_pos >> pshift) : (src_pos / pg_ptok);
+            const unsigned soff = p2 ? (src_pos & pmask) : (src_pos - sp * pg_ptok);
+            const long long d_page_e = static_cast<long long>(__ldg(pg_pt + dp)) * pg_ps;
+            const long long s_page_e = static_cast<long long>(__ldg(pg_pt + sp)) * pg_ps;
+            dst_kv_b = d_page_e * 2 + static_cast<long long>(doff) * kv_stride_b;
+            src_kv_b = s_page_e * 2 + static_cast<long long>(soff) * kv_stride_b;
+            d_i = d_page_e + static_cast<long long>(doff) * DI;
+            s_i = s_page_e + static_cast<long long>(soff) * DI;
+        } else {
+            dst_kv_b = static_cast<long long>(dst_pos) * kv_stride_b;
+            src_kv_b = static_cast<long long>(src_pos) * kv_stride_b;
+            d_i = static_cast<long long>(dst_pos) * DI;
+            s_i = static_cast<long long>(src_pos) * DI;
+        }
+        uint4* const d_k = reinterpret_cast<uint4*>(kc + dst_kv_b);
+        const uint4* const s_k = reinterpret_cast<const uint4*>(kc + src_kv_b);
+        uint4* const d_v = reinterpret_cast<uint4*>(vc + dst_kv_b);
+        const uint4* const s_v = reinterpret_cast<const uint4*>(vc + src_kv_b);
+        for (int u = tid; u < kv_row_u4; u += 128) {
+            d_k[u] = s_k[u];
+            d_v[u] = s_v[u];
+        }
+        if (tid < IKC_U4) {
+            reinterpret_cast<uint4*>(ikc + d_i)[tid] = reinterpret_cast<const uint4*>(ikc + s_i)[tid];
+        }
+        __syncthreads();
+    }
+}
