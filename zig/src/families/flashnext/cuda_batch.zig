@@ -1326,7 +1326,6 @@ pub fn Pass(comptime Tri: type) type {
             }
             // every row's conv, norms and gates, the recurrence, then the gated norm: the one-block chain's bits
             const fused = self.lanes.len == 0 and (n >= 64 or marks.inPass(self)) and self.k.forms.gdn_fused;
-            var norm_fused = false;
             const cuts = try marks.cuts(self, li, fused);
             if (fused and keep.log != 0) return error.UnexpectedTensor;
             if (fused) {
@@ -1350,7 +1349,7 @@ pub fn Pass(comptime Tri: type) type {
                     if (self.k.thor_gdn != null and h.eql(.full)) try thor_pass.gdnLaunch(self, self.k.thor_gdn.?, g.fused, lw, in, n, s.gout, s.gxs, s.gq, null) else try gdn_fused.launch(g.fused, self.stream, in, n, s.gout, s.gxs);
                 }
             } else if (self.lanes.len == 0 and keep.log != 0) {
-                if (try late.runSolo(self, lw, li, keep, eps)) norm_fused = true;
+                try late.runSolo(self, lw, li, keep);
             } else if (self.lanes.len == 0) {
                 try self.gdnFront(g, lw, s.proj, self.seq.conv[li].ptr, n, s.gq, s.gk, s.gv, s.ggb);
                 const sfmt = self.seq.gdn_state_fmt;
@@ -1359,14 +1358,7 @@ pub fn Pass(comptime Tri: type) type {
                     if (keep.state_out == 0 and h.eql(.full)) {
                         var rt: @import("cuda_gdn_recover.zig").RecoverLanes = .{ .n = 1 };
                         rt.l[0] = .{ .state = self.seq.state[li].ptr, .log = 0, .ctl = 0, .row0 = 0, .rows = @intCast(n) };
-                        if (rec_s.canFuseNorm(sfmt)) {
-                            try rec_s.lanesChainFmtFusedNorm(self.stream, s.gq, s.gk, s.gv, s.ggb, rt, sfmt, .{
-                                .proj = s.proj, .norm_w = lw.norm.ptr, .eps = eps, .out = s.gout, .xs = s.gxs,
-                            });
-                            norm_fused = true;
-                        } else {
-                            try rec_s.lanesChainFmt(self.stream, s.gq, s.gk, s.gv, s.ggb, s.ys, rt, sfmt);
-                        }
+                        try rec_s.lanesChainFmt(self.stream, s.gq, s.gk, s.gv, s.ggb, s.ys, rt, sfmt);
                     } else {
                         const state_elems = h.nv * gdn.dk * gdn.dv;
                         try rec_s.convertCompactToF32(self.stream, sfmt, self.seq.state[li].ptr, s.gdn_state_f32, state_elems);
@@ -1376,12 +1368,12 @@ pub fn Pass(comptime Tri: type) type {
                 } else {
                     try self.gdnChain(g, h, s.gq, s.gk, s.gv, s.ggb, self.seq.state[li].ptr, keep.state_out, n, s.ys);
                 }
-            } else if (try self.tryV16GdnLanes(lw, li, &norm_fused)) {
+            } else if (try self.tryV16GdnLanes(lw, li)) {
                 // V16-C2: fused lanes_front_keep_shift + barrier-free warp-shuffle RecoverSSM v16
             } else if (!try gdn_lanes.once(self, lw, layer, li)) {
                 try late.sharedFallback(self, g, lw, layer, li);
             }
-            if (!fused and !norm_fused) {
+            if (!fused) {
                 if (self.k.gdn_recover) |rec_n| {
                     if (rec_n.v16_opt and rec_n.gdn_norm_v16 != null and h.eql(.full)) {
                         try rec_n.gdnNormV16(self.stream, s.ys, s.proj, lw.norm.ptr, eps, s.gout, s.gxs, n);
@@ -1398,7 +1390,7 @@ pub fn Pass(comptime Tri: type) type {
 
         /// V16-C2: Fused `gdn_lanes_front_keep_shift_dev_v32_v16` + barrier-free `lanesChainDevFmt` (`*_v16`).
         /// Strictly opt-in (`rec.v16_opt == true` via `TF_THOR_V16_RECOVER_OPT=1`); 100% bit-exact.
-        fn tryV16GdnLanes(self: *Self, lw: *const Layer, li: usize, norm_fused: *bool) !bool {
+        fn tryV16GdnLanes(self: *Self, lw: *const Layer, li: usize) !bool {
             if (self.lanes.len < 2 or self.lanes.len > parts.dev_max_lanes or self.m.collective != null or !lw.heads.eql(.full)) return false;
             const s = self.s;
             if (!s.lanes_dev_gdn_ok or s.lanes_dev == 0) return false;
@@ -1422,32 +1414,17 @@ pub fn Pass(comptime Tri: type) type {
                 dev_base + parts.dev_front_off + li * parts.dev_front_stride,
                 dev_base + parts.dev_keep_off + li * parts.dev_keep_stride,
             );
-            if (rec.canFuseNorm(sfmt)) {
-                try rec.lanesChainDevFmtFusedNorm(
-                    self.stream,
-                    s.gq,
-                    s.gk,
-                    s.gv,
-                    s.ggb,
-                    self.lanes.len,
-                    dev_base + parts.dev_recover_off + li * parts.dev_recover_stride,
-                    sfmt,
-                    .{ .proj = s.proj, .norm_w = lw.norm.ptr, .eps = eps, .out = s.gout, .xs = s.gxs },
-                );
-                norm_fused.* = true;
-            } else {
-                try rec.lanesChainDevFmt(
-                    self.stream,
-                    s.gq,
-                    s.gk,
-                    s.gv,
-                    s.ggb,
-                    s.ys,
-                    self.lanes.len,
-                    dev_base + parts.dev_recover_off + li * parts.dev_recover_stride,
-                    sfmt,
-                );
-            }
+            try rec.lanesChainDevFmt(
+                self.stream,
+                s.gq,
+                s.gk,
+                s.gv,
+                s.ggb,
+                s.ys,
+                self.lanes.len,
+                dev_base + parts.dev_recover_off + li * parts.dev_recover_stride,
+                sfmt,
+            );
             return true;
         }
 

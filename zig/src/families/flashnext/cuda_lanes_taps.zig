@@ -62,6 +62,8 @@ pub fn ringRowsFor(chunk: usize, one_stream: bool) usize {
 
 /// Dedicated PHOTON sink-pin prefix rows preserved in `Lane.tap_sink` (~640 KB) so DSpark-24 runs unclamped prefill.
 pub const photon_sink_rows: usize = 32;
+/// Minimum initial prefill chunk size (>= 128) when splitting for `saveSink` so qmmf/V23 Lock #3 never runs an M<128 prefix chunk.
+pub const sink_split_rows: usize = 128;
 
 /// Pure prefill-chunk clamp helper: under V21 C128-safe with HC4 drafters (Q4-DSpark-16 and DSpark-24),
 /// `tapRows` writes modulo `ring_rows` (`2176 >= 2048`) and `absorbOne` reads only the final 2,048 rows
@@ -76,12 +78,14 @@ pub fn clampPrefillToRing(raw_rows: usize, ring_rows: usize, taps_on: bool, hc4:
 }
 
 /// When DSpark-24 starts inside `[0..photon_sink_rows)` on a chunk that would wrap the compact ring
-/// (`stop > ring_rows`), split once at `photon_sink_rows` so `[0..32)` is copied into `Lane.tap_sink`
-/// and absorbed before the remaining unclamped chunk overwrites ring slot 0.
+/// (`stop > ring_rows`), split once at `min(at + sink_split_rows, ring_rows)` (>= 128 rows whenever ring permits,
+/// well under `ring_rows = 2176`) so `[0..32)` is copied into `Lane.tap_sink` before wrap-around WITHOUT creating
+/// an `M < 128` prefix chunk (which triggered V23 Lock #3 / Wave-2 Hard-21 `cached=15` provenance drift).
 pub fn sinkSplitStop(at: usize, stop: usize, ring_rows: usize, taps_on: bool, hc4: bool, c128_safe: bool, dspark24: bool) usize {
     if (!taps_on or !hc4 or !c128_safe or !dspark24) return stop;
-    if (at < photon_sink_rows and stop > ring_rows and stop > photon_sink_rows) {
-        return photon_sink_rows;
+    const split = @min(at + sink_split_rows, ring_rows);
+    if (at < photon_sink_rows and stop > ring_rows and split > photon_sink_rows and stop > split) {
+        return split;
     }
     return stop;
 }
@@ -504,12 +508,14 @@ test "V21 C128-safe tap ring sizing saves 76.8 GiB at C128 while preserving uncl
     try t.expectEqual(@as(usize, 2048), clampPrefillToRing(32768, 2176, true, false, true, true));
     try t.expectEqual(@as(usize, 32768), clampPrefillToRing(32768, 2176, false, true, false, true));
 
-    // Sink split & dedicated [0..32) buffer indexing: split once at 32 iff chunk wraps compact ring.
-    try t.expectEqual(@as(usize, 32), sinkSplitStop(0, 32768, 2176, true, true, true, true));
+    // Sink split & dedicated [0..32) buffer indexing: split once at at+128 (>= 128 chunk) iff chunk wraps compact ring.
+    try t.expectEqual(@as(usize, 128), sinkSplitStop(0, 32768, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 143), sinkSplitStop(15, 38154, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 144), sinkSplitStop(16, 4096, 2176, true, true, true, true));
     try t.expectEqual(@as(usize, 32800), sinkSplitStop(32, 32800, 2176, true, true, true, true));
     try t.expectEqual(@as(usize, 2048), sinkSplitStop(0, 2048, 2176, true, true, true, true));
     try t.expectEqual(@as(usize, 2176), sinkSplitStop(0, 2176, 2176, true, true, true, true));
-    try t.expectEqual(@as(usize, 32), sinkSplitStop(16, 4096, 2176, true, true, true, true));
+    try t.expectEqual(@as(usize, 64), sinkSplitStop(0, 1024, 64, true, true, true, true));
     try t.expectEqual(@as(usize, 32768), sinkSplitStop(0, 32768, 2176, true, true, true, false));
     try t.expectEqual(@as(usize, 32768), sinkSplitStop(0, 32768, 32896, true, true, true, true));
 

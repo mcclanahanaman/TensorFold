@@ -384,6 +384,10 @@ pub const v191_prose_mtp_warm_guard_env = "TF_THOR_V191_PROSE_MTP_WARM_GUARD";
 pub const v24_fix_warm_sink_env = "TF_THOR_V24_FIX_WARM_SINK";
 pub const v24_dspark24_all_graph_env = "TF_THOR_V24_DSPARK24_ALL_GRAPH";
 pub const v24_tree_m16_env = "TF_THOR_V24_TREE_M16";
+/// V24 Wave-3 opt-in: first-principles MoE Coupon-Collector optimal draft stopping (0=off, 1=calibrated, 2=raw prob).
+pub const v24_moe_opt_stop_env = "TF_THOR_V24_MOE_OPT_STOP";
+/// Dimensionless threshold scale for V24 MoE Coupon-Collector stopping (default 1.0x theoretical optimum).
+pub const v24_moe_stop_tau_env = "TF_THOR_V24_MOE_STOP_TAU";
 
 pub fn parseBoolEnv(raw: ?[]const u8) bool {
     const s = raw orelse return false;
@@ -1064,6 +1068,87 @@ pub fn selectHardCutHorizon(
         } else {
             surv_out[j] = 1.0;
         }
+    }
+    for (out_lim..surv_out.len) |j| surv_out[j] = 0.0;
+    return chosen_m;
+}
+
+/// Expected unique MoE experts touched across `m` verify tokens on Qwen4-35B-A3B (E=256, top-K=8):
+///   E_uniq(m) = 256 * (1 - (248/256)^m)
+pub const moe_num_experts: f64 = 256.0;
+pub const moe_top_k: f64 = 8.0;
+/// Marginal bandwidth-bound time (ms) per unique expert across 40 layers (70.97 MB / 238.0 GB/s = 0.2982 ms).
+pub const moe_expert_ms_per_uniq: f64 = 0.07097 / 0.238;
+
+pub fn moeExpectedUniqueExperts(m: u32) f64 {
+    if (m == 0) return 0.0;
+    const miss = (moe_num_experts - moe_top_k) / moe_num_experts;
+    return moe_num_experts * (1.0 - std.math.pow(f64, miss, @floatFromInt(m)));
+}
+
+pub fn parseV24MoeOptStopMode(raw: ?[]const u8) u8 {
+    const str = raw orelse return 0;
+    const t = std.mem.trim(u8, str, " \t\r\n");
+    if (t.len == 0 or std.mem.eql(u8, t, "0") or std.ascii.eqlIgnoreCase(t, "false") or std.ascii.eqlIgnoreCase(t, "off")) return 0;
+    if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "raw")) return 2;
+    if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "cal")) return 1;
+    return 0;
+}
+
+/// V24 Wave-3 First-Principles MoE Coupon-Collector Optimal Draft Stopping (`TF_THOR_V24_MOE_OPT_STOP=1|2`).
+/// Stops expanding verify width from `k-1` to `k` (`k >= 3`, guaranteeing `M >= 2`) when cumulative survival
+/// probability `P_acc(k)` fails the marginal throughput-optimality condition:
+///   P_acc(k) < tau * (dT_moe(k) / T_total(k-1)) * E_TPR(k-1)
+/// where `T_total(m) = T_fixed + moe_expert_ms_per_uniq * E_uniq(m)` and `T_fixed` is anchored to calibrated `M=1`.
+/// Strictly bounds draft width only -> 100% bit-exact greedy parity guaranteed.
+pub fn selectMoeOptStopHorizon(
+    conf_probs: []const f32,
+    limit_depth: u32,
+    window_costs: []const Cost,
+    draft_ms: f64,
+    temp: f32,
+    mode: u8,
+    tau: f64,
+    surv_out: []f64,
+) u32 {
+    const n_eff: usize = @min(@min(conf_probs.len, @as(usize, limit_depth)), max_depth);
+    if (n_eff == 0) {
+        @memset(surv_out, 0.0);
+        return 1;
+    }
+    const t_m1_verify = lookupWindowMs(window_costs, 1);
+    const t_moe_1 = moe_expert_ms_per_uniq * moeExpectedUniqueExperts(1);
+    const t_fixed = @max(6.0, t_m1_verify + @max(0.0, draft_ms) - t_moe_1);
+    const max_m: u32 = @intCast(n_eff + 1);
+    const tau_eff = @max(0.1, @min(5.0, tau));
+
+    var chosen_m: u32 = 1;
+    var surv: f64 = 1.0;
+    var expected: f64 = 1.0;
+    var t_prev: f64 = t_fixed + t_moe_1;
+
+    var k: u32 = 2;
+    while (k <= max_m) : (k += 1) {
+        const p_raw: f32 = conf_probs[k - 2];
+        const q: f64 = if (mode == 2)
+            @min(1.0, @max(1e-4, @as(f64, p_raw)))
+        else
+            calibrateConfProb(p_raw, temp);
+        surv *= q;
+        const t_cur = t_fixed + moe_expert_ms_per_uniq * moeExpectedUniqueExperts(k);
+        const dt = t_cur - t_prev;
+        if (k >= 3 and surv < tau_eff * (dt / t_prev) * expected) {
+            break;
+        }
+        expected += surv;
+        t_prev = t_cur;
+        chosen_m = k;
+    }
+
+    const keep_d: usize = @min(n_eff, @as(usize, chosen_m -| 1));
+    const out_lim = @min(surv_out.len, n_eff);
+    for (0..out_lim) |j| {
+        surv_out[j] = if (j < keep_d) 1.0 else 0.0;
     }
     for (out_lim..surv_out.len) |j| surv_out[j] = 0.0;
     return chosen_m;
@@ -3091,6 +3176,8 @@ pub const DSpark16 = struct {
     v191_conf_tau: f64 = 0.18,
     v191_conf_pcut: f64 = 0.0,
     v191_conf_min_m: u32 = 4,
+    v24_moe_opt_stop: u8 = 0,
+    v24_moe_stop_tau: f64 = 1.0,
     v191_draft_adapt: bool = false,
     v191_fix_sink: bool = false,
     v191_lazy_kv_zero: bool = false,
@@ -4422,7 +4509,18 @@ pub const DSpark16 = struct {
         st.held_depth = req_depth;
 
         // Compute calibrated survival probabilities (or V19.1 hard-cut exact verify width M) for lanes.allocateDrafts.
-        const chosen_m: u32 = if (self.v191_conf_hard_m != 0)
+        const chosen_m: u32 = if (self.v24_moe_opt_stop != 0)
+            selectMoeOptStopHorizon(
+                st.held_conf[0..depth],
+                depth,
+                self.costs[0..self.n_costs],
+                self.draft_ms,
+                temp,
+                self.v24_moe_opt_stop,
+                self.v24_moe_stop_tau,
+                st.held_probs[0..depth],
+            )
+        else if (self.v191_conf_hard_m != 0)
             selectHardCutHorizon(
                 st.held_conf[0..depth],
                 depth,
@@ -4447,7 +4545,7 @@ pub const DSpark16 = struct {
         st.chosen_m = chosen_m;
         st.ema_chosen_m = 0.6 * st.ema_chosen_m + 0.4 * @as(f64, @floatFromInt(chosen_m));
         if (chosen_m < self.stats.chosen_m_hist.len) self.stats.chosen_m_hist[chosen_m] += 1;
-        if (self.v191_conf_hard_m == 0 and self.conf_m_mode == 2) {
+        if (self.v24_moe_opt_stop == 0 and self.v191_conf_hard_m == 0 and self.conf_m_mode == 2) {
             const keep_drafts: usize = @min(@as(usize, depth), @as(usize, chosen_m -| 1));
             for (keep_drafts..depth) |j| st.held_probs[j] = 0.0;
         }
@@ -5396,7 +5494,18 @@ pub const DSpark16 = struct {
                 @memset(st.held_probs[0..d_b], 1.0);
                 st.chosen_m = d_b + 1;
             } else {
-                const chosen_m: u32 = if (self.v191_conf_hard_m != 0)
+                const chosen_m: u32 = if (self.v24_moe_opt_stop != 0)
+                    selectMoeOptStopHorizon(
+                        st.held_conf[0..d_b],
+                        d_b,
+                        self.costs[0..self.n_costs],
+                        self.draft_ms,
+                        temps[bi],
+                        self.v24_moe_opt_stop,
+                        self.v24_moe_stop_tau,
+                        st.held_probs[0..d_b],
+                    )
+                else if (self.v191_conf_hard_m != 0)
                     selectHardCutHorizon(
                         st.held_conf[0..d_b],
                         d_b,
@@ -5421,7 +5530,7 @@ pub const DSpark16 = struct {
                 st.chosen_m = chosen_m;
                 st.ema_chosen_m = 0.6 * st.ema_chosen_m + 0.4 * @as(f64, @floatFromInt(chosen_m));
                 if (b_cnt == 1 and chosen_m < self.stats.chosen_m_hist.len) self.stats.chosen_m_hist[chosen_m] += 1;
-                if (self.v191_conf_hard_m == 0 and self.conf_m_mode == 2) {
+                if (self.v24_moe_opt_stop == 0 and self.v191_conf_hard_m == 0 and self.conf_m_mode == 2) {
                     const keep_drafts: usize = @min(@as(usize, d_b), @as(usize, chosen_m -| 1));
                     for (keep_drafts..d_b) |j| st.held_probs[j] = 0.0;
                 }
@@ -6562,6 +6671,8 @@ pub fn open(
     const v191_conf_tau = @max(0.01, @min(0.95, parseEnvF64(v191_conf_tau_env, 0.18)));
     const v191_conf_pcut = @max(0.0, @min(0.95, parseEnvF64(v191_conf_pcut_env, 0.0)));
     const v191_conf_min_m = parseEnvU32(v191_conf_min_m_env, 4, 2, max_block);
+    const v24_moe_opt_stop = parseV24MoeOptStopMode(if (std.c.getenv(v24_moe_opt_stop_env)) |v| std.mem.span(v) else null);
+    const v24_moe_stop_tau = @max(0.1, @min(5.0, parseEnvF64(v24_moe_stop_tau_env, 1.0)));
     const v191_draft_adapt = if (std.c.getenv(v191_draft_adapt_env)) |v| parseBoolEnv(std.mem.span(v)) else (v191_conf_hard_m != 0);
     const v191_lazy_kv_zero = parseBoolEnv(if (std.c.getenv(v191_lazy_kv_zero_env)) |v| std.mem.span(v) else null) or
         lanes.proposer.slot_sam.gateEnabled();
@@ -6674,6 +6785,8 @@ pub fn open(
         .v191_conf_tau = v191_conf_tau,
         .v191_conf_pcut = v191_conf_pcut,
         .v191_conf_min_m = v191_conf_min_m,
+        .v24_moe_opt_stop = v24_moe_opt_stop,
+        .v24_moe_stop_tau = v24_moe_stop_tau,
         .v191_draft_adapt = v191_draft_adapt,
         .v191_fix_sink = v191_fix_sink,
         .v191_lazy_kv_zero = v191_lazy_kv_zero,
@@ -6786,6 +6899,9 @@ pub fn open(
             "flashnext(thor): V19.1 active (conf_hard_m={d}, tau={d:.2}, pcut={d:.2}, min_m={d}, draft_adapt={}, fix_sink={}, lazy_kv_zero={}, batch_v32k={}, drain_conf_m={}, solo_graph={}, prose_mtp={d}, mtp_ema={d:.2}, mtp_d={d}, mtp_hard={}, mtp_warm_guard={})",
             .{ v191_conf_hard_m, v191_conf_tau, v191_conf_pcut, v191_conf_min_m, v191_draft_adapt, v191_fix_sink, v191_lazy_kv_zero, v191_batch_vocab32k, v191_drain_conf_m, v191_solo_hold_graph, v191_prose_mtp, v191_prose_mtp_ema, v191_prose_mtp_depth, v191_prose_mtp_hard, v191_prose_mtp_warm_guard },
         );
+    }
+    if (v24_moe_opt_stop != 0) {
+        std.log.info("flashnext(thor): V24 W3 MOE_OPT_STOP active (mode={d}, tau={d:.3})", .{ v24_moe_opt_stop, v24_moe_stop_tau });
     }
     if (v24_fix_warm_sink or v24_dspark24_all_graph or resolved_tree_m > 0) {
         std.log.info(
@@ -8282,4 +8398,46 @@ test "V24-W2A TreeProposal16 best-first ordering ranks high-prob depth-1/2 sibli
     const bf_empty = TreeProposal16.buildOrdered(42, &top_ids, &top_probs, 0, &.{}, true);
     try t.expectEqual(@as(u8, 1), bf_empty.nodes);
     try t.expect(bf_empty.validate());
+}
+
+test "V24 W3 MoE Coupon-Collector optimal draft stopping curve (p=0.50, 0.80, 0.98)" {
+    const t = std.testing;
+    try t.expectApproxEqAbs(@as(f64, 8.0), moeExpectedUniqueExperts(1), 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 15.75), moeExpectedUniqueExperts(2), 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 23.2578125), moeExpectedUniqueExperts(3), 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 30.531005859375), moeExpectedUniqueExperts(4), 1e-5);
+
+    const costs = [_]Cost{.{ .width = 1, .ms = 13.82 }};
+    var surv: [23]f64 = @splat(0.0);
+
+    const p50: [23]f32 = @splat(0.50);
+    const p80: [23]f32 = @splat(0.80);
+    const p98: [23]f32 = @splat(0.98);
+    const m50 = selectMoeOptStopHorizon(&p50, 23, &costs, 2.0, 0.0, 1, 1.0, &surv);
+    try t.expect(m50 >= 2 and m50 <= 3);
+    for (0..m50 - 1) |j| try t.expectEqual(@as(f64, 1.0), surv[j]);
+    for (m50 - 1..23) |j| try t.expectEqual(@as(f64, 0.0), surv[j]);
+
+    const m80 = selectMoeOptStopHorizon(&p80, 23, &costs, 2.0, 0.0, 1, 1.0, &surv);
+    try t.expect(m80 >= 6 and m80 <= 9);
+
+    const m98 = selectMoeOptStopHorizon(&p98, 23, &costs, 2.0, 0.0, 1, 1.0, &surv);
+    try t.expect(m98 >= 20 and m98 <= 24);
+    try t.expect(m50 < m80 and m80 < m98);
+
+    const m98_raw = selectMoeOptStopHorizon(&p98, 23, &costs, 2.0, 0.0, 2, 1.25, &surv);
+    try t.expectEqual(@as(u32, 24), m98_raw);
+    const m50_raw = selectMoeOptStopHorizon(&p50, 23, &costs, 2.0, 0.0, 2, 1.0, &surv);
+    try t.expect(m50_raw >= 2 and m50_raw <= 3);
+
+    const m80_lo = selectMoeOptStopHorizon(&p80, 23, &costs, 2.0, 0.0, 1, 0.8, &surv);
+    const m80_hi = selectMoeOptStopHorizon(&p80, 23, &costs, 2.0, 0.0, 1, 1.25, &surv);
+    try t.expect(m80_lo >= m80 and m80 >= m80_hi);
+
+    try t.expectEqual(@as(u8, 0), parseV24MoeOptStopMode(null));
+    try t.expectEqual(@as(u8, 0), parseV24MoeOptStopMode("0"));
+    try t.expectEqual(@as(u8, 1), parseV24MoeOptStopMode("1"));
+    try t.expectEqual(@as(u8, 2), parseV24MoeOptStopMode("2"));
+    try t.expectEqual(@as(u8, 2), parseV24MoeOptStopMode("raw"));
+    try t.expectEqual(@as(u32, 1), selectMoeOptStopHorizon(&p50, 0, &costs, 2.0, 0.0, 1, 1.0, &surv));
 }

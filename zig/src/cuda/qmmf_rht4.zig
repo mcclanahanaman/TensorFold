@@ -83,32 +83,6 @@ pub const InlineXform16 = struct {
     pair: Function,
 };
 
-/// V24 Wave-2B (`TF_THOR_V24_QMMF_DEC_SAT=1`, default OFF): zero-SMEM, 20-SM wave-saturated M<=16 RHT4 decode kernels.
-pub const v24_qmmf_dec_sat_env = "TF_THOR_V24_QMMF_DEC_SAT";
-
-pub fn decSatFrom(raw: ?[]const u8) bool {
-    const s0 = raw orelse return false;
-    const s = std.mem.trim(u8, s0, " \t\r\n");
-    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
-}
-
-pub const dec_sat_variant_names = [4][:0]const u8{ "n16", "n16f", "n32", "n32f" };
-pub const shared_dec_sat_symbol: [:0]const u8 = "tf_qmmf_shared_rht4_dec_n16";
-pub const pair_dec_sat_n8_symbol: [:0]const u8 = "tf_qmmf_rht4_pair_dec_n8";
-pub const pair_dec_sat_n16_symbol: [:0]const u8 = "tf_qmmf_rht4_pair_dec_n16";
-
-pub fn decSatEntrySymbol(comptime out: q.Out, comptime ci: usize) [:0]const u8 {
-    const sfx = if (out == .f32) "f32" else "bf16";
-    return "tf_qmmf_rht4_dec_" ++ dec_sat_variant_names[ci] ++ "_" ++ sfx;
-}
-
-const DecSat16 = struct {
-    fns: [2][4]Function, // [Out][0=n16, 1=n16f, 2=n32, 3=n32f]
-    shared_down: Function,
-    pair_n8: Function,
-    pair_n16: Function,
-};
-
 pub const Bm128 = struct {
     fns: [2][3]Function, // [Out][plain, cluster, fused]
     shared_down: Function,
@@ -123,7 +97,6 @@ pub const Set = struct {
     bm128: ?Bm128 = null,
     bm128x32: ?Bm128 = null,
     ix16: ?InlineXform16 = null,
-    dec_sat: ?DecSat16 = null,
     x_rot: DeviceBuffer,
 
     pub fn deinit(self: *Set) void {
@@ -195,20 +168,6 @@ fn loadBm128x32(l: *const q.Lane) ?Bm128 {
     return .{ .fns = fns, .shared_down = shared_down, .pair = pair };
 }
 
-fn loadDecSat(l: *const q.Lane) ?DecSat16 {
-    if (!decSatFrom(if (std.c.getenv(v24_qmmf_dec_sat_env)) |v| std.mem.span(v) else null)) return null;
-    var fns: [2][4]Function = undefined;
-    inline for ([_]q.Out{ .bf16, .f32 }, 0..) |out, oi| {
-        inline for (0..4) |ci| {
-            fns[oi][ci] = l.mod.function(decSatEntrySymbol(out, ci)) catch return null;
-        }
-    }
-    const shared_down = l.mod.function(shared_dec_sat_symbol) catch return null;
-    const pair_n8 = l.mod.function(pair_dec_sat_n8_symbol) catch return null;
-    const pair_n16 = l.mod.function(pair_dec_sat_n16_symbol) catch return null;
-    return .{ .fns = fns, .shared_down = shared_down, .pair_n8 = pair_n8, .pair_n16 = pair_n16 };
-}
-
 fn loadIx16(l: *const q.Lane) ?InlineXform16 {
     if (!decFuseFrom(if (std.c.getenv(v24_dec_fuse_env)) |v| std.mem.span(v) else null)) return null;
     const sm_full = q.sharedBytes(.rht4, 16);
@@ -259,9 +218,8 @@ pub fn load(l: *const q.Lane, d: *const Driver) !Set {
     const bm128 = loadBm128(l);
     const bm128x32 = loadBm128x32(l);
     const ix16 = loadIx16(l);
-    const dec_sat = loadDecSat(l);
     const x_rot = try DeviceBuffer.alloc(d, max_x_rot_bytes);
-    return .{ .xform = xform, .fns = fns, .shared_down = shared_down, .pair = pair, .bm128 = bm128, .bm128x32 = bm128x32, .ix16 = ix16, .dec_sat = dec_sat, .x_rot = x_rot };
+    return .{ .xform = xform, .fns = fns, .shared_down = shared_down, .pair = pair, .bm128 = bm128, .bm128x32 = bm128x32, .ix16 = ix16, .x_rot = x_rot };
 }
 
 /// PDL-overlapped B=64 RHT on X [m, k] (stride ldx) -> contiguous L2-resident x_rot [m, k].
@@ -321,51 +279,6 @@ pub fn matmulOut(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight
 }
 
 fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, part: u64) !void {
-    if (m <= 16 and set.ix16 == null) {
-        if (set.dec_sat) |ds| {
-            try xformX(set, s, x, ldx, m, w.k, false);
-            const sk = slices(w);
-            const use_reduce = sk > 1 and !l.clusters and part != 0;
-            const use_fuse = sk > 1 and !use_reduce;
-            const use_n16 = w.n <= 2048;
-            const cols: usize = if (use_n16) 16 else 32;
-            const ci: usize = (if (use_n16) @as(usize, 0) else 2) + @intFromBool(use_fuse);
-            var args: launch_.Args = .{};
-            args.add(set.x_rot.ptr);
-            args.add(w.codes);
-            args.add(w.scales);
-            args.add(w.row_scales);
-            args.add(y);
-            args.add(if (use_reduce) part else @as(u64, 0));
-            args.add(@as(i32, @intCast(m)));
-            args.add(@as(i32, @intCast(w.n)));
-            args.add(@as(i32, @intCast(w.k)));
-            args.add(@as(i32, @intCast(sk)));
-            args.add(@as(i32, @intCast(w.k)));
-            try launch_.launch(ds.fns[@backingInt(out)][ci], .{
-                .grid = .{ .x = @intCast((w.n + cols - 1) / cols), .y = 1, .z = if (use_reduce) sk else 1 },
-                .block = .{ .x = if (use_n16) 64 else 128, .y = 1, .z = 1 },
-                .shared = 0,
-                .cluster = null,
-                .pdl = false,
-            }, s, &args);
-            if (use_reduce) {
-                const total: usize = m * w.n;
-                var r: launch_.Args = .{};
-                r.add(part);
-                r.add(y);
-                r.add(@as(i64, @intCast(total)));
-                r.add(@as(i32, @intCast(sk)));
-                r.add(@as(f32, 1.0));
-                try launch_.launch(l.reduce[@backingInt(out)], .{
-                    .grid = .{ .x = @intCast((total + 255) / 256), .y = 1, .z = 1 },
-                    .block = .{ .x = 256, .y = 1, .z = 1 },
-                    .pdl = false,
-                }, s, &r);
-            }
-            return;
-        }
-    }
     const use_ix16 = m <= 16 and set.ix16 != null;
     if (!use_ix16) try xformX(set, s, x, ldx, m, w.k, false);
     const sk = slices(w);
@@ -424,35 +337,6 @@ fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, 
 pub fn matmulF32Slices(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, part: u64) !u32 {
     const set = l.rht4 orelse return error.FormatNotLoaded;
     if (w.mode != .rht4 or w.row_scales == 0 or m == 0 or m * @as(usize, w.k) * 2 > set.x_rot.len) return error.FormatMismatch;
-    if (m <= 16 and set.ix16 == null) {
-        if (set.dec_sat) |ds| {
-            try xformX(set, s, x, ldx, m, w.k, false);
-            const sk = slices(w);
-            const use_n16 = w.n <= 1024;
-            const cols: usize = if (use_n16) 16 else 32;
-            const ci: usize = if (use_n16) 0 else 2;
-            var args: launch_.Args = .{};
-            args.add(set.x_rot.ptr);
-            args.add(w.codes);
-            args.add(w.scales);
-            args.add(w.row_scales);
-            args.add(@as(u64, 0));
-            args.add(part);
-            args.add(@as(i32, @intCast(m)));
-            args.add(@as(i32, @intCast(w.n)));
-            args.add(@as(i32, @intCast(w.k)));
-            args.add(@as(i32, @intCast(sk)));
-            args.add(@as(i32, @intCast(w.k)));
-            try launch_.launch(ds.fns[@backingInt(q.Out.f32)][ci], .{
-                .grid = .{ .x = @intCast((w.n + cols - 1) / cols), .y = 1, .z = sk },
-                .block = .{ .x = if (use_n16) 64 else 128, .y = 1, .z = 1 },
-                .shared = 0,
-                .cluster = null,
-                .pdl = false,
-            }, s, &args);
-            return sk;
-        }
-    }
     const use_ix16 = m <= 16 and set.ix16 != null;
     if (!use_ix16) try xformX(set, s, x, ldx, m, w.k, false);
     const sk = slices(w);
@@ -500,26 +384,6 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
     var r0: usize = 0;
     while (r0 < m) : (r0 += chunk_rows) {
         const cm = @min(chunk_rows, m - r0);
-        if (cm <= 16 and set.ix16 == null) {
-            if (set.dec_sat) |ds| {
-                const cx = x + r0 * stride_x * 2;
-                try xformX(set, s, cx, stride_x, cm, w.k, false);
-                var a: launch_.Args = .{};
-                a.add(set.x_rot.ptr);
-                a.add(w.codes);
-                a.add(w.scales);
-                a.add(w.row_scales);
-                a.add(y + r0 * ldy * 4);
-                for ([_]usize{ cm, w.n, w.k, w.k, ldy }) |v| a.add(@as(i32, @intCast(v)));
-                try launch_.launch(ds.shared_down, .{
-                    .grid = .{ .x = @intCast((w.n + 15) / 16), .y = 1, .z = 1 },
-                    .block = .{ .x = 64, .y = 1, .z = 1 },
-                    .shared = 0,
-                    .pdl = false,
-                }, s, &a);
-                continue;
-            }
-        }
         const use_ix16 = cm <= 16 and set.ix16 != null;
         const cx = x + r0 * stride_x * 2;
         if (!use_ix16) try xformX(set, s, cx, stride_x, cm, w.k, false);
@@ -566,32 +430,6 @@ pub fn pairEligible(l: q.Lane, m: usize, w0: q.Weight, w1: q.Weight) bool {
 pub fn matmulPair(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w0: q.Weight, y0: u64, w1: q.Weight, y1: u64) !void {
     if (!pairEligible(l, m, w0, w1)) return error.FormatMismatch;
     const set = l.rht4.?;
-    if (m <= 16 and set.ix16 == null) {
-        if (set.dec_sat) |ds| {
-            try xformX(set, s, x, ldx, m, w0.k, false);
-            const use_n8 = w0.n <= 512;
-            const cols: usize = if (use_n8) 8 else 16;
-            const half_blocks = (w0.n + cols - 1) / cols;
-            var a: launch_.Args = .{};
-            a.add(set.x_rot.ptr);
-            a.add(w0.codes);
-            a.add(w0.scales);
-            a.add(w0.row_scales);
-            a.add(y0);
-            a.add(w1.codes);
-            a.add(w1.scales);
-            a.add(w1.row_scales);
-            a.add(y1);
-            for ([_]usize{ m, w0.n, w0.k, w0.k, half_blocks }) |v| a.add(@as(i32, @intCast(v)));
-            try launch_.launch(if (use_n8) ds.pair_n8 else ds.pair_n16, .{
-                .grid = .{ .x = @intCast(2 * half_blocks), .y = 1, .z = 1 },
-                .block = .{ .x = if (use_n8) 32 else 64, .y = 1, .z = 1 },
-                .shared = 0,
-                .pdl = false,
-            }, s, &a);
-            return;
-        }
-    }
     const use_ix16 = m <= 16 and set.ix16 != null;
     if (!use_ix16) try xformX(set, s, x, ldx, m, w0.k, false);
     const use_2cta = m > 64 and set.bm128x32 != null;
@@ -868,7 +706,6 @@ test "V24 Strike 4A inline RHT4 BM=16 skips tf_rht4_xform_x on all 4 decode path
     for (0..4) |i| set.pair[i] = .{ .d = &d, .handle = @ptrFromInt(300 + i) };
     set.bm128 = null;
     set.bm128x32 = null;
-    set.dec_sat = null;
     set.ix16 = .{
         .fns = .{
             .{ .{ .d = &d, .handle = @ptrFromInt(900) }, .{ .d = &d, .handle = @ptrFromInt(901) }, .{ .d = &d, .handle = @ptrFromInt(902) }, .{ .d = &d, .handle = @ptrFromInt(903) } },
@@ -911,116 +748,5 @@ test "V24 Strike 4A inline RHT4 BM=16 skips tf_rht4_xform_x on all 4 decode path
     Trace.calls = 0;
     try matmulOut(lane, s, 0x1000, out_proj.k, 17, out_proj, 0x2000, .bf16, 0);
     try t.expectEqual(@as(usize, 2), Trace.calls);
-    try t.expectEqual(@as(usize, 108), Trace.last_id);
-}
-
-test "V24 Wave-2B QMMF_DEC_SAT: default OFF, zero-SMEM wave-saturated grids on all 4 M<=16 paths" {
-    const t = std.testing;
-    const abi = @import("abi.zig");
-    try t.expect(!decSatFrom(null));
-    try t.expect(!decSatFrom("0"));
-    try t.expect(decSatFrom("1"));
-    try t.expect(decSatFrom("on"));
-    try t.expectEqualStrings("tf_qmmf_rht4_dec_n16_bf16", decSatEntrySymbol(.bf16, 0));
-    try t.expectEqualStrings("tf_qmmf_rht4_dec_n16f_bf16", decSatEntrySymbol(.bf16, 1));
-    try t.expectEqualStrings("tf_qmmf_rht4_dec_n32_bf16", decSatEntrySymbol(.bf16, 2));
-    try t.expectEqualStrings("tf_qmmf_rht4_dec_n32_f32", decSatEntrySymbol(.f32, 2));
-
-    const Trace = struct {
-        var calls: usize = 0;
-        var last_id: usize = 0;
-        var last_gx: c_uint = 0;
-        var last_gz: c_uint = 0;
-        var last_bx: c_uint = 0;
-        var last_smem: c_uint = 0;
-        fn run(f: abi.Function, gx: c_uint, _: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, smem: c_uint, _: abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) abi.Result {
-            calls += 1;
-            last_id = @intFromPtr(f);
-            last_gx = gx;
-            last_gz = gz;
-            last_bx = bx;
-            last_smem = smem;
-            return abi.success;
-        }
-    };
-    var d: Driver = undefined;
-    d.api.cuLaunchKernel = Trace.run;
-    const s: Stream = .{ .d = &d, .handle = null };
-    var set: Set = undefined;
-    set.xform = .{ .d = &d, .handle = @ptrFromInt(1) };
-    for (0..2) |oi| for (0..15) |vi| {
-        set.fns[oi][vi] = .{ .d = &d, .handle = @ptrFromInt(100 + oi * 20 + vi) };
-    };
-    for (0..5) |i| set.shared_down[i] = .{ .d = &d, .handle = @ptrFromInt(200 + i) };
-    for (0..4) |i| set.pair[i] = .{ .d = &d, .handle = @ptrFromInt(300 + i) };
-    set.bm128 = null;
-    set.bm128x32 = null;
-    set.ix16 = null;
-    set.dec_sat = .{
-        .fns = .{
-            .{ .{ .d = &d, .handle = @ptrFromInt(800) }, .{ .d = &d, .handle = @ptrFromInt(801) }, .{ .d = &d, .handle = @ptrFromInt(802) }, .{ .d = &d, .handle = @ptrFromInt(803) } },
-            .{ .{ .d = &d, .handle = @ptrFromInt(810) }, .{ .d = &d, .handle = @ptrFromInt(811) }, .{ .d = &d, .handle = @ptrFromInt(812) }, .{ .d = &d, .handle = @ptrFromInt(813) } },
-        },
-        .shared_down = .{ .d = &d, .handle = @ptrFromInt(820) },
-        .pair_n8 = .{ .d = &d, .handle = @ptrFromInt(830) },
-        .pair_n16 = .{ .d = &d, .handle = @ptrFromInt(831) },
-    };
-    set.x_rot = .{ .d = &d, .ptr = 0x5000, .len = max_x_rot_bytes };
-    var lane: q.Lane = undefined;
-    lane.clusters = true;
-    lane.rht4 = set;
-
-    const lin_proj: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 12352, .k = 2048, .npad = 12416 };
-    const out_proj: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 2048, .k = 4096, .npad = 2048 };
-    const hc_down: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 260, .k = 8192, .npad = 384 };
-    const sh_gate: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 512, .k = 2048, .npad = 512 };
-    const sh_down: q.Weight = .{ .mode = .rht4, .codes = 10, .scales = 20, .row_scales = 30, .n = 2048, .k = 512, .npad = 2048 };
-
-    // lin_proj (N=12352, SK=1) -> n32_bf16, 386 CTAs, 128T, 0 B SMEM
-    Trace.calls = 0;
-    try matmulOut(lane, s, 0x1000, lin_proj.k, 1, lin_proj, 0x2000, .bf16, 0);
-    try t.expectEqual(@as(usize, 2), Trace.calls);
-    try t.expectEqual(@as(usize, 802), Trace.last_id);
-    try t.expectEqual(@as(c_uint, 386), Trace.last_gx);
-    try t.expectEqual(@as(c_uint, 128), Trace.last_bx);
-    try t.expectEqual(@as(c_uint, 0), Trace.last_smem);
-
-    // out_proj (N=2048, SK=4) -> n16f_bf16, 128 CTAs, 64T, 0 B SMEM
-    Trace.calls = 0;
-    try matmulOut(lane, s, 0x1000, out_proj.k, 1, out_proj, 0x2000, .bf16, 0);
-    try t.expectEqual(@as(usize, 801), Trace.last_id);
-    try t.expectEqual(@as(c_uint, 128), Trace.last_gx);
-    try t.expectEqual(@as(c_uint, 64), Trace.last_bx);
-    try t.expectEqual(@as(c_uint, 0), Trace.last_smem);
-
-    // hc_down F32 slices (N=260, SK=8) -> n16_f32, 17x8 = 136 CTAs, 64T, 0 B SMEM
-    Trace.calls = 0;
-    const sk = try matmulF32Slices(lane, s, 0x1000, hc_down.k, 1, hc_down, 0x3000);
-    try t.expectEqual(@as(u32, 8), sk);
-    try t.expectEqual(@as(usize, 810), Trace.last_id);
-    try t.expectEqual(@as(c_uint, 17), Trace.last_gx);
-    try t.expectEqual(@as(c_uint, 8), Trace.last_gz);
-    try t.expectEqual(@as(c_uint, 64), Trace.last_bx);
-    try t.expectEqual(@as(c_uint, 0), Trace.last_smem);
-
-    // sh_down strided (N=2048, SK=1) -> shared_rht4_dec_n16, 128 CTAs, 64T, 0 B SMEM
-    Trace.calls = 0;
-    try matmulF32Strided(lane, s, 0x1000, sh_down.k, 4, sh_down, 0x3000, 18432);
-    try t.expectEqual(@as(usize, 820), Trace.last_id);
-    try t.expectEqual(@as(c_uint, 128), Trace.last_gx);
-    try t.expectEqual(@as(c_uint, 64), Trace.last_bx);
-    try t.expectEqual(@as(c_uint, 0), Trace.last_smem);
-
-    // sh_gate/up pair (N=512, SK=1) -> pair_dec_n8, 128 CTAs, 32T, 0 B SMEM
-    Trace.calls = 0;
-    try matmulPair(lane, s, 0x1000, sh_gate.k, 1, sh_gate, 0x3000, sh_gate, 0x4000);
-    try t.expectEqual(@as(usize, 830), Trace.last_id);
-    try t.expectEqual(@as(c_uint, 128), Trace.last_gx);
-    try t.expectEqual(@as(c_uint, 32), Trace.last_bx);
-    try t.expectEqual(@as(c_uint, 0), Trace.last_smem);
-
-    // M = 17 falls back cleanly to BM=32
-    Trace.calls = 0;
-    try matmulOut(lane, s, 0x1000, out_proj.k, 17, out_proj, 0x2000, .bf16, 0);
     try t.expectEqual(@as(usize, 108), Trace.last_id);
 }
