@@ -1850,6 +1850,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_thor_head1b_stage1_m32_v
 // Fast vectorized -inf fill for out_logits [M, V] bf16 (only launched when full-row scatter is needed, e.g. k > 1 or best_out == 0).
 // Grid: min(240, (total_elems/8 + 255)/256), Block: 256.
 
+#include "thor_head1b_v25_lut.cuh"
+#include "thor_head1b_v25_lut2.cuh"
+
 extern "C" __global__ void __launch_bounds__(128, 8) tf_thor_head1b_stage1_m1_v24v2_k(
     const __half2* __restrict__ X_had_h2, const float* __restrict__ X_sc,
     const uint4* __restrict__ W_q3_hot, const uint32_t* __restrict__ W_s3_hot,
@@ -3573,4 +3576,26 @@ extern "C" __global__ void __launch_bounds__(256) tf_thor_soa16_pick_topk_k(
             out_m[col] = ninf;
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 10) tf_thor_head1b_stage1_m1_v25_lut_k(
+    const __half2* __restrict__ X_had_h2, const float* __restrict__ X_sc,
+    const uint4* __restrict__ W_q3_hot, const uint32_t* __restrict__ W_s3_hot,
+    const int32_t* __restrict__ W_hot_ids, int hot_total, float ws2_3b,
+    const uint4* __restrict__ W_q1, const __half* __restrict__ W_rs1,
+    const int32_t* __restrict__ W_cold_ids, uint64_t* __restrict__ cta_top32, int M, int V_r
+) {
+    thor_head1b_v25::stage1_v25_lut_impl<1>(
+        X_had_h2, X_sc, W_q3_hot, W_s3_hot, W_hot_ids, hot_total, ws2_3b, W_q1, W_rs1, W_cold_ids, cta_top32, M, V_r);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 8) tf_thor_head1b_stage1_m4_v25_lut_k(
+    const __half2* __restrict__ X_had_h2, const float* __restrict__ X_sc,
+    const uint4* __restrict__ W_q3_hot, const uint32_t* __restrict__ W_s3_hot,
+    const int32_t* __restrict__ W_hot_ids, int hot_total, float ws2_3b,
+    const uint4* __restrict__ W_q1, const __half* __restrict__ W_rs1,
+    const int32_t* __restrict__ W_cold_ids, uint64_t* __restrict__ cta_top32, int M, int V_r
+) {
+    thor_head1b_v25::stage1_v25_lut_impl<4>(
+        X_had_h2, X_sc, W_q3_hot, W_s3_hot, W_hot_ids, hot_total, ws2_3b, W_q1, W_rs1, W_cold_ids, cta_top32, M, V_r);
 }

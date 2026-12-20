@@ -812,9 +812,21 @@ pub fn Pass(comptime Tri: type) type {
         media_rope_ready: bool = false,
         /// V17-B1: when Layer-39 dead-tail skip compacts `[n - need .. n) -> [0 .. need)`, records original chunk `n`.
         l39_orig_rows: usize = 0,
+        /// V25 Wave-2 HC+RHT4: device ptr of BF16 `x` whose pre-rotated Block-64 RHT sits in `qmmf_rht4.Set.x_rot` (0 = none).
+        rht4_ready_x: u64 = 0,
         split: enum { full, pre_ple, post_ple } = .full,
         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
+            const ready_x = self.rht4_ready_x;
+            self.rht4_ready_x = 0;
+            if (ready_x != 0 and ready_x == x and part != self.s.part and m > 0 and m <= 16 and sk == 1 and w.exl3 == null) {
+                if (w.native) |nw| {
+                    if (nw.mode == .rht4 and self.k.native_lane.rht4 != null) {
+                        try cuda.qmmf_rht4.matmulOutPreRotated(self.k.native_lane, self.stream, x, w.k, m, nw, out, .bf16, self.s.native_part);
+                        return 1;
+                    }
+                }
+            }
             // V15-C2b: when thor_lane owns an RHT4 out_proj at M >= 128, route directly to cuBLASLt NVFP4/MXFP8
             // instead of letting zs.lane fall into qmmf_rht4.matmulF32Slices (which bypasses thor_lane at m <= 512).
             if (part == self.s.part and sk > 1 and self.zero_slices and w.exl3 == null and thorTakesF32Out(self.k, self.stream, m, w)) {

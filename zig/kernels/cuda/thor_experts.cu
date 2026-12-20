@@ -3,6 +3,7 @@
 #include "thor_experts_body.cuh"
 #include "thor_experts_exp.cuh"
 #include "thor_experts_w4a4.cuh"
+#include "thor_experts_v25_nat.cuh"
 
 using namespace tf_thor;
 
@@ -540,3 +541,22 @@ tf_thor_down_dec16_v24(const __nv_bfloat16* __restrict__ X, int x_stride, const 
   tf_thor_w4a4::body_down_dec_v24_impl<true>(X, x_stride, W_fp4, W_sfa, scale, KG, NB, items, counts, members, out, N,
                                              skip, n_items, dyn_ctr);
 }
+
+// ==============================================================================================================
+// V25 Worker A2/A3 (`TF_THOR_V25_EXPERTS_2CTA=1..3`, default OFF):
+//   2-CTA/SM 480T native pre-packed W4A16 decode (96 KiB SMEM, 256 TMEM cols, <=64 regs, bit-exact KPP=8).
+// ==============================================================================================================
+#define TF_THOR_NAT16_V25(NAME, GATED, Y16) \
+  extern "C" __global__ void __launch_bounds__(tf_thor_v25::V25_THREADS, 2) \
+      NAME(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint8_t* __restrict__ W_sfa, \
+           const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, \
+           const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N, \
+           float limit, int skip, int n_items, const __grid_constant__ CUtensorMap tmx_w_fp4, \
+           int* __restrict__ dyn_ctr) { \
+    tf_thor_v25::body_nat16_v25<GATED, Y16>(X, x_stride, slots, W_sfa, scale, KG, NB, items, counts, members, out, N, \
+                                            limit, skip, n_items, &tmx_w_fp4, dyn_ctr); \
+  }
+
+TF_THOR_NAT16_V25(tf_thor_up16_nat_v25, true, false)
+TF_THOR_NAT16_V25(tf_thor_down16_nat_v25, false, false)
+TF_THOR_NAT16_V25(tf_thor_down16_16_nat_v25, false, true)

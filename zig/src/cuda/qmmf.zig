@@ -296,6 +296,7 @@ pub const Lane = struct {
     bm128: ?Bm128Set = null, // TF_THOR_V164_QMMF_BM128=1: 128-row weight-reuse tiles (M > 64, 256 threads)
     bm128x32: ?Bm128Set = null, // TF_THOR_V165_QMMF_2CTA=1: 2-CTA/SM 128x32 tiles (M > 64, 256 threads, <=128 regs)
     rht4: ?@import("qmmf_rht4.zig").Set = null, // TF_THOR_{DENSE,HC}_RHT4: fused B=64 RHT + NVFP4 decode kernels
+    v25: ?@import("qmmf_v25.zig").Set = null, // TF_THOR_V25_QMMF_SPLITK: V25 deterministic MXFP8 Split-K decode
     half_below: usize = half_below_default,
     shared_down: [4]Function = undefined,
     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
@@ -350,6 +351,7 @@ pub const Lane = struct {
         l.bm128 = loadBm128(mod);
         l.bm128x32 = loadBm128x32(mod);
         @import("qmmf_rht4.zig").apply(&l, d);
+        @import("qmmf_v25.zig").apply(&l, d);
         return l;
     }
 
@@ -405,6 +407,9 @@ pub const Lane = struct {
     pub fn matmulOut(l: Lane, s: Stream, x: u64, ldx: usize, m: usize, w: Weight, y: u64, out: Out, part: u64) !void {
         if (m >= 64 and (w.mode == .fp4 or w.mode == .mxfp8 or w.mode == .bf16 or w.mode == .rht4)) if (l.thor) |t| if (t.takesOut(s, m, w, if (m == 1) w.k else ldx, out)) return t.run(s, x, if (m == 1) w.k else ldx, m, w, y, out);
         if (w.mode == .rht4) return @import("qmmf_rht4.zig").matmulOut(l, s, x, ldx, m, w, y, out, part);
+        if (@import("qmmf_v25.zig").splitKEnabled() and m > 0 and m <= 16 and w.mode == .mxfp8 and !l.usesPrompt(m, w)) {
+            if (l.v25) |v25| if (try @import("qmmf_v25.zig").dispatchMxfp8(v25, l, s, x, ldx, m, w, y, out, part)) return;
+        }
         const p = planFor(m, w, l.clusters);
         if (p.reduce and part == 0) return error.MissingLanePart;
         const set = (if (out == .f32) l.f32_fns else l.fns)[modeIndex(w.mode)];
@@ -926,4 +931,4 @@ test "V16.4 BM=128 symbols, SMEM, default-OFF invariance, and 65..128 weight-reu
     try t.expectEqual(@as(u32, 256), Trace.bx);
     try t.expectEqual(sharedBytes2Cta(.mxfp8), Trace.smem);
 }
-test { _ = @import("qmmf_many.zig"); _ = @import("qmmf_rht4.zig"); }
+test { _ = @import("qmmf_many.zig"); _ = @import("qmmf_rht4.zig"); _ = @import("qmmf_v25.zig"); }

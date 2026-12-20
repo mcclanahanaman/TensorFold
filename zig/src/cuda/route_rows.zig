@@ -80,6 +80,57 @@ pub fn v24DecFusedEligible(has_v24: bool, rows: usize, d: usize, experts: usize,
         experts <= 256 and top_k <= 32 and rows * d * 2 <= v24_dec_max_smem;
 }
 
+/// V25 Wave-3: M=1 0-ULP bit-exact direct-streaming MMA fused decode router (`TF_THOR_V25_ROUTE_MMA4W=1`).
+/// Strictly gated to `rows == 1` (default `GEOM=33`, `PF=4`; optional `TF_THOR_V25_ROUTE_MMA4W_GEOM=33|65`, `TF_THOR_V25_ROUTE_MMA4W_PF=2|3|4`).
+pub const v25_mma4w_env = "TF_THOR_V25_ROUTE_MMA4W";
+pub const v25_mma4w_geom_env = "TF_THOR_V25_ROUTE_MMA4W_GEOM";
+pub const v25_mma4w_pf_env = "TF_THOR_V25_ROUTE_MMA4W_PF";
+pub const v25_mma4w_max_smem: u32 = 4096 * 2; // M=1 up to D=4096 (`4,096 B` at D=2048)
+
+pub const V25Mma4wGeom = enum(u8) { g33 = 33, g65 = 65 };
+
+pub fn v25Mma4wWanted(v: ?[]const u8) bool {
+    const raw = v orelse return false;
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or
+        std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "mma");
+}
+
+pub fn v25Mma4wGeomFrom(v: ?[]const u8) V25Mma4wGeom {
+    const raw = v orelse return .g33;
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return if (std.mem.eql(u8, t, "65")) .g65 else .g33;
+}
+
+pub fn v25Mma4wPfFrom(v: ?[]const u8, geom: V25Mma4wGeom) u8 {
+    const raw = v orelse return 4;
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.mem.eql(u8, t, "2")) return 2;
+    if (geom == .g33 and std.mem.eql(u8, t, "3")) return 3;
+    return 4;
+}
+
+pub fn v25Mma4wSymbol(geom: V25Mma4wGeom, pf: u8) [:0]const u8 {
+    return switch (geom) {
+        .g33 => switch (pf) {
+            2 => "tf_route_dec_mma33_pf2_m1_v25",
+            3 => "tf_route_dec_mma33_pf3_m1_v25",
+            else => "tf_route_dec_mma33_pf4_m1_v25",
+        },
+        .g65 => if (pf == 2) "tf_route_dec_mma65_pf2_m1_v25" else "tf_route_dec_mma65_pf4_m1_v25",
+    };
+}
+
+pub fn v25Mma4wGridX(geom: V25Mma4wGeom, need: usize) u32 {
+    const exp_per_cta: usize = if (geom == .g65) 4 else 8;
+    return @intCast(@max(@as(usize, 1), (need + exp_per_cta - 1) / exp_per_cta));
+}
+
+pub fn v25Mma4wEligible(has_v25: bool, rows: usize, d: usize, experts: usize, top_k: usize) bool {
+    return has_v25 and rows == 1 and d >= 16 and d % 16 == 0 and
+        experts >= 1 and experts <= 256 and top_k >= 1 and top_k <= 32 and d * 2 <= v25_mma4w_max_smem;
+}
+
 pub const v22_route_opt_env = "TF_THOR_V22_ROUTE_OPT";
 pub const v22_route_shared: u32 = 3 * (128 * 64 * 2 + 256 * 64 * 2) + 18 * 8 + 48; // 147,648 B (144.19 KiB)
 
@@ -205,6 +256,8 @@ pub const RouteRows = struct {
     v164_route_wide: bool = false,
     dec_fused_v24: ?[4]Function = null,
     dec_ctr: ?memory.DeviceBuffer = null,
+    v25_mma4w_geom: V25Mma4wGeom = .g33,
+    dec_mma4w_v25: ?Function = null,
 
     pub fn load(d: *const Driver) !RouteRows {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -346,6 +399,20 @@ pub const RouteRows = struct {
                 } else |_| {}
             } else |_| {}
         }
+        const v25_mma4w_geom = v25Mma4wGeomFrom(if (std.c.getenv(v25_mma4w_geom_env)) |v| std.mem.span(v) else null);
+        const v25_mma4w_pf = v25Mma4wPfFrom(if (std.c.getenv(v25_mma4w_pf_env)) |v| std.mem.span(v) else null, v25_mma4w_geom);
+        var dec_mma4w_v25: ?Function = null;
+        if (v25Mma4wWanted(if (std.c.getenv(v25_mma4w_env)) |v| std.mem.span(v) else null)) {
+            if (mod.function(v25Mma4wSymbol(v25_mma4w_geom, v25_mma4w_pf))) |fm1| {
+                dec_mma4w_v25 = fm1;
+                if (dec_ctr == null) {
+                    var ctr = try memory.DeviceBuffer.alloc(d, 64);
+                    errdefer ctr.free();
+                    try ctr.fill8(0, null);
+                    dec_ctr = ctr;
+                }
+            } else |_| {}
+        }
         const r: RouteRows = .{
             .mod = mod,
             .logits_fn = try mod.function("tf_route_logits"),
@@ -378,6 +445,8 @@ pub const RouteRows = struct {
             .v164_route_wide = v164_wide,
             .dec_fused_v24 = dec_fused_v24,
             .dec_ctr = dec_ctr,
+            .v25_mma4w_geom = v25_mma4w_geom,
+            .dec_mma4w_v25 = dec_mma4w_v25,
         };
         try r.few_fn.allowDynamicShared(few_shared);
         try r.wide_fn.allowDynamicShared(wide_shared);
@@ -643,6 +712,24 @@ pub const RouteRows = struct {
                 .grid = .{ .x = @intCast((rows + 127) / 128), .y = 1, .z = 1 },
                 .block = .{ .x = tc_route_threads },
                 .shared = tc_route_shared,
+            }, s, &a);
+            return;
+        }
+        if (v25Mma4wEligible(g.dec_mma4w_v25 != null and g.dec_ctr != null, rows, d, experts, top_k)) {
+            var a: launch_.Args = .{};
+            a.add(x);
+            a.add(w);
+            a.add(l_scratch);
+            for ([_]usize{ d, experts, top_k }) |v| a.add(@as(i32, @intCast(v)));
+            a.add(picks);
+            a.add(wts);
+            a.add(@as(i32, @intCast(slots)));
+            a.add(@as(i32, @intFromBool(shared)));
+            a.add(g.dec_ctr.?.ptr);
+            try launch_.launch(g.dec_mma4w_v25.?, .{
+                .grid = .{ .x = v25Mma4wGridX(g.v25_mma4w_geom, need), .y = 1, .z = 1 },
+                .block = .{ .x = 32 },
+                .shared = @intCast(d * 2),
             }, s, &a);
             return;
         }
@@ -929,4 +1016,27 @@ test "V24 Strike 4B fused 20-SM decode router: default OFF, eligibility, and SME
     try t.expect(!v24DecFusedEligible(true, 16, 4096, 256, 8));
     try t.expectEqual(@as(u32, 65536), v24_dec_max_smem);
     try t.expect(2 * v24_dec_max_smem <= 227 * 1024);
+}
+
+test "V25 Wave-3 M=1 0-ULP MMA decode router: default OFF, rows==1 gate, GEOM=33 default" {
+    const t = std.testing;
+    try t.expect(!v25Mma4wWanted(null));
+    try t.expect(!v25Mma4wWanted("0"));
+    try t.expect(!v25Mma4wWanted("2"));
+    try t.expect(v25Mma4wWanted("1"));
+    try t.expect(v25Mma4wWanted("mma"));
+    try t.expectEqual(V25Mma4wGeom.g33, v25Mma4wGeomFrom(null));
+    try t.expectEqual(V25Mma4wGeom.g65, v25Mma4wGeomFrom("65"));
+    try t.expectEqual(@as(u8, 4), v25Mma4wPfFrom(null, .g33));
+    try t.expectEqual(@as(u8, 2), v25Mma4wPfFrom("2", .g33));
+    try t.expectEqual(@as(u8, 3), v25Mma4wPfFrom("3", .g33));
+    try t.expectEqual(@as(u32, 33), v25Mma4wGridX(.g33, 257));
+    try t.expectEqual(@as(u32, 65), v25Mma4wGridX(.g65, 257));
+    try t.expectEqualStrings("tf_route_dec_mma33_pf4_m1_v25", v25Mma4wSymbol(.g33, 4));
+    try t.expectEqualStrings("tf_route_dec_mma33_pf2_m1_v25", v25Mma4wSymbol(.g33, 2));
+    try t.expect(v25Mma4wEligible(true, 1, 2048, 256, 8));
+    try t.expect(!v25Mma4wEligible(false, 1, 2048, 256, 8));
+    for ([_]usize{ 0, 2, 4, 6, 8, 16 }) |m| {
+        try t.expect(!v25Mma4wEligible(true, m, 2048, 256, 8));
+    }
 }

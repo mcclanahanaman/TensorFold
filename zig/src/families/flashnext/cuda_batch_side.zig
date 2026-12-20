@@ -70,11 +70,23 @@ pub fn shouldUseThorDown(
 }
 
 /// The shared expert over the pass's `n` rows on `st`: gate and up from the MoE input, SwiGLU, down, into y's slot.
+fn takeRht4ReadyX(pass: anytype) u64 {
+    const PassT = switch (@typeInfo(@TypeOf(pass))) {
+        .pointer => |ptr| ptr.child,
+        else => @TypeOf(pass),
+    };
+    if (comptime !@hasField(PassT, "rht4_ready_x")) return 0;
+    const prev = pass.rht4_ready_x;
+    pass.rht4_ready_x = 0;
+    return prev;
+}
+
 pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
     const s = pass.s;
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
     const tiles = @import("cuda_tiles.zig");
     const thor = pass.k.native_lane.thor;
+    const ready_x = takeRht4ReadyX(pass);
     if (native.shared[0].exl3 != null or native.shared[1].exl3 != null) {
         const ex_s = if (st.handle != pass.stream.handle) tiles.Exl3Scratch.fromShared(s) else tiles.Exl3Scratch.from(s);
         if (native.shared[0].exl3 != null) {
@@ -91,7 +103,11 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
         const w0 = native.shared[0].native.?;
         const w1 = native.shared[1].native.?;
         if (!shouldUseThorPair(thor, st, n, w0, w1) and cuda.qmmf_rht4.pairEligible(pass.k.native_lane, n, w0, w1)) {
-            try cuda.qmmf_rht4.matmulPair(pass.k.native_lane, st, s.mixed, dims, n, w0, s.shared_gate, w1, s.shared_up);
+            if (ready_x != 0 and ready_x == s.mixed and n > 0 and n <= 16) {
+                try cuda.qmmf_rht4.matmulPairPreRotated(pass.k.native_lane, st, s.mixed, dims, n, w0, s.shared_gate, w1, s.shared_up);
+            } else {
+                try cuda.qmmf_rht4.matmulPair(pass.k.native_lane, st, s.mixed, dims, n, w0, s.shared_gate, w1, s.shared_up);
+            }
         } else {
             try pass.k.nativeMatmul(st, s.mixed, dims, n, w0, s.shared_gate, s.native_part, .bf16);
             try pass.k.nativeMatmul(st, s.mixed, dims, n, w1, s.shared_up, s.native_part, .bf16);
@@ -107,10 +123,29 @@ pub fn run(pass: anytype, st: cuda.Stream, native: anytype, n: usize) !void {
             fused_swiglu = try thor.?.runFusedSharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width, w2, out_kind);
         }
     }
-    if (!fused_swiglu) {
+    const GlueT = switch (@typeInfo(@TypeOf(glue))) {
+        .pointer => |ptr| ptr.child,
+        else => @TypeOf(glue),
+    };
+    const glue_rht4_fuse = if (comptime @hasField(GlueT, "v25_hc_rht4_fuse")) glue.v25_hc_rht4_fuse else false;
+    var swiglu_rht4_ready = false;
+    if (!fused_swiglu and n > 0 and n <= 16 and glue_rht4_fuse and native.shared[2].exl3 == null) {
+        const w2 = native.shared[2].native.?;
+        const thor_pass = @import("cuda_thor_pass.zig");
+        const thor_down = shouldUseThorDown(thor, st, n, w2, native.shared_width, .f32);
+        const strided_eligible = w2.n == dims and cuda.qmmf_shared.eligible(pass.k.native_lane, n, w2, native.shared_width, s.slots * dims);
+        const is_prompt = if (comptime @hasField(@TypeOf(pass.*), "hooks")) pass.hooks.prompt else false;
+        const direct_down = shouldUseDirectSharedDown(is_prompt, thor_pass.wantsSharedDirect(pass, st, native.world, n), thor_down, strided_eligible);
+        if (!thor_down and strided_eligible and !direct_down and w2.mode == .rht4) {
+            if (cuda.qmmf_rht4.xRotPtr(pass.k.native_lane)) |x_rot| {
+                swiglu_rht4_ready = try glue.sharedSwiGLURht4V25(st, s.shared_gate, s.shared_up, s.shared_act, x_rot, n, native.shared_width);
+            }
+        }
+    }
+    if (!fused_swiglu and !swiglu_rht4_ready) {
         try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, native.shared_width);
     }
-    try down(pass, st, s.shared_act, native, n);
+    try downMode(pass, st, s.shared_act, native, n, swiglu_rht4_ready);
 }
 
 /// Whether `down` writes directly to `s.shared_out` (setting `pass.shared_direct = true`, skipping `fn_shared_scatter`).
@@ -124,6 +159,10 @@ pub fn shouldUseDirectSharedDown(is_prompt: bool, wants_direct: bool, thor_down:
 
 /// The whole shared down into y's slot at any eligible rows (faster than the prompt tile and scatter); else scatter.
 pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize) !void {
+    return downMode(pass, st, input, native, n, false);
+}
+
+fn downMode(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize, pre_rotated: bool) !void {
     const s = pass.s;
     const thor_pass = @import("cuda_thor_pass.zig");
     thor_pass.setSharedBf16(pass, false);
@@ -153,8 +192,12 @@ pub fn down(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usiz
         thor_pass.setSharedBf16(pass, sh_bf16);
         return;
     }
-    if (!thor_down and strided_eligible)
+    if (!thor_down and strided_eligible) {
+        if (pre_rotated and w.mode == .rht4) {
+            return cuda.qmmf_rht4.matmulF32StridedPreRotated(pass.k.native_lane, st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+        }
         return pass.k.native_lane.matmulF32Strided(st, input, native.shared_width, n, w, s.y + (s.slots - 1) * dims * 4, s.slots * dims);
+    }
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
     try pass.k.nativeMatmul(st, input, native.shared_width, n, w, s.shared_out, s.native_part, .f32);
     try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);

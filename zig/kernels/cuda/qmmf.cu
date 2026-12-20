@@ -545,6 +545,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_qmmf_rht4_pair_128x32(
         M, N, K, 1, npad, ldx, group, N, second ? (bx - half_blocks) : bx);
 }
 
+#include "qmmf_v25.cuh"
+
 }
 
 #if defined(TF_NATIVE_FP_DECODE)

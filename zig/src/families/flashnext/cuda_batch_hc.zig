@@ -58,6 +58,70 @@ fn tryAcquireDownPrequant(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) ?@im
     return null;
 }
 
+fn setRht4ReadyX(pass: anytype, ptr: u64) void {
+    const PassT = switch (@typeInfo(@TypeOf(pass))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(pass),
+    };
+    if (comptime @hasField(PassT, "rht4_ready_x")) pass.rht4_ready_x = ptr;
+}
+
+fn takeRht4ReadyX(pass: anytype) u64 {
+    const PassT = switch (@typeInfo(@TypeOf(pass))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(pass),
+    };
+    if (comptime !@hasField(PassT, "rht4_ready_x")) return 0;
+    const prev = pass.rht4_ready_x;
+    pass.rht4_ready_x = 0;
+    return prev;
+}
+
+fn downRht4RotPtr(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) ?u64 {
+    if (r0 != 0 or dims != 2048 or streams != 4 or n == 0 or n > 16) return null;
+    const g = pass.tri.own orelse return null;
+    if (!g.v25_hc_rht4_fuse) return null;
+    const down = hc_w.down.native orelse return null;
+    if (down.mode != .rht4 or down.k != wide or down.row_scales == 0) return null;
+    return @import("cuda").qmmf_rht4.xRotPtr(pass.k.native_lane);
+}
+
+fn mixedRht4RotPtr(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) ?u64 {
+    if (r0 != 0 or dims != 2048 or streams != 4 or n == 0 or n > 16 or hc_w.scale.ptr == 0) return null;
+    const g = pass.tri.own orelse return null;
+    if (!g.v25_hc_rht4_fuse) return null;
+    const cuda = @import("cuda");
+    const x_rot = cuda.qmmf_rht4.xRotPtr(pass.k.native_lane) orelse return null;
+    const PassT = switch (@typeInfo(@TypeOf(pass))) {
+        .pointer => |p| p.child,
+        else => @TypeOf(pass),
+    };
+    if (comptime !@hasField(PassT, "m")) return null;
+    const ModelT = switch (@typeInfo(@FieldType(PassT, "m"))) {
+        .pointer => |p| p.child,
+        else => @FieldType(PassT, "m"),
+    };
+    if (comptime !@hasField(ModelT, "layers")) return null;
+    for (pass.m.layers) |*lw| {
+        if (lw.attn_hc.scale.ptr == hc_w.scale.ptr) {
+            if (lw.proj.exl3 != null) return null;
+            const pw = lw.proj.native orelse return null;
+            if (pw.mode != .rht4 or pw.k != dims or pw.row_scales == 0) return null;
+            return x_rot;
+        }
+        if (lw.mlp_hc.scale.ptr == hc_w.scale.ptr) {
+            const ne = lw.native_experts orelse return null;
+            if (ne.split_shared or ne.world != 1) return null;
+            if (ne.shared[0].exl3 != null or ne.shared[1].exl3 != null) return null;
+            const w0 = ne.shared[0].native orelse return null;
+            const w1 = ne.shared[1].native orelse return null;
+            if (!cuda.qmmf_rht4.pairEligible(pass.k.native_lane, n, w0, w1)) return null;
+            return x_rot;
+        }
+    }
+    return null;
+}
+
 const MixedPrequant = struct {
     wq: @import("cuda").thor_lane.WeightQuantSlice,
     uses: u8,
@@ -119,6 +183,7 @@ fn tryAcquireMixedPrequant(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) ?Mi
 /// The pass's pending writeback with hc_w's normalize in the same launch: the normed rows readoutNative reads.
 pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     const cuda = @import("cuda");
+    setRht4ReadyX(pass, 0);
     const s = pass.s;
     const dummy = s.dummy;
     const h = s.h + r0 * wide * 2;
@@ -132,6 +197,12 @@ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
             if (tryAcquireDownPrequant(pass, hc_w, r0, n)) |wq| {
                 if (try pass.tri.own.?.hcWritebackNormMode0D8LeanQuant(pass.stream, h, pss, scale, norm, wq.slice.x_q, wq.slice.x_sf, cuda.thor_lane.nvfp4_act_gs, wq.kind, eps, n)) {
                     pass.k.native_lane.thor.?.publishPrequant(pass.stream, norm, wide, n, wide, wq.slice.x_q, wq.slice.x_sf, wq.kind, 1);
+                    return;
+                }
+            }
+            if (downRht4RotPtr(pass, hc_w, r0, n)) |x_rot| {
+                if (try pass.tri.own.?.hcWritebackNormMode0Rht4V25(pass.stream, h, pss, scale, norm, x_rot, eps, n)) {
+                    setRht4ReadyX(pass, norm);
                     return;
                 }
             }
@@ -157,6 +228,12 @@ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
                 return;
             }
         }
+        if (downRht4RotPtr(pass, hc_w, r0, n)) |x_rot| {
+            if (try pass.tri.own.?.hcWritebackNormMoeRht4V25(pass.stream, h, pss, inj, y, wts, shared, scale, norm, x_rot, eps, n, s.slots - 1, s.slots, y16)) {
+                setRht4ReadyX(pass, norm);
+                return;
+            }
+        }
         return pass.tri.own.?.hcWritebackNormMoeD8Lean(pass.stream, h, pss, inj, y, wts, shared, scale, norm, eps, n, s.slots - 1, s.slots, y16);
     }
     if (y16) try @import("cuda_thor_pass.zig").settleY16(pass, r0, n);
@@ -170,11 +247,18 @@ pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
 /// Fused slices writeback+normalize (skips zero slice reads on 35B when lean is enabled).
 pub fn writebackNormSlices(pass: anytype, hc_w: wt.HcW, stride: usize, n: usize, count: usize, zero: bool) !void {
     const cuda = @import("cuda");
+    setRht4ReadyX(pass, 0);
     const s = pass.s;
     if (dims == 2048 and pass.tri.own != null) {
         if (tryAcquireDownPrequant(pass, hc_w, 0, n)) |wq| {
             if (try pass.tri.own.?.hcWritebackNormSlicesD8LeanQuant(pass.stream, s.h, s.pss, s.part, s.inj, stride, hc_w.scale.ptr, s.norm, wq.slice.x_q, wq.slice.x_sf, cuda.thor_lane.nvfp4_act_gs, wq.kind, eps, n, count, zero and pass.k.thor_hc_lean)) {
                 pass.k.native_lane.thor.?.publishPrequant(pass.stream, s.norm, wide, n, wide, wq.slice.x_q, wq.slice.x_sf, wq.kind, 1);
+                return;
+            }
+        }
+        if (downRht4RotPtr(pass, hc_w, 0, n)) |x_rot| {
+            if (try pass.tri.own.?.hcWritebackNormSlicesRht4V25(pass.stream, s.h, s.pss, s.part, s.inj, stride, hc_w.scale.ptr, s.norm, x_rot, eps, n, count, zero and pass.k.thor_hc_lean)) {
+                setRht4ReadyX(pass, s.norm);
                 return;
             }
         }
@@ -224,6 +308,7 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     const up = hc_w.up.native orelse return error.UnexpectedTensor;
     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
     const cuda = @import("cuda");
+    const ready_norm_x = takeRht4ReadyX(pass);
     const thor_padded_down = shouldUseThorPaddedDown(
         pass.k.native_lane.thor,
         pass.stream,
@@ -244,7 +329,10 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
         try pass.k.native_lane.thor.?.runPaddedF32(pass.stream, norm, wide, n, down, s.hc_part);
         break :blk 1;
     } else if (uncluster_rht4)
-        try cuda.qmmf_rht4.matmulF32Slices(pass.k.native_lane, pass.stream, norm, wide, n, down, s.hc_part)
+        if (ready_norm_x != 0 and ready_norm_x == norm and n > 0 and n <= 16)
+            try cuda.qmmf_rht4.matmulF32SlicesPreRotated(pass.k.native_lane, pass.stream, norm, wide, n, down, s.hc_part)
+        else
+            try cuda.qmmf_rht4.matmulF32Slices(pass.k.native_lane, pass.stream, norm, wide, n, down, s.hc_part)
     else if (uncluster_mx)
         try cuda.qmmf_bm48.matmulF32Slices(pass.k.native_lane, pass.stream, norm, wide, n, down, s.hc_part)
     else blk: {
@@ -256,11 +344,23 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     const xsm = s.xsm + r0 * (dims / 32) * 4;
     var pre_mp: ?MixedPrequant = null;
     var checked_mp = false;
+    const mixed_x_rot = mixedRht4RotPtr(pass, hc_w, r0, n);
     if (comptime dims == 2048 and streams == 4 and low == 256 and @hasField(@TypeOf(pass.k.*), "thor_hc")) {
         if (r0 == 0 and n >= 1 and n <= 16 and up.mode == .mxfp8 and up.scale == 1.0 and up.n == wide and up.k == low) {
             if (pass.k.thor_hc) |th| {
+                if (th.canDecodeUpmixMx8Rht4V25()) {
+                    if (mixed_x_rot) |x_rot| {
+                        pre_mp = tryAcquireMixedPrequant(pass, hc_w, r0, n);
+                        checked_mp = true;
+                        if (pre_mp == null) {
+                            try th.readoutDecodeMx8Rht4V25(pass.stream, s.hc_part, inj_ptr, up.codes, up.scales, norm, mixed, xsm, x_rot, red_sk, n, part_ndn, hc_w.has_inj);
+                            setRht4ReadyX(pass, mixed);
+                            return;
+                        }
+                    }
+                }
                 if (th.canDecodeUpmixMx8V24()) {
-                    pre_mp = tryAcquireMixedPrequant(pass, hc_w, r0, n);
+                    pre_mp = if (checked_mp) pre_mp else tryAcquireMixedPrequant(pass, hc_w, r0, n);
                     checked_mp = true;
                     if (pre_mp == null) {
                         try th.readoutDecodeMx8V24(pass.stream, s.hc_part, inj_ptr, up.codes, up.scales, norm, mixed, xsm, red_sk, n, part_ndn, hc_w.has_inj);
@@ -289,6 +389,14 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
         )) {
             pass.k.native_lane.thor.?.publishPrequant(pass.stream, mixed, dims, n, dims, mp.wq.slice.x_q, mp.wq.slice.x_sf, mp.wq.kind, mp.uses);
             return;
+        }
+    }
+    if (mixed_x_rot) |x_rot| {
+        if (pass.tri.own) |g| {
+            if (try g.hcDenseMixV25(pass.stream, s.hc_up, norm, mixed, xsm, x_rot, n, dims, streams)) {
+                setRht4ReadyX(pass, mixed);
+                return;
+            }
         }
     }
     try pass.tri.hcDenseMix(s.hc_up, norm, mixed, xsm, n, dims, streams);

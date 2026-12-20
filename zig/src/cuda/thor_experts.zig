@@ -182,6 +182,9 @@ pub const Thor = struct {
     /// V24 Strike 2 opt-in 20-SM wave-aligned saturated NVFP4 decode (`TF_THOR_V24_MOE_DEC_SAT`: 0=off, 1=tile 16&32, 2=tile 16 only).
     v24_moe_dec_sat: u8 = 0,
     dec_v24: ?DecodeV24 = null,
+    /// V25 Worker A2/A3 opt-in 2-CTA/SM native pre-packed W4A16 decode (`TF_THOR_V25_EXPERTS_2CTA`: 0=off, 1=up16, 2=down16, 3=both).
+    v25_experts_2cta: u8 = 0,
+    nat16_v25: ?B36 = null,
 
     pub const Exp = struct { up: Function, down: Function, down16: Function };
     pub const B36 = struct { up: Function, down: Function, down16: Function };
@@ -538,6 +541,11 @@ pub const Thor = struct {
     pub const nat32_threads: u32 = 736;
     pub const nat64_threads: u32 = 864;
     pub const nat16_smem: u32 = 8 * 18432 + 6 * 8192; // 196,608 B (192 KiB <= 227 KiB)
+    pub const v25_experts_2cta_env = "TF_THOR_V25_EXPERTS_2CTA";
+    pub const nat16_v25_threads: u32 = 480;
+    pub const nat16_v25_smem: u32 = 4 * 18432 + 6 * 4096; // 98,304 B (96 KiB -> 2 CTAs/SM <= 227 KiB)
+    pub const v25_up16_max_items: usize = 17; // M <= 2 for 35B top_k=8 (M=1->8, M=2->17, M=3->25)
+    pub const v25_dn16_min_items: usize = 34; // M >= 4 for 35B top_k=8 (M=3->25, M=4->34, M=6->51)
     pub const nat32_up_smem: u32 = 6 * 18432 + 4 * 16384; // 176,128 B (172 KiB <= 227 KiB)
     pub const nat32_dn_smem: u32 = 8 * 18432 + 3 * 16384; // 196,608 B (192 KiB <= 227 KiB)
     pub const nat64_smem: u32 = 5 * 18432 + 3 * 32768; // 190,464 B (186 KiB <= 227 KiB)
@@ -1466,6 +1474,32 @@ pub const Thor = struct {
         };
     }
 
+    /// Parse `TF_THOR_V25_EXPERTS_2CTA` (default OFF=0):
+    ///   - 1|up|up16: force up16_nat_v25 for all M (ablation)
+    ///   - 2|dn|down|down16: force down16_nat_v25 for all M (ablation)
+    ///   - 3|auto|on|true|both: M-gated combined winner (up16_nat_v25 for M<=2 [items<=17], down16_nat_v25 for M>=4 [items>=34])
+    ///   - 4|all|force: force both up16_nat_v25 & down16_nat_v25 for all M (ablation)
+    pub fn v25Experts2CtaFrom(v: ?[]const u8) u8 {
+        const raw = v orelse return 0;
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "up") or std.ascii.eqlIgnoreCase(t, "up16")) return 1;
+        if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "dn") or std.ascii.eqlIgnoreCase(t, "down") or std.ascii.eqlIgnoreCase(t, "down16")) return 2;
+        if (std.mem.eql(u8, t, "3") or std.ascii.eqlIgnoreCase(t, "auto") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "both")) return 3;
+        if (std.mem.eql(u8, t, "4") or std.ascii.eqlIgnoreCase(t, "all") or std.ascii.eqlIgnoreCase(t, "force")) return 4;
+        return 0;
+    }
+
+    pub fn usesV25Experts2Cta(mode: u8, tile: usize, gate: bool, items: usize, has_fn: bool) bool {
+        if (!has_fn or tile != 16 or mode == 0) return false;
+        return switch (mode) {
+            1 => gate,
+            2 => !gate,
+            3 => if (gate) (items <= v25_up16_max_items) else (items >= v25_dn16_min_items),
+            4 => true,
+            else => false,
+        };
+    }
+
     /// L2-hot BF16 direct-REDG 2-CTA schedule for V23 Track 1B (`TF_THOR_V23_MOE_FAST_SCATTER=1`, 0 scratch, 0 fold):
     /// 16 MiB cap: 4K -> B1/CG1, 8K -> B1/CG2, 16K -> B1/CG4 (16 MiB W-res), 32K -> B2/CG4 (16 MiB), 64K -> B4/CG4.
     pub fn v23FastScatterPlan(n: usize, dims: usize, req_cg: usize) L2SumPlan {
@@ -1756,6 +1790,7 @@ pub const Thor = struct {
                                         t.v23_fast_scatter = v23FastScatterFrom(if (std.c.getenv(v23_moe_fast_scatter_env)) |lx| std.mem.span(lx) else null);
                                         t.v23_fast_cg = v17L2MoeCgFrom(if (std.c.getenv(v23_moe_fast_cg_env)) |lx| std.mem.span(lx) else null);
                                         t.v24_moe_dec_sat = v24MoeDecSatFrom(if (std.c.getenv(v24_moe_dec_sat_env)) |lx| std.mem.span(lx) else null);
+                                        t.v25_experts_2cta = v25Experts2CtaFrom(if (std.c.getenv(v25_experts_2cta_env)) |lx| std.mem.span(lx) else null);
                                         if (t.v23_fast_scatter > 0) t.v18_s2_det_on = true;
                                         if (moeV13Wanted()) {
                                             if (t.mod.function("tf_thor_up_w4a4_v13")) |up13| {
@@ -1973,6 +2008,11 @@ pub const Thor = struct {
                                                                     } else |_| {}
                                                                 } else |_| {}
                                                             } else |_| {}
+                                                        }
+                                                        if (t.v25_experts_2cta > 0) {
+                                                            if (try loadB36(t.mod, .{ "tf_thor_up16_nat_v25", "tf_thor_down16_nat_v25", "tf_thor_down16_16_nat_v25" }, nat16_v25_smem, nat16_v25_smem)) |nv25| {
+                                                                t.nat16_v25 = nv25;
+                                                            }
                                                         }
                                                         if (t.v24_moe_dec_sat > 0) {
                                                             if (t.mod.function("tf_thor_up_dec_v24")) |f_up| {
@@ -4776,6 +4816,12 @@ pub const Thor = struct {
             switch (tile) {
                 16 => {
                     na.add(ctr_ptr);
+                    if (usesV25Experts2Cta(t.v25_experts_2cta, tile, gate, items, t.nat16_v25 != null)) {
+                        const nv25 = t.nat16_v25.?;
+                        const grid_v25: u32 = @intCast(@min(units_nat, t.sms * 2));
+                        const f = if (gate) nv25.up else if (y16) nv25.down16 else nv25.down;
+                        return launch_.launch(f, .{ .grid = .{ .x = grid_v25, .y = 1, .z = 1 }, .block = .{ .x = nat16_v25_threads, .y = 1, .z = 1 }, .shared = nat16_v25_smem }, s, &na);
+                    }
                     const f = if (gate) nd.up16 else if (y16) nd.down16_16 else nd.down16;
                     return launch_.launch(f, .{ .grid = .{ .x = grid_nat, .y = 1, .z = 1 }, .block = .{ .x = nat16_threads, .y = 1, .z = 1 }, .shared = nat16_smem }, s, &na);
                 },
@@ -5617,4 +5663,43 @@ test "v24 saturated MoE decode: env parsing, tile gating, and SMEM/CTA geometry"
     try std.testing.expect(!Thor.usesV24Decode(1, 16, Thor.dec_v24_max_kg + 1, true));
     try std.testing.expectEqual(@as(u32, 16384), 4 * 64 * 64);
     try std.testing.expectEqual(@as(u32, 4096), 4 * 16 * 64);
+}
+
+test "v25 2-CTA/SM nat16 decode: env parsing, up/down M-gating, and 2-CTA SMEM/warp budget" {
+    try std.testing.expectEqual(@as(u8, 0), Thor.v25Experts2CtaFrom(null));
+    try std.testing.expectEqual(@as(u8, 0), Thor.v25Experts2CtaFrom("0"));
+    try std.testing.expectEqual(@as(u8, 0), Thor.v25Experts2CtaFrom("off"));
+    try std.testing.expectEqual(@as(u8, 1), Thor.v25Experts2CtaFrom("1"));
+    try std.testing.expectEqual(@as(u8, 2), Thor.v25Experts2CtaFrom("2"));
+    try std.testing.expectEqual(@as(u8, 3), Thor.v25Experts2CtaFrom("3"));
+    try std.testing.expectEqual(@as(u8, 3), Thor.v25Experts2CtaFrom("auto"));
+    try std.testing.expectEqual(@as(u8, 3), Thor.v25Experts2CtaFrom("true"));
+    try std.testing.expectEqual(@as(u8, 4), Thor.v25Experts2CtaFrom("4"));
+
+    try std.testing.expect(!Thor.usesV25Experts2Cta(0, 16, true, 8, true));
+    try std.testing.expect(!Thor.usesV25Experts2Cta(1, 16, true, 8, false));
+    try std.testing.expect(!Thor.usesV25Experts2Cta(1, 32, true, 8, true));
+    // Mode 1: force up16 for all M
+    try std.testing.expect(Thor.usesV25Experts2Cta(1, 16, true, 8, true));
+    try std.testing.expect(Thor.usesV25Experts2Cta(1, 16, true, 51, true));
+    try std.testing.expect(!Thor.usesV25Experts2Cta(1, 16, false, 51, true));
+    // Mode 2: force down16 for all M
+    try std.testing.expect(!Thor.usesV25Experts2Cta(2, 16, true, 8, true));
+    try std.testing.expect(Thor.usesV25Experts2Cta(2, 16, false, 8, true));
+    try std.testing.expect(Thor.usesV25Experts2Cta(2, 16, false, 51, true));
+    // Mode 3 (auto/combined): up16 only M<=2 (items<=17), down16 only M>=4 (items>=34)
+    try std.testing.expect(Thor.usesV25Experts2Cta(3, 16, true, 8, true));    // M=1 up16 -> v25
+    try std.testing.expect(Thor.usesV25Experts2Cta(3, 16, true, 17, true));   // M=2 up16 -> v25
+    try std.testing.expect(!Thor.usesV25Experts2Cta(3, 16, true, 25, true));  // M=3 up16 -> base
+    try std.testing.expect(!Thor.usesV25Experts2Cta(3, 16, true, 51, true));  // M=6 up16 -> base
+    try std.testing.expect(!Thor.usesV25Experts2Cta(3, 16, false, 8, true));  // M=1 down16 -> base
+    try std.testing.expect(!Thor.usesV25Experts2Cta(3, 16, false, 25, true)); // M=3 down16 -> base
+    try std.testing.expect(Thor.usesV25Experts2Cta(3, 16, false, 34, true));  // M=4 down16 -> v25
+    try std.testing.expect(Thor.usesV25Experts2Cta(3, 16, false, 51, true));  // M=6 down16 -> v25
+    // Mode 4: force both
+    try std.testing.expect(Thor.usesV25Experts2Cta(4, 16, true, 51, true));
+    try std.testing.expect(Thor.usesV25Experts2Cta(4, 16, false, 8, true));
+
+    try std.testing.expect(Thor.nat16_v25_threads * 2 <= 1536);
+    try std.testing.expect(Thor.nat16_v25_smem * 2 + 2 * 4096 <= 232448);
 }

@@ -447,6 +447,7 @@ pub const Head1b = struct {
     pub const v20_m32_env = "TF_THOR_V20_HEAD1B_M32";
     pub const v24_head1b_sat_env = "TF_THOR_V24_HEAD1B_SAT";
     pub const v24_head1b_v2_env = "TF_THOR_V24_HEAD1B_V2";
+    pub const v25_head1b_lut_env = "TF_THOR_V25_HEAD1B_LUT";
     pub const v24_v2_m1_smem: u32 = 1 * 1024 * 4 + 4 * 1 * 32 * 8; // 5,120 B (8+ CTAs/SM)
     pub const v24_v2_m4_smem: u32 = 4 * 1024 * 4 + 4 * 4 * 32 * 8; // 20,480 B (6+ CTAs/SM)
     pub const v24_m4_smem: u32 = 4 * 1024 * 4 + 4 * 32 * 8 * 4; // 20,480 B (6+ CTAs/SM)
@@ -468,6 +469,11 @@ pub const Head1b = struct {
     stage1_m1_v24v2_fn: ?cuda.Function = null,
     stage1_m4_v24v2_fn: ?cuda.Function = null,
     v24_v2_enabled: bool = false,
+    stage1_m1_v25_lut_fn: ?cuda.Function = null,
+    stage1_m4_v25_lut_fn: ?cuda.Function = null,
+    v25_lut_enabled: bool = false,
+    stage1_m1_v25_lut2_fn: ?cuda.Function = null,
+    v25_lut2_m1_enabled: bool = false,
     fill_ninf_fn: cuda.Function,
     merge_refine_fn: cuda.Function,
     w_q3_hot: cuda.DeviceBuffer,
@@ -519,6 +525,14 @@ pub const Head1b = struct {
     }
 
     /// Parse `TF_THOR_V24_HEAD1B_SAT` (default OFF=false): enables barrier-free preloaded-X + prefetched Stage-1.
+    pub fn resolveV25LutMode(raw: ?[]const u8) u8 {
+        const s0 = raw orelse return 0;
+        const s = std.mem.trim(u8, s0, " \t\r\n");
+        if (std.mem.eql(u8, s, "2") or std.ascii.eqlIgnoreCase(s, "lut2")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on")) return 1;
+        return 0;
+    }
+
     pub fn resolveV24Sat(raw: ?[]const u8) bool {
         const s0 = raw orelse return false;
         const s = std.mem.trim(u8, s0, " \t\r\n");
@@ -551,6 +565,8 @@ pub const Head1b = struct {
         const stage1_m32_fn = mod.function("tf_thor_head1b_stage1_m32_k") catch null;
         const v24_sat_req = resolveV24Sat(if (std.c.getenv(v24_head1b_sat_env)) |p| std.mem.span(p) else null);
         const v24_v2_req = resolveV24Sat(if (std.c.getenv(v24_head1b_v2_env)) |p| std.mem.span(p) else null);
+        const v25_lut_mode = resolveV25LutMode(if (std.c.getenv(v25_head1b_lut_env)) |p| std.mem.span(p) else null);
+        const v25_lut_req = (v25_lut_mode == 1);
         var stage1_m4_v24_fn: ?cuda.Function = null;
         var stage1_m8_v24_fn: ?cuda.Function = null;
         var stage1_m16_v24_fn: ?cuda.Function = null;
@@ -588,6 +604,29 @@ pub const Head1b = struct {
                     v24_v2_ok = true;
                 } else |_| {}
             } else |_| {}
+        }
+        var stage1_m1_v25_lut_fn: ?cuda.Function = null;
+        var stage1_m4_v25_lut_fn: ?cuda.Function = null;
+        var v25_lut_ok = false;
+        var stage1_m1_v25_lut2_fn: ?cuda.Function = null;
+        var v25_lut2_m1_ok = false;
+        if (v25_lut_mode == 2) {
+            if (mod.function("tf_thor_head1b_stage1_m1_v25_lut2_k")) |fm1| {
+                try fm1.allowDynamicShared(v24_v2_m1_smem);
+                stage1_m1_v25_lut2_fn = fm1;
+                v25_lut2_m1_ok = true;
+            } else |_| {}
+        }
+        // LUT=2 uses single-wave reg40 `m1_v25_lut2_k` for M==1 and certified bit-exact `m4_v25_lut_k` (LUT=1) for 2<=M<=4.
+        if (v25_lut_req or v25_lut_mode == 2) {
+            if (mod.function("tf_thor_head1b_stage1_m1_v25_lut_k")) |fm1|
+                if (mod.function("tf_thor_head1b_stage1_m4_v25_lut_k")) |fm4| {
+                    try fm1.allowDynamicShared(v24_v2_m1_smem);
+                    try fm4.allowDynamicShared(v24_v2_m4_smem);
+                    stage1_m1_v25_lut_fn = fm1;
+                    stage1_m4_v25_lut_fn = fm4;
+                    v25_lut_ok = true;
+                } else |_| {} else |_| {}
         }
         const fill_ninf_fn = try mod.function("tf_thor_head1b_fill_ninf_k");
         const merge_refine_fn = try mod.function("tf_thor_head1b_merge_refine_k");
@@ -689,6 +728,11 @@ pub const Head1b = struct {
             .stage1_m1_v24v2_fn = stage1_m1_v24v2_fn,
             .stage1_m4_v24v2_fn = stage1_m4_v24v2_fn,
             .v24_v2_enabled = v24_v2_ok,
+            .stage1_m1_v25_lut_fn = stage1_m1_v25_lut_fn,
+            .stage1_m4_v25_lut_fn = stage1_m4_v25_lut_fn,
+            .v25_lut_enabled = v25_lut_ok,
+            .stage1_m1_v25_lut2_fn = stage1_m1_v25_lut2_fn,
+            .v25_lut2_m1_enabled = v25_lut2_m1_ok,
             .fill_ninf_fn = fill_ninf_fn,
             .merge_refine_fn = merge_refine_fn,
             .w_q3_hot = w_q3_hot,
@@ -769,7 +813,13 @@ pub const Head1b = struct {
                 a.add(h1b.cta_top32.ptr + m0 * cta_grid * 32 * 8);
                 a.add(cint(mc));
                 a.add(cint(vocab));
-                if (h1b.v24_v2_enabled and mc == 1) {
+                if (h1b.v25_lut2_m1_enabled and mc == 1) {
+                    try cuda.launch.launch(h1b.stage1_m1_v25_lut2_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_v2_m1_smem }, st, &a);
+                } else if (h1b.v25_lut_enabled and mc == 1) {
+                    try cuda.launch.launch(h1b.stage1_m1_v25_lut_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_v2_m1_smem }, st, &a);
+                } else if (h1b.v25_lut_enabled and mc <= 4) {
+                    try cuda.launch.launch(h1b.stage1_m4_v25_lut_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_v2_m4_smem }, st, &a);
+                } else if (h1b.v24_v2_enabled and mc == 1) {
                     try cuda.launch.launch(h1b.stage1_m1_v24v2_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_v2_m1_smem }, st, &a);
                 } else if (h1b.v24_v2_enabled and mc <= 4) {
                     try cuda.launch.launch(h1b.stage1_m4_v24v2_fn.?, .{ .grid = .{ .x = @intCast(cta_grid) }, .block = .{ .x = 128 }, .shared = v24_v2_m4_smem }, st, &a);
@@ -2389,4 +2439,22 @@ test "v24 Wave-2B Head1b V2 SMEM geometry and default-OFF flag" {
     try t.expect(Head1b.v24_v2_m4_smem * 8 <= 232448);
     try t.expect(!Head1b.resolveV24Sat(null));
     try t.expect(Head1b.resolveV24Sat("1"));
+}
+
+test "v25 Worker A4 Head1b LUT default-OFF flag and SMEM geometry" {
+    const t = std.testing;
+    try t.expectEqualStrings("TF_THOR_V25_HEAD1B_LUT", Head1b.v25_head1b_lut_env);
+    try t.expect(!Head1b.resolveV24Sat(null));
+    try t.expect(!Head1b.resolveV24Sat("0"));
+    try t.expect(Head1b.resolveV24Sat("1"));
+}
+
+test "v25 Wave-2 Head1b LUT=2 mode parsing preserves default-OFF and LUT=1" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 0), Head1b.resolveV25LutMode(null));
+    try t.expectEqual(@as(u8, 0), Head1b.resolveV25LutMode("0"));
+    try t.expectEqual(@as(u8, 1), Head1b.resolveV25LutMode("1"));
+    try t.expectEqual(@as(u8, 2), Head1b.resolveV25LutMode("2"));
+    try t.expectEqual(@as(u8, 2), Head1b.resolveV25LutMode("lut2"));
+    try t.expectEqual(@as(u8, 0), Head1b.resolveV25LutMode("3"));
 }

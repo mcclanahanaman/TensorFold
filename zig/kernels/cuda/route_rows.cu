@@ -3659,3 +3659,5 @@ extern "C" __global__ void __launch_bounds__(128, 2) tf_route_dec_fused_m16_v24(
     int* __restrict__ dec_ctr) {
     route_dec_fused_v24_impl<16>(X, x_ld, W, L, M, D, NE, TOPK, PICK, WTS, SLOTS, shared, dec_ctr);
 }
+
+#include "route_rows_v25_mma4w.cuh"

@@ -49,6 +49,13 @@ const Fns = struct {
     wbn_moe16_d8_q: [3]?cuda.Function = @splat(null),
     wbn_slices_d8_q: [3]?cuda.Function = @splat(null),
     dense_mix_vec_q: [3]?cuda.Function = @splat(null),
+    // V25 Wave-2 opt-in fast dense_mix + producer-side Block-64 RHT4 direct X_ROT kernels (default OFF).
+    dense_mix_v25: ?cuda.Function = null,
+    wbn_mode0_d8_rht4_v25: ?cuda.Function = null,
+    wbn_moe_d8_rht4_v25: ?cuda.Function = null,
+    wbn_moe16_d8_rht4_v25: ?cuda.Function = null,
+    wbn_slices_d8_rht4_v25: ?cuda.Function = null,
+    shared_swiglu_rht4_v25: ?cuda.Function = null,
     y16_widen_d8: cuda.Function,
     normalize: cuda.Function,
     normalize_cols: cuda.Function, // fn_hc_normalize's bits over 256-column slices (dims a multiple of 256)
@@ -129,11 +136,23 @@ fn envWanted(name: [*:0]const u8) bool {
     return !std.mem.eql(u8, std.mem.span(v), "0");
 }
 
+pub fn envOptInFor(raw: ?[]const u8) bool {
+    const v = raw orelse return false;
+    const t = std.mem.trim(u8, v, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+fn envOptIn(name: [*:0]const u8) bool {
+    return envOptInFor(if (std.c.getenv(name)) |v| std.mem.span(v) else null);
+}
+
 pub const Glue = struct {
     /// Entries ours run even with a captured set loaded (TF_FLASHNEXT_OWNED, read once at load).
     mixed: u32 = 0,
     shared_swiglu_vec_on: bool = true,
     ple_vec_on: bool = true,
+    v25_hc_fuse: bool = false,
+    v25_hc_rht4_fuse: bool = false,
     hc: cuda.Module,
     attn: cuda.Module,
     emb: cuda.embed_rows.EmbedRows,
@@ -147,6 +166,8 @@ pub const Glue = struct {
         g.mixed = mixedFromEnv();
         g.shared_swiglu_vec_on = envWanted("TF_THOR_SHARED_SWIGLU_VEC");
         g.ple_vec_on = envWanted("TF_THOR_PLE_VEC");
+        g.v25_hc_fuse = envOptIn("TF_THOR_V25_HC_FUSE");
+        g.v25_hc_rht4_fuse = envOptIn("TF_THOR_V25_HC_RHT4_FUSE");
         g.hc = try cuda.Module.load(d, cuda.kernels.flashnext_hc);
         errdefer g.hc.unload();
         g.attn = try cuda.Module.load(d, cuda.kernels.flashnext_attn);
@@ -194,6 +215,12 @@ pub const Glue = struct {
                 g.hc.function("fn_hc_dense_mix_vec_fp4") catch null,
                 g.hc.function("fn_hc_dense_mix_vec_mx8") catch null,
             },
+            .dense_mix_v25 = if (g.v25_hc_fuse or g.v25_hc_rht4_fuse) g.hc.function("fn_hc_dense_mix_v25") catch null else null,
+            .wbn_mode0_d8_rht4_v25 = if (g.v25_hc_rht4_fuse) g.hc.function("fn_hc_wbn_mode0_d8_lean_rht4_v25") catch null else null,
+            .wbn_moe_d8_rht4_v25 = if (g.v25_hc_rht4_fuse) g.hc.function("fn_hc_wbn_moe_d8_lean_rht4_v25") catch null else null,
+            .wbn_moe16_d8_rht4_v25 = if (g.v25_hc_rht4_fuse) g.hc.function("fn_hc_wbn_moe16_d8_rht4_v25") catch null else null,
+            .wbn_slices_d8_rht4_v25 = if (g.v25_hc_rht4_fuse) g.hc.function("fn_hc_wbn_slices_d8_lean_rht4_v25") catch null else null,
+            .shared_swiglu_rht4_v25 = if (g.v25_hc_rht4_fuse) g.hc.function("fn_shared_swiglu_rht4_v25") catch null else null,
             .y16_widen_d8 = try g.hc.function("fn_hc_y16_widen_d8"),
             .normalize = try g.hc.function("fn_hc_normalize"),
             .normalize_cols = try g.hc.function("fn_hc_normalize_cols"),
@@ -467,12 +494,26 @@ pub const Glue = struct {
     }
 
     pub fn hcDenseMix(g: *const Glue, s: cuda.Stream, up: u64, norm: u64, mixed: u64, sums: u64, rows: usize, dims: usize, streams: usize) !void {
+        if ((g.v25_hc_fuse or g.v25_hc_rht4_fuse) and rows > 0 and rows <= 16 and dims % 64 == 0) {
+            if (try g.hcDenseMixV25(s, up, norm, mixed, sums, 0, rows, dims, streams)) return;
+        }
         var args: cuda.Args = .{};
         for ([_]u64{ up, norm, mixed, sums }) |v| args.add(v);
         args.add(int(dims));
         args.add(int(streams));
         if (dims % 512 == 0) return cuda.launch.launch(g.f.dense_mix_vec, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(dims / 512) }, .block = .{ .x = 64 } }, s, &args);
         try cuda.launch.launch(g.f.dense_mix8, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((dims / 32 + 7) / 8) }, .block = .{ .x = 256 } }, s, &args);
+    }
+
+    /// V25 Wave-2 32-CTA/row `fn_hc_dense_mix_v25` with optional direct Block-64 RHT emission into `x_rot` (0 = skip RHT).
+    pub fn hcDenseMixV25(g: *const Glue, s: cuda.Stream, up: u64, norm: u64, mixed: u64, sums: u64, x_rot: u64, rows: usize, dims: usize, streams: usize) !bool {
+        if (!(g.v25_hc_fuse or g.v25_hc_rht4_fuse) or rows == 0 or rows > 16 or dims % 64 != 0) return false;
+        const f = g.f.dense_mix_v25 orelse return false;
+        var args: cuda.Args = .{};
+        ptrs(&args, &.{ up, norm, mixed, sums, x_rot });
+        ints(&args, &.{ dims, streams });
+        try go(f, s, .{ rows, dims / 64, 1 }, 32, 0, &args);
+        return true;
     }
 
     fn quantKindIndex(kind: cuda.thor_lane.ActKind) ?usize {
@@ -510,6 +551,17 @@ pub const Glue = struct {
         args.add(act_gs);
         ints(&args, &.{ rows, dims, streams });
         try go(f, s, .{ rp_m, dims / 512, 1 }, 64, 0, &args);
+        return true;
+    }
+
+    /// V25 Wave-2: vectorized shared SwiGLU + direct Block-64 RHT into `x_rot` (`width % 64 == 0`, `rows <= 16`).
+    pub fn sharedSwiGLURht4V25(g: *const Glue, s: cuda.Stream, gate: u64, up: u64, act: u64, x_rot: u64, rows: usize, width: usize) !bool {
+        if (!g.v25_hc_rht4_fuse or rows == 0 or rows > 16 or width % 64 != 0 or x_rot == 0) return false;
+        const f = g.f.shared_swiglu_rht4_v25 orelse return false;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ gate, up, act, x_rot });
+        a.add(int(width));
+        try go(f, s, .{ rows, width / 64, 1 }, 32, 0, &a);
         return true;
     }
 
@@ -636,6 +688,43 @@ pub const Glue = struct {
         ints(&a, &.{ topk, slots });
         try go(if (y16) g.f.wbn_moe16_d8 else g.f.wbn_moe_d8_lean, s, .{ rows, 1, 1 }, 256, 0, &a);
     }
+    /// V25 Wave-2: D=2048 lean mode-0 writeback+norm + direct Block-64 RHT into `x_rot`.
+    pub fn hcWritebackNormMode0Rht4V25(g: *const Glue, s: cuda.Stream, h: u64, pss: u64, scale: u64, norm: u64, x_rot: u64, eps: f32, rows: usize) !bool {
+        if (!g.v25_hc_rht4_fuse or rows == 0 or rows > 16 or x_rot == 0) return false;
+        const f = g.f.wbn_mode0_d8_rht4_v25 orelse return false;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ h, pss, scale, norm, x_rot });
+        a.add(eps);
+        try go(f, s, .{ rows, 1, 1 }, 256, 0, &a);
+        return true;
+    }
+
+    /// V25 Wave-2: D=2048 lean MoE writeback+norm + direct Block-64 RHT into `x_rot`.
+    pub fn hcWritebackNormMoeRht4V25(g: *const Glue, s: cuda.Stream, h: u64, pss: u64, inj: u64, y: u64, wts: u64, shared: u64, scale: u64, norm: u64, x_rot: u64, eps: f32, rows: usize, topk: usize, slots: usize, y16: bool) !bool {
+        if (!g.v25_hc_rht4_fuse or rows == 0 or rows > 16 or x_rot == 0) return false;
+        const f = (if (y16) g.f.wbn_moe16_d8_rht4_v25 else g.f.wbn_moe_d8_rht4_v25) orelse return false;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ h, pss, inj, y, wts, shared, scale, norm, x_rot });
+        a.add(eps);
+        ints(&a, &.{ topk, slots });
+        try go(f, s, .{ rows, 1, 1 }, 256, 0, &a);
+        return true;
+    }
+
+    /// V25 Wave-2: D=2048 lean slices writeback+norm + direct Block-64 RHT into `x_rot`.
+    pub fn hcWritebackNormSlicesRht4V25(g: *const Glue, s: cuda.Stream, h: u64, pss: u64, branch: u64, inj: u64, rs: usize, scale: u64, norm: u64, x_rot: u64, eps: f32, rows: usize, world: usize, zero: bool) !bool {
+        if (!g.v25_hc_rht4_fuse or rows == 0 or rows > 16 or x_rot == 0) return false;
+        const f = g.f.wbn_slices_d8_rht4_v25 orelse return false;
+        var a: cuda.Args = .{};
+        ptrs(&a, &.{ h, pss, branch, inj });
+        a.add(@as(i64, @intCast(rs)));
+        ptrs(&a, &.{ scale, norm, x_rot });
+        a.add(eps);
+        ints(&a, &.{ world, @intFromBool(zero and world > 1) });
+        try go(f, s, .{ rows, 1, 1 }, 256, 0, &a);
+        return true;
+    }
+
     pub fn hcWritebackNormSlicesD8Lean(g: *const Glue, s: cuda.Stream, h: u64, pss: u64, branch: u64, inj: u64, rs: usize, scale: u64, norm: u64, eps: f32, rows: usize, world: usize, zero: bool) !void {
         var a: cuda.Args = .{};
         ptrs(&a, &.{ h, h, pss, branch, inj });
@@ -873,6 +962,16 @@ test "Pg lays out as flashnext_attn.cu's: the table, elements a page at 8, posit
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(Pg));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(Pg, "ps"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(Pg, "ptok"));
+}
+
+test "V25 Wave-2 glue opt-in flag parsing defaults OFF" {
+    const t = std.testing;
+    try t.expect(!envOptInFor(null));
+    try t.expect(!envOptInFor("0"));
+    try t.expect(!envOptInFor("off"));
+    try t.expect(envOptInFor("1"));
+    try t.expect(envOptInFor("true"));
+    try t.expect(envOptInFor("on"));
 }
 
 test {

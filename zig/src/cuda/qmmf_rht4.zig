@@ -274,13 +274,27 @@ pub fn matmulOut(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight
         const cm = @min(chunk_rows, m - r0);
         const cx = x + r0 * stride_x * 2;
         const cy = y + r0 * @as(usize, w.n) * out_elem;
-        try matmulOutChunk(l, set, s, cx, stride_x, cm, w, cy, out, part);
+        try matmulOutChunkMode(l, set, s, cx, stride_x, cm, w, cy, out, part, false);
     }
 }
 
-fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, part: u64) !void {
+pub fn xRotPtr(l: q.Lane) ?u64 {
+    const set = l.rht4 orelse return null;
+    if (set.ix16 != null) return null;
+    return set.x_rot.ptr;
+}
+
+pub fn matmulOutPreRotated(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, part: u64) !void {
+    const set = l.rht4 orelse return error.FormatNotLoaded;
+    if (w.row_scales == 0 or w.k == 0 or w.k % q.group != 0) return error.FormatMismatch;
+    if (m * @as(usize, w.k) * 2 > set.x_rot.len) return matmulOut(l, s, x, ldx, m, w, y, out, part);
+    const stride_x = if (m == 1) @as(usize, w.k) else ldx;
+    return matmulOutChunkMode(l, set, s, x, stride_x, m, w, y, out, part, true);
+}
+
+fn matmulOutChunkMode(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, out: q.Out, part: u64, skip_xform: bool) !void {
     const use_ix16 = m <= 16 and set.ix16 != null;
-    if (!use_ix16) try xformX(set, s, x, ldx, m, w.k, false);
+    if (!use_ix16 and !skip_xform) try xformX(set, s, x, ldx, m, w.k, false);
     const sk = slices(w);
     const use_2cta = m > 64 and set.bm128x32 != null;
     const bm = if (use_2cta) @as(u32, 128) else bucketFor(m, set.bm128 != null);
@@ -335,10 +349,18 @@ fn matmulOutChunk(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usize, 
 /// Unclustered split-K FP32 slice matmul writing `[sk, m, n]` (already row-scaled) directly into `part`.
 /// Used on Thor decode/verify (m <= 512) for out_proj (SK=4, BN=64) and hc_down (SK=8, BN=64) for 100% row-exact parity.
 pub fn matmulF32Slices(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, part: u64) !u32 {
+    return matmulF32SlicesMode(l, s, x, ldx, m, w, part, false);
+}
+
+pub fn matmulF32SlicesPreRotated(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, part: u64) !u32 {
+    return matmulF32SlicesMode(l, s, x, ldx, m, w, part, true);
+}
+
+fn matmulF32SlicesMode(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, part: u64, skip_xform: bool) !u32 {
     const set = l.rht4 orelse return error.FormatNotLoaded;
     if (w.mode != .rht4 or w.row_scales == 0 or m == 0 or m * @as(usize, w.k) * 2 > set.x_rot.len) return error.FormatMismatch;
     const use_ix16 = m <= 16 and set.ix16 != null;
-    if (!use_ix16) try xformX(set, s, x, ldx, m, w.k, false);
+    if (!use_ix16 and !skip_xform) try xformX(set, s, x, ldx, m, w.k, false);
     const sk = slices(w);
     const use_2cta = m > 64 and set.bm128x32 != null;
     const bm = if (use_2cta) @as(u32, 128) else bucketFor(m, set.bm128 != null);
@@ -373,6 +395,14 @@ pub fn matmulF32Slices(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.
 
 /// Strided F32 matmul (SK=1) writing directly into MoE slot s.y (shared_expert.down, BN=64: 5.6 us on Thor).
 pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, ldy: usize) !void {
+    return matmulF32StridedMode(l, s, x, ldx, m, w, y, ldy, false);
+}
+
+pub fn matmulF32StridedPreRotated(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, ldy: usize) !void {
+    return matmulF32StridedMode(l, s, x, ldx, m, w, y, ldy, true);
+}
+
+fn matmulF32StridedMode(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q.Weight, y: u64, ldy: usize, skip_xform: bool) !void {
     const set = l.rht4 orelse return error.FormatNotLoaded;
     if (w.mode != .rht4 or w.row_scales == 0 or slices(w) != 1) return error.StridedLaneNotSupported;
     const row_bytes = @as(usize, w.k) * 2;
@@ -386,7 +416,7 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
         const cm = @min(chunk_rows, m - r0);
         const use_ix16 = cm <= 16 and set.ix16 != null;
         const cx = x + r0 * stride_x * 2;
-        if (!use_ix16) try xformX(set, s, cx, stride_x, cm, w.k, false);
+        if (!use_ix16 and !(skip_xform and r0 == 0 and m <= chunk_rows)) try xformX(set, s, cx, stride_x, cm, w.k, false);
         const use_2cta = cm > 64 and set.bm128x32 != null;
         const bm = if (use_2cta) @as(u32, 128) else bucketFor(cm, set.bm128 != null);
         const rows_t = (cm + bm - 1) / bm;
@@ -428,10 +458,18 @@ pub fn pairEligible(l: q.Lane, m: usize, w0: q.Weight, w1: q.Weight) bool {
 
 /// Fused same-input RHT4 pair matmul: transforms x once, computes y0 = x @ w0^T and y1 = x @ w1^T in ONE launch (SK=1).
 pub fn matmulPair(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w0: q.Weight, y0: u64, w1: q.Weight, y1: u64) !void {
+    return matmulPairMode(l, s, x, ldx, m, w0, y0, w1, y1, false);
+}
+
+pub fn matmulPairPreRotated(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w0: q.Weight, y0: u64, w1: q.Weight, y1: u64) !void {
+    return matmulPairMode(l, s, x, ldx, m, w0, y0, w1, y1, true);
+}
+
+fn matmulPairMode(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w0: q.Weight, y0: u64, w1: q.Weight, y1: u64, skip_xform: bool) !void {
     if (!pairEligible(l, m, w0, w1)) return error.FormatMismatch;
     const set = l.rht4.?;
     const use_ix16 = m <= 16 and set.ix16 != null;
-    if (!use_ix16) try xformX(set, s, x, ldx, m, w0.k, false);
+    if (!use_ix16 and !skip_xform) try xformX(set, s, x, ldx, m, w0.k, false);
     const use_2cta = m > 64 and set.bm128x32 != null;
     const bm = if (use_2cta) @as(u32, 128) else bucketFor(m, set.bm128 != null);
     const rows_t = (m + bm - 1) / bm;
