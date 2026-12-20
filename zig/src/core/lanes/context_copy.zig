@@ -31,6 +31,10 @@ pub fn extend(e: *Engine, p: *Plan, copy: []const u32) !void {
     }
     const extra = copy[shared..@min(copy.len, shared + room)];
     if (extra.len == 0) return;
+    // When V25 JSON grafting is enabled without solo tree verification, allow linear tail extensions only.
+    if (@import("json_sam.zig").graftEnabled() and !@import("windows.zig").v24TreeM16Enabled()) {
+        if (p.parents == null and parent != @as(i32, @intCast(first)) - 1) return;
+    }
     const parents = try a.alloc(i32, first + extra.len);
     for (parents[0..first], 0..) |*up, i| up.* = if (p.parents) |ps| ps[i] else @as(i32, @intCast(i)) - 1;
     for (parents[first..], first..) |*up, i| up.* = if (i == first) parent else @intCast(i - 1);

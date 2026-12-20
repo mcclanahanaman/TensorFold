@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+pub const json_sam = @import("json_sam.zig");
 
 pub const v19_slot_sam_env = "TF_THOR_V19_SLOT_SAM";
 pub const v19_corpus_env = "TF_THOR_V19_SLOT_SAM_CORPUS";
@@ -1195,4 +1196,8 @@ test "V24 SG-2: Docker /hf corpus fallback order and TF_THOR_V24_SLOT_SAM_AUTO m
     try t.expect(!allowedForStreamEx(true, 1, 48, 384, min_p, 65)); // tiny prompt < 64
     try t.expect(!allowedForStreamEx(true, 1, 109, 48, min_p, 65)); // short voice reply < 65
     try t.expect(!allowedForStreamEx(true, 2, 753, 512, min_p, 65)); // multi-stream > 1
+}
+
+test {
+    _ = json_sam;
 }
