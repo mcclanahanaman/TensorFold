@@ -83,11 +83,7 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
             const keep = try lone_copy.rows(e, s, copy, true);
             copy.tokens = copy.tokens[0..keep];
         }
-        const defer_short_json_copy = @import("json_sam.zig").graftEnabled() and
-            e.alone and !copy.recalled and copy.tokens.len > 0 and copy.tokens.len < 6 and
-            queued != null and queued.?.count > copy.tokens.len and
-            (if (s.proposer) |pr| @import("proposer.zig").lastMatchIsJson(pr) else false);
-        if (copy.tokens.len > 0 and !extend and !defer_short_json_copy) {
+        if (copy.tokens.len > 0 and !extend) {
             p.kind = .copy;
             p.recalled = copy.recalled;
             p.tokens = try a.dupe(u32, copy.tokens);
@@ -242,11 +238,7 @@ pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
         if (p.vtable.priced) return .{ .tokens = p.propose(s.context.items, @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1)) catch &.{} };
         const copied = p.proposeAfter(s.context.items, &.{}, most) catch &.{};
         const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
-        const eff_enter: i64 = if (@import("json_sam.zig").copyMatchOverride()) |ov|
-            (if (@import("proposer.zig").lastMatchIsJson(p)) @min(e.cfg.enter_match, ov) else e.cfg.enter_match)
-        else
-            e.cfg.enter_match;
-        if (copied.len >= least and p.lastMatch() >= eff_enter) return .{ .tokens = copied };
+        if (copied.len >= least and p.lastMatch() >= e.cfg.enter_match) return .{ .tokens = copied };
     };
     const r = s.recall orelse return .{};
     if (most < 2) return .{};
@@ -805,8 +797,7 @@ pub fn build(e: *Engine, p: Plan, early: bool) !be.Window {
     const ds = try accept.depths(a, parents);
     const positions = try a.alloc(u64, rows);
     for (positions, ds) |*x, d| x.* = p.position + 1 + d;
-    const emit_parents = p.parents != null and !(@import("json_sam.zig").graftEnabled() and p.context_copy and accept.isChain(parents));
-    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (emit_parents) parents else null, .positions = positions, .early = early, .masks = p.masks };
+    return .{ .stream = p.stream, .pending = p.stream.pending.?, .held = p.held, .tokens = p.tokens, .parents = if (p.parents != null) parents else null, .positions = positions, .early = early, .masks = p.masks };
 }
 
 pub fn rowParents(e: *Engine, w: be.Window) ![]const i32 {

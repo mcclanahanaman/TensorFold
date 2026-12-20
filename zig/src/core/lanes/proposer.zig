@@ -627,32 +627,14 @@ pub const DualSam = struct {
 /// Query a suffix/Slot-SAM continuation anchored at `history ++ [pending]` for branching-tree
 /// tail grafting (`cuda_dspark16.zig::TreeProposal16.build`). Zero-alloc hot path.
 pub fn queryGraftBranch(maybe_proposer: ?Proposer, history: []const u32, pending: u32, out_buf: *[16]u32) []const u32 {
-    const tail = [_]u32{pending};
-    return queryGraftBranchAfter(maybe_proposer, history, &tail, out_buf);
-}
-
-/// V25 Track B: Generalized zero-alloc branch/leaf continuation query anchored at `history ++ tail`.
-/// Checks JSON-SAM (when `TF_THOR_V25_JSON_SAM=1` and active JSON structure is detected), then Dual-SAM / Slot-SAM.
-pub fn queryGraftBranchAfter(maybe_proposer: ?Proposer, history: []const u32, tail: []const u32, out_buf: *[16]u32) []const u32 {
     const p = maybe_proposer orelse return &.{};
+    const tail = [_]u32{pending};
     if (p.vtable == &SuffixLookup.vtable) {
         const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
         if (s.params.min_match > 64) return &.{};
-        const in_think = if (s.dual_sam) |*ds| ds.isInThink() else false;
-        if (!in_think and (json_sam.enabled() or s.test_vocab != null) and history.len < 24576) {
-            if (s.resolveJsonVocab()) |vocab| {
-                if (s.json_session == null) s.json_session = .{};
-                if (s.json_session) |*js| {
-                    const hit = js.query(s.gpa, vocab, history, tail, json_sam.k_key, out_buf) catch json_sam.Hit{};
-                    if (hit.passesGate(json_sam.k_key, 2)) {
-                        return out_buf[0..@min(hit.run, out_buf.len)];
-                    }
-                }
-            }
-        }
         if (s.dual_sam) |*ds| {
             const min_m: i32 = if (ds.enable_gram3) 3 else 4;
-            if (ds.queryGraftTail(history, tail, out_buf, min_m)) |got| {
+            if (ds.queryGraftTail(history, &tail, out_buf, min_m)) |got| {
                 if (got.len > 0) return got;
             } else |_| {}
             if (ds.isInThink()) return &.{};
@@ -661,7 +643,7 @@ pub fn queryGraftBranchAfter(maybe_proposer: ?Proposer, history: []const u32, ta
             if (slot_sam.globalCorpus()) |corpus| {
                 if (s.slot_session == null) s.slot_session = .{};
                 if (s.slot_session) |*ss| {
-                    const hit = ss.query(s.gpa, corpus, history, tail, slot_sam.default_min_ctx, out_buf) catch return &.{};
+                    const hit = ss.query(s.gpa, corpus, history, &tail, slot_sam.default_min_ctx, out_buf) catch return &.{};
                     if (slot_sam.passesGate(hit, slot_sam.bypassMinRun())) {
                         return out_buf[0..@min(hit.run, out_buf.len)];
                     }
@@ -672,37 +654,61 @@ pub fn queryGraftBranchAfter(maybe_proposer: ?Proposer, history: []const u32, ta
     } else if (p.vtable == &DualSam.vtable) {
         const ds: *DualSam = @ptrCast(@alignCast(p.ptr));
         const min_m: i32 = if (ds.enable_gram3) 3 else 4;
-        return ds.queryGraftTail(history, tail, out_buf, min_m) catch &.{};
+        return ds.queryGraftTail(history, &tail, out_buf, min_m) catch &.{};
     }
     return &.{};
 }
 
-/// Sync the stream's lazy JSON-SAM session up to `history` (no-op unless `TF_THOR_V25_JSON_SAM=1` or test_vocab).
-pub fn syncJsonHistory(maybe_proposer: ?Proposer, history: []const u32) void {
+/// V25 Track B Iter-2: Strict structural-only JSON-SAM tail query for post-DSpark linear & tree leaf grafting.
+/// Automatically handles `history` already ending with `pending` (no double-pending bug) and NEVER falls back
+/// to stale copied values from Dual-SAM.
+pub fn queryJsonStructural(
+    maybe_proposer: ?Proposer,
+    history: []const u32,
+    pending: u32,
+    position: u64,
+    tail_after_pending: []const u32,
+    out_buf: *[16]u32,
+) []const u32 {
+    const p = maybe_proposer orelse return &.{};
+    if (p.vtable != &SuffixLookup.vtable) return &.{};
+    const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
+    if (s.params.min_match > 64 or history.len == 0 or history.len >= 24576) return &.{};
+    if (s.dual_sam) |*ds| if (ds.isInThink()) return &.{};
+    const vocab = s.resolveJsonVocab() orelse return &.{};
+    if (s.json_session == null) s.json_session = .{};
+    const includes_pending = history.len >= position and position > 0 and history[history.len - 1] == pending;
+    var combined: [24]u32 = undefined;
+    const eff_tail: []const u32 = if (includes_pending) tail_after_pending else blk: {
+        combined[0] = pending;
+        const n = @min(tail_after_pending.len, combined.len - 1);
+        if (n > 0) @memcpy(combined[1..][0..n], tail_after_pending[0..n]);
+        break :blk combined[0 .. 1 + n];
+    };
+    const hit = s.json_session.?.queryStructuralOnly(s.gpa, vocab, history, eff_tail, json_sam.k_key, out_buf) catch return &.{};
+    if (!hit.passesGate(json_sam.k_key, 2)) return &.{};
+    return out_buf[0..@min(hit.run, out_buf.len)];
+}
+
+/// Sync the stream's lazy JSON-SAM session up to `history`.
+pub fn syncJsonHistory(maybe_proposer: ?Proposer, history: []const u32, force_sync: bool) void {
     const p = maybe_proposer orelse return;
     if (p.vtable != &SuffixLookup.vtable) return;
     const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
-    if (!(json_sam.enabled() or s.test_vocab != null) or history.len == 0 or history.len >= 24576) return;
+    if (!(force_sync or json_sam.enabled() or s.test_vocab != null) or history.len == 0 or history.len >= 24576) return;
     if (s.dual_sam) |*ds| if (ds.isInThink()) return;
     const vocab = s.resolveJsonVocab() orelse return;
     if (s.json_session == null) s.json_session = .{};
     s.json_session.?.syncHistory(s.gpa, vocab, history) catch {};
 }
 
-/// True when `TF_THOR_V25_JSON_SAM=1` (or hermetic test vocab) is enabled and the stream is inside active JSON.
+/// True when the stream's JSON-SAM session is inside an active JSON object (`kv_pairs >= 2` and `depth > 0`).
 pub fn isJsonActive(maybe_proposer: ?Proposer) bool {
     const p = maybe_proposer orelse return false;
     if (p.vtable != &SuffixLookup.vtable) return false;
     const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
     if (s.json_session) |*js| return js.isJsonActive();
     return false;
-}
-
-/// True when the last proposal returned by `p` came from active JSON structure (safe for lowered JSON enter_match).
-pub fn lastMatchIsJson(p: Proposer) bool {
-    if (p.vtable != &SuffixLookup.vtable) return false;
-    const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
-    return s.last_json_match;
 }
 
 /// Feed stream prompt_len and <think> state into a `SuffixLookup` or `DualSam` proposer (no-op for custom proposers).
@@ -768,11 +774,8 @@ pub const SuffixLookup = struct {
     slot_tokens: u64 = 0,
     stream_prompt_len: usize = 0,
     stream_max_new: usize = 0,
-    // V25 Track B (opt-in `TF_THOR_V25_JSON_SAM=1`, default OFF): lazy JSON/KV-aware value-slot SAM.
+    // V25 Track B (opt-in, default OFF): lazy structural-only JSON-SAM session (never preempts DSpark/Dual-SAM).
     json_session: ?json_sam.Session = null,
-    json_hits: u64 = 0,
-    json_tokens: u64 = 0,
-    last_json_match: bool = false,
     test_vocab: ?*const slot_sam.Vocab = null,
 
     pub fn init(gpa: Allocator, params: Params) !SuffixLookup {
@@ -874,7 +877,6 @@ pub const SuffixLookup = struct {
         s.out.clearRetainingCapacity();
         s.last_match = 0;
         s.last_confident = false;
-        s.last_json_match = false;
         if (s.dual_sam) |*ds| {
             if (max_draft <= 0 or history.len < 4) return s.out.items;
             if (s.silent_for > 0) {
@@ -882,69 +884,16 @@ pub const SuffixLookup = struct {
                 s.silenced_rounds += 1;
                 return s.out.items;
             }
-            const json_on = (json_sam.enabled() or s.test_vocab != null) and s.params.min_match <= 64;
-            if (json_on and !ds.isInThink() and history.len < 24576) {
-                if (s.resolveJsonVocab()) |vocab| {
-                    if (s.json_session == null) s.json_session = .{};
-                    s.json_session.?.syncHistory(s.gpa, vocab, history) catch {};
-                }
-            }
-            const json_active = if (s.json_session) |*js| js.isJsonActive() else false;
             const got = try ds.proposeAfter(history, tail, max_draft);
             s.indexed = ds.toks.items.len;
             s.last_match = ds.last_match;
             s.last_end = ds.last_end;
             s.last_confident = s.last_match >= s.params.confident_match;
             if (got.len > 0) {
-                s.last_json_match = json_active;
                 try s.out.appendSlice(s.gpa, got);
                 s.proposals += 1;
                 s.proposed_tokens += @intCast(got.len);
                 return s.out.items;
-            }
-            // V25 P1a/P1b (opt-in `TF_THOR_V25_JSON_SAM=1` / `TF_THOR_V25_JSON_COPY_MATCH`):
-            // (a) Short-match 4-7 token Dual-SAM in detected JSON context (fixes enter_match=8 & tail.len==0 gap),
-            // (b) JSON/KV value-slot SAM matching repeating object schemas across arbitrary random numbers & hex strings.
-            if (!ds.isInThink() and history.len < 24576) {
-                const limit_j: usize = @min(@as(usize, @intCast(max_draft)), json_sam.k_max_run);
-                var tmp_j: [json_sam.k_max_run]u32 = undefined;
-                if (json_active) {
-                    if (json_sam.copyMatchOverride()) |ov| {
-                        const req_m: i32 = @intCast(ov);
-                        if (req_m <= 3 and !ds.enable_gram3) ds.enable_gram3 = true;
-                        const g_ds = try ds.queryGraftTail(history, tail, tmp_j[0..limit_j], req_m);
-                        if (g_ds.len >= 2) {
-                            s.last_match = ds.last_match;
-                            s.last_end = ds.last_end;
-                            s.last_confident = ds.last_match >= s.params.confident_match;
-                            s.last_json_match = true;
-                            try s.out.appendSlice(s.gpa, g_ds);
-                            s.proposals += 1;
-                            s.proposed_tokens += @intCast(g_ds.len);
-                            return s.out.items;
-                        }
-                    }
-                }
-                if (json_on) {
-                    if (s.resolveJsonVocab()) |vocab| {
-                        if (s.json_session == null) s.json_session = .{};
-                        const jhit = try s.json_session.?.query(s.gpa, vocab, history, tail, json_sam.k_key, tmp_j[0..limit_j]);
-                        if (jhit.passesGate(json_sam.k_key, 2)) {
-                            const run = @min(jhit.run, limit_j);
-                            const eff_m: i64 = if (jhit.unique and run >= 4) @max(@as(i64, @intCast(jhit.length)), 4) else @intCast(jhit.length);
-                            s.last_match = eff_m;
-                            s.last_end = 0;
-                            s.last_confident = jhit.length >= 6 or jhit.count >= 2;
-                            s.last_json_match = true;
-                            try s.out.appendSlice(s.gpa, tmp_j[0..run]);
-                            s.proposals += 1;
-                            s.proposed_tokens += @intCast(run);
-                            s.json_hits += 1;
-                            s.json_tokens += run;
-                            return s.out.items;
-                        }
-                    }
-                }
             }
             // V19 Lever B (opt-in `TF_THOR_V19_SLOT_SAM=1`, default OFF):
             // (1) Short-match 3-gram graft on drafted tails (`--sam-graft-min-match 3`),
