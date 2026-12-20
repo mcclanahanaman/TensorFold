@@ -310,3 +310,5 @@ fn_shared_swiglu_rht4_v25(const __nv_bfloat16* __restrict__ GATE,
 }
 
 }  // namespace fn_hc_v25
+
+#include "flashnext_hc_v26.cuh"

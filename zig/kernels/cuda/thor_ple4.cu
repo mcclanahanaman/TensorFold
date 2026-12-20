@@ -376,3 +376,29 @@ tf_thor_ple4_exl3_gather_lanes(
     tf_thor_ple4::dequant_exl3_and_store(
         t, h, d, row, ngram_trellis, head_bias, ple_emb_out, ple_xs_out);
 }
+
+// V26 Track 1 (`TF_THOR_V26_M1_PIPE=1`): 1-thread GPU state advance between consecutive
+// pipelined M=1 greedy decode rounds (zero host sync, zero H2D upload).
+// Shifts 3-gram PLE history using `d_ids[0]` (the token just executed in step k),
+// copies step k's greedy argmax winner from `cand_f32[2]` into `d_ids[0]`, and writes `next_pos`.
+extern "C" __global__ void __launch_bounds__(32)
+tf_thor_ple4_pipe_step(
+    const float* __restrict__ cand_f32,   // [4] direct_best_out: [2] = bitcast(i32 token)
+    int32_t* __restrict__ d_ids,          // [1] Scratch.ids
+    int32_t* __restrict__ d_pos,          // [4] Scratch.pos (16B aligned)
+    int32_t* __restrict__ d_prev_toks,    // [2] {prev2, prev1}
+    int32_t next_pos,
+    int32_t vocab_limit
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int32_t ran_tok = d_ids[0];
+    d_prev_toks[0] = d_prev_toks[1];
+    d_prev_toks[1] = ran_tok;
+    int32_t best = __float_as_int(cand_f32[2]);
+    if (best < 0 || best >= vocab_limit) best = 0;
+    d_ids[0] = best;
+    d_pos[0] = next_pos;
+    d_pos[1] = 0;
+    d_pos[2] = 0;
+    d_pos[3] = 0;
+}

@@ -185,6 +185,10 @@ pub const Thor = struct {
     /// V25 Worker A2/A3 opt-in 2-CTA/SM native pre-packed W4A16 decode (`TF_THOR_V25_EXPERTS_2CTA`: 0=off, 1=up16, 2=down16, 3=both).
     v25_experts_2cta: u8 = 0,
     nat16_v25: ?B36 = null,
+    /// V26 Track-3 opt-in zero-bank-conflict native W4A16 decode (`TF_THOR_V26_MOE_NOBANK=1|2|3|4`, default OFF).
+    v26_moe_nobank: u8 = 0,
+    nat16_v26: ?B36 = null,
+    nat16_v26_alt: ?B36 = null,
 
     pub const Exp = struct { up: Function, down: Function, down16: Function };
     pub const B36 = struct { up: Function, down: Function, down16: Function };
@@ -544,7 +548,12 @@ pub const Thor = struct {
     pub const v25_experts_2cta_env = "TF_THOR_V25_EXPERTS_2CTA";
     pub const nat16_v25_threads: u32 = 480;
     pub const nat16_v25_smem: u32 = 4 * 18432 + 6 * 4096; // 98,304 B (96 KiB -> 2 CTAs/SM <= 227 KiB)
+    pub const v26_moe_nobank_env = "TF_THOR_V26_MOE_NOBANK";
+    pub const nat16_v26_3cta_threads: u32 = 352;
+    pub const nat16_v26_3cta_smem: u32 = 3 * 18432 + 4 * 4096; // 71,680 B (70 KiB -> 3 CTAs/SM <= 227 KiB)
+    pub const nat16_v26_dn2_smem: u32 = 4 * 18432 + 3 * 8192; // 98,304 B (96 KiB -> 2 CTAs/SM <= 227 KiB)
     pub const v25_up16_max_items: usize = 17; // M <= 2 for 35B top_k=8 (M=1->8, M=2->17, M=3->25)
+    pub const v26_dn16_m1_max_items: usize = 9; // M <= 1 for 35B top_k=8 (M=1->8, M=2->14..17)
     pub const v25_dn16_min_items: usize = 34; // M >= 4 for 35B top_k=8 (M=3->25, M=4->34, M=6->51)
     pub const nat32_up_smem: u32 = 6 * 18432 + 4 * 16384; // 176,128 B (172 KiB <= 227 KiB)
     pub const nat32_dn_smem: u32 = 8 * 18432 + 3 * 16384; // 196,608 B (192 KiB <= 227 KiB)
@@ -1500,6 +1509,37 @@ pub const Thor = struct {
         };
     }
 
+    /// Parse `TF_THOR_V26_MOE_NOBANK` (default OFF=0):
+    ///   - 1|on|true|2cta: bank-conflict-free up16+down16 2-CTA/SM (40x480) for all M<=16
+    ///   - 2|auto|opt: M-gated optimal (up16_v26 M<=2; down16_v26_1cta M<=3 + down16_v26 M>=4)
+    ///   - 3|m24: up16_v26 M<=2 + down16_v26 M>=4 (baseline otherwise)
+    ///   - 4|3cta: up16_v26_3cta (60x352) M<=2 + down16_v26 (40x480) all M<=16
+    ///   - 5|hybrid: up16_v26_3cta M<=2 (else baseline/v25 like mode=2); down16_v26 M<=1 + down16_v26_1cta M=2..3 + down16_v26 M>=4
+    pub fn v26MoeNobankFrom(v: ?[]const u8) u8 {
+        const raw = v orelse return 0;
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "2cta")) return 1;
+        if (std.mem.eql(u8, t, "2") or std.ascii.eqlIgnoreCase(t, "auto") or std.ascii.eqlIgnoreCase(t, "opt")) return 2;
+        if (std.mem.eql(u8, t, "3") or std.ascii.eqlIgnoreCase(t, "m24")) return 3;
+        if (std.mem.eql(u8, t, "4") or std.ascii.eqlIgnoreCase(t, "3cta")) return 4;
+        if (std.mem.eql(u8, t, "5") or std.ascii.eqlIgnoreCase(t, "hybrid")) return 5;
+        return 0;
+    }
+
+    pub const V26Choice = enum { none, up2, up3, dn2, dn1 };
+
+    pub fn v26MoeChoice(mode: u8, tile: usize, gate: bool, items: usize, has_v26: bool, has_alt: bool) V26Choice {
+        if (!has_v26 or tile != 16 or mode == 0) return .none;
+        return switch (mode) {
+            1 => if (gate) .up2 else .dn2,
+            2 => if (gate) (if (items <= v25_up16_max_items) .up2 else .none) else if (items >= v25_dn16_min_items) .dn2 else if (has_alt) .dn1 else .none,
+            3 => if (gate) (if (items <= v25_up16_max_items) .up2 else .none) else (if (items >= v25_dn16_min_items) .dn2 else .none),
+            4 => if (gate) (if (items <= v25_up16_max_items and has_alt) .up3 else .none) else .dn2,
+            5 => if (gate) (if (items <= v25_up16_max_items and has_alt) .up3 else .none) else if (items <= v26_dn16_m1_max_items or items >= v25_dn16_min_items) .dn2 else if (has_alt) .dn1 else .none,
+            else => .none,
+        };
+    }
+
     /// L2-hot BF16 direct-REDG 2-CTA schedule for V23 Track 1B (`TF_THOR_V23_MOE_FAST_SCATTER=1`, 0 scratch, 0 fold):
     /// 16 MiB cap: 4K -> B1/CG1, 8K -> B1/CG2, 16K -> B1/CG4 (16 MiB W-res), 32K -> B2/CG4 (16 MiB), 64K -> B4/CG4.
     pub fn v23FastScatterPlan(n: usize, dims: usize, req_cg: usize) L2SumPlan {
@@ -1791,6 +1831,7 @@ pub const Thor = struct {
                                         t.v23_fast_cg = v17L2MoeCgFrom(if (std.c.getenv(v23_moe_fast_cg_env)) |lx| std.mem.span(lx) else null);
                                         t.v24_moe_dec_sat = v24MoeDecSatFrom(if (std.c.getenv(v24_moe_dec_sat_env)) |lx| std.mem.span(lx) else null);
                                         t.v25_experts_2cta = v25Experts2CtaFrom(if (std.c.getenv(v25_experts_2cta_env)) |lx| std.mem.span(lx) else null);
+                                        t.v26_moe_nobank = v26MoeNobankFrom(if (std.c.getenv(v26_moe_nobank_env)) |lx| std.mem.span(lx) else null);
                                         if (t.v23_fast_scatter > 0) t.v18_s2_det_on = true;
                                         if (moeV13Wanted()) {
                                             if (t.mod.function("tf_thor_up_w4a4_v13")) |up13| {
@@ -2012,6 +2053,14 @@ pub const Thor = struct {
                                                         if (t.v25_experts_2cta > 0) {
                                                             if (try loadB36(t.mod, .{ "tf_thor_up16_nat_v25", "tf_thor_down16_nat_v25", "tf_thor_down16_16_nat_v25" }, nat16_v25_smem, nat16_v25_smem)) |nv25| {
                                                                 t.nat16_v25 = nv25;
+                                                            }
+                                                        }
+                                                        if (t.v26_moe_nobank > 0) {
+                                                            if (try loadB36(t.mod, .{ "tf_thor_up16_nat_v26", "tf_thor_down16_nat_v26", "tf_thor_down16_16_nat_v26" }, nat16_v25_smem, nat16_v26_dn2_smem)) |nv26| {
+                                                                t.nat16_v26 = nv26;
+                                                            }
+                                                            if (try loadB36(t.mod, .{ "tf_thor_up16_nat_v26_3cta", "tf_thor_down16_nat_v26_1cta", "tf_thor_down16_16_nat_v26_1cta" }, nat16_v26_3cta_smem, nat16_smem)) |nalt| {
+                                                                t.nat16_v26_alt = nalt;
                                                             }
                                                         }
                                                         if (t.v24_moe_dec_sat > 0) {
@@ -4816,6 +4865,30 @@ pub const Thor = struct {
             switch (tile) {
                 16 => {
                     na.add(ctr_ptr);
+                    switch (v26MoeChoice(t.v26_moe_nobank, tile, gate, items, t.nat16_v26 != null, t.nat16_v26_alt != null)) {
+                        .none => {},
+                        .up2 => {
+                            const nv26 = t.nat16_v26.?;
+                            const g2: u32 = @intCast(@min(units_nat, t.sms * 2));
+                            return launch_.launch(nv26.up, .{ .grid = .{ .x = g2, .y = 1, .z = 1 }, .block = .{ .x = nat16_v25_threads, .y = 1, .z = 1 }, .shared = nat16_v25_smem }, s, &na);
+                        },
+                        .up3 => {
+                            const nalt = t.nat16_v26_alt.?;
+                            const g3: u32 = @intCast(@min(units_nat, t.sms * 3));
+                            return launch_.launch(nalt.up, .{ .grid = .{ .x = g3, .y = 1, .z = 1 }, .block = .{ .x = nat16_v26_3cta_threads, .y = 1, .z = 1 }, .shared = nat16_v26_3cta_smem }, s, &na);
+                        },
+                        .dn2 => {
+                            const nv26 = t.nat16_v26.?;
+                            const g2: u32 = @intCast(@min(units_nat, t.sms * 2));
+                            const f = if (y16) nv26.down16 else nv26.down;
+                            return launch_.launch(f, .{ .grid = .{ .x = g2, .y = 1, .z = 1 }, .block = .{ .x = nat16_v25_threads, .y = 1, .z = 1 }, .shared = nat16_v26_dn2_smem }, s, &na);
+                        },
+                        .dn1 => {
+                            const nalt = t.nat16_v26_alt.?;
+                            const f = if (y16) nalt.down16 else nalt.down;
+                            return launch_.launch(f, .{ .grid = .{ .x = grid_nat, .y = 1, .z = 1 }, .block = .{ .x = nat16_threads, .y = 1, .z = 1 }, .shared = nat16_smem }, s, &na);
+                        },
+                    }
                     if (usesV25Experts2Cta(t.v25_experts_2cta, tile, gate, items, t.nat16_v25 != null)) {
                         const nv25 = t.nat16_v25.?;
                         const grid_v25: u32 = @intCast(@min(units_nat, t.sms * 2));
@@ -5702,4 +5775,30 @@ test "v25 2-CTA/SM nat16 decode: env parsing, up/down M-gating, and 2-CTA SMEM/w
 
     try std.testing.expect(Thor.nat16_v25_threads * 2 <= 1536);
     try std.testing.expect(Thor.nat16_v25_smem * 2 + 2 * 4096 <= 232448);
+    try std.testing.expectEqual(@as(u8, 0), Thor.v26MoeNobankFrom(null));
+    try std.testing.expectEqual(@as(u8, 1), Thor.v26MoeNobankFrom("1"));
+    try std.testing.expectEqual(@as(u8, 2), Thor.v26MoeNobankFrom("auto"));
+    try std.testing.expectEqual(@as(u8, 3), Thor.v26MoeNobankFrom("3"));
+    try std.testing.expectEqual(@as(u8, 4), Thor.v26MoeNobankFrom("4"));
+    try std.testing.expectEqual(Thor.V26Choice.up2, Thor.v26MoeChoice(1, 16, true, 51, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.dn2, Thor.v26MoeChoice(1, 16, false, 8, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.up2, Thor.v26MoeChoice(2, 16, true, 8, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoice(2, 16, true, 51, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.dn1, Thor.v26MoeChoice(2, 16, false, 8, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.dn2, Thor.v26MoeChoice(2, 16, false, 51, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.up3, Thor.v26MoeChoice(4, 16, true, 8, true, true));
+    try std.testing.expectEqual(@as(u8, 5), Thor.v26MoeNobankFrom("5"));
+    try std.testing.expectEqual(@as(u8, 5), Thor.v26MoeNobankFrom("hybrid"));
+    // mode=5: exact mode=4 at M=1 (items=8), exact mode=2 at M=3..6 (items=25, 51), up3+dn1 at M=2 (items=16)
+    try std.testing.expectEqual(Thor.V26Choice.up3, Thor.v26MoeChoice(5, 16, true, 8, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.up3, Thor.v26MoeChoice(5, 16, true, 16, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoice(5, 16, true, 25, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoice(5, 16, true, 51, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.dn2, Thor.v26MoeChoice(5, 16, false, 8, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.dn1, Thor.v26MoeChoice(5, 16, false, 16, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.dn1, Thor.v26MoeChoice(5, 16, false, 25, true, true));
+    try std.testing.expectEqual(Thor.V26Choice.dn2, Thor.v26MoeChoice(5, 16, false, 51, true, true));
+    try std.testing.expect(Thor.nat16_v26_3cta_threads * 3 <= 1536);
+    try std.testing.expect(Thor.nat16_v26_3cta_smem * 3 + 3 * 3072 <= 232448);
+    try std.testing.expect(Thor.nat16_v26_dn2_smem * 2 + 2 * 3072 <= 232448);
 }

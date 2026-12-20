@@ -4,6 +4,7 @@
 #include "thor_experts_exp.cuh"
 #include "thor_experts_w4a4.cuh"
 #include "thor_experts_v25_nat.cuh"
+#include "thor_experts_v26_nat.cuh"
 
 using namespace tf_thor;
 
@@ -560,3 +561,47 @@ tf_thor_down_dec16_v24(const __nv_bfloat16* __restrict__ X, int x_stride, const 
 TF_THOR_NAT16_V25(tf_thor_up16_nat_v25, true, false)
 TF_THOR_NAT16_V25(tf_thor_down16_nat_v25, false, false)
 TF_THOR_NAT16_V25(tf_thor_down16_16_nat_v25, false, true)
+
+// ==============================================================================================================
+// V26 Track-3 (`TF_THOR_V26_MOE_NOBANK=1|2|3|4`, default OFF):
+//   Zero-bank-conflict LDS.128 W_sfa transpose + q==warp%4 decode (0 ULP bit-exact).
+// ==============================================================================================================
+extern "C" __global__ void __launch_bounds__(tf_thor_v26::V26_THREADS_480, 2)
+tf_thor_up16_nat_v26(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint8_t* __restrict__ W_sfa,
+                     const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                     const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                     float limit, int skip, int n_items, const __grid_constant__ CUtensorMap tmx_w_fp4,
+                     int* __restrict__ dyn_ctr) {
+  tf_thor_v26::body_nat16_gh4_v26<true, false, 8, 4, 6, 3, 4>(X, x_stride, slots, W_sfa, scale, KG, NB, items, counts,
+                                                               members, out, N, limit, skip, n_items, &tmx_w_fp4,
+                                                               dyn_ctr);
+}
+
+extern "C" __global__ void __launch_bounds__(tf_thor_v26::V26_THREADS_352, 3)
+tf_thor_up16_nat_v26_3cta(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint8_t* __restrict__ W_sfa,
+                          const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items,
+                          const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N,
+                          float limit, int skip, int n_items, const __grid_constant__ CUtensorMap tmx_w_fp4,
+                          int* __restrict__ dyn_ctr) {
+  tf_thor_v26::body_nat16_gh4_v26<true, false, 4, 3, 4, 2, 2>(X, x_stride, slots, W_sfa, scale, KG, NB, items, counts,
+                                                               members, out, N, limit, skip, n_items, &tmx_w_fp4,
+                                                               dyn_ctr);
+}
+
+#define TF_THOR_NAT16_V26_G8(NAME, Y16, DW_, EW_, TH_, SW, SB, NA, ND_D, MINBLK) \
+  extern "C" __global__ void __launch_bounds__(TH_, MINBLK) \
+      NAME(const __nv_bfloat16* __restrict__ X, int x_stride, int slots, const uint8_t* __restrict__ W_sfa, \
+           const float* __restrict__ scale, int KG, int NB, const int* __restrict__ items, \
+           const int* __restrict__ counts, const int* __restrict__ members, void* __restrict__ out, int N, \
+           float limit, int skip, int n_items, const __grid_constant__ CUtensorMap tmx_w_fp4, \
+           int* __restrict__ dyn_ctr) { \
+    tf_thor_v26::body_nat16_g8_v26<false, Y16, DW_, EW_, SW, SB, NA, ND_D>(X, x_stride, slots, W_sfa, scale, KG, NB, items, counts, \
+                                                                           members, out, N, limit, skip, n_items, &tmx_w_fp4, \
+                                                                           dyn_ctr); \
+  }
+
+TF_THOR_NAT16_V26_G8(tf_thor_down16_nat_v26,         false, 8,  4, tf_thor_v26::V26_THREADS_480, 4, 3, 1, 2, 2)
+TF_THOR_NAT16_V26_G8(tf_thor_down16_16_nat_v26,      true,  8,  4, tf_thor_v26::V26_THREADS_480, 4, 3, 1, 2, 2)
+TF_THOR_NAT16_V26_G8(tf_thor_down16_nat_v26_1cta,    false, 16, 8, tf_thor_v26::V26_THREADS_864, 8, 6, 2, 4, 1)
+TF_THOR_NAT16_V26_G8(tf_thor_down16_16_nat_v26_1cta, true,  16, 8, tf_thor_v26::V26_THREADS_864, 8, 6, 2, 4, 1)
+#undef TF_THOR_NAT16_V26_G8

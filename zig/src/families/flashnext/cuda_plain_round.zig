@@ -10,6 +10,7 @@ const mtp = @import("cuda_mtp.zig");
 const draw = @import("cuda_mtp_draw.zig");
 const head2 = @import("cuda_head2.zig");
 const window_graph = @import("cuda_window_graph.zig");
+const v26_pipe = @import("cuda_v26_m1_pipe.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const be = lanes.backend;
 
@@ -44,6 +45,135 @@ pub fn chooseHeadK(wins: []const be.Window, at_window: []const usize, topk_on: b
 
 fn cint(v: usize) c_int {
     return @intCast(v);
+}
+
+/// True iff `Head2.projectBest` will execute directly in solo M=1 (`cuda_batch_head.fast` + `head_k == 1` + no check)
+/// and write `[1, 4] f32` directly into `hooks.head2_best`, skipping `fill_ninf_k` and `fn_row_best` (-104 us/tok).
+fn canDirectBest(p: anytype, h2: *const head2.Head2, head_k: u8) bool {
+    if (head_k != 1 or h2.check != null) return false;
+    if (p.m.head2 == null) return false;
+    const w = p.m.head.native orelse return false;
+    if (!head2.fastHeadEligible(head_k, p.m.collective != null, p.m.head.n, 1)) return false;
+    return w.mode == .bf16 and w.scale == 1.0 and cuda.qmmf.slices(w) == 1 and 1 < cuda.qmmf.prompt_rows;
+}
+
+/// Stage solo M=1 (`lanes.len == 0`) inputs (`s.ids`, `s.pos`, and `d_prev_toks[0..2]` inside `s.lanes_dev`),
+/// fence pinned uploads, mark `p.staged = true`, and advance host `seq.history`.
+fn stagePlainSolo(p: anytype, ids: []const u32, pos0: usize) !void {
+    const sc = p.s;
+    if (ids.len != 1 or 1 > sc.cap) return error.UnexpectedTensor;
+    try sc.ready();
+    p.pos0 = pos0;
+    const was = p.prepared;
+    p.prepared = true;
+    defer p.prepared = was;
+    try p.stage(ids);
+    const dev = sc.hostLanesDev();
+    const prev_dst: []i32 = @alignCast(std.mem.bytesAsSlice(i32, dev[v26_pipe.d_prev_toks_off..][0..8]));
+    prev_dst[0] = @intCast(p.seq.history[0]);
+    prev_dst[1] = @intCast(p.seq.history[1]);
+    try p.upload(sc.lanes_dev + v26_pipe.d_prev_toks_off, dev[v26_pipe.d_prev_toks_off..][0..8]);
+    try sc.uploaded();
+    @import("cuda_ple.zig").Ngram.advanceHistory(p.seq.history[0..], ids);
+    p.staged = true;
+}
+
+/// V26 Track 1: Solo M=1 (`lanes.len == 0`) graph pass with in-graph GPU PLE4 gather (`d_prev_toks`),
+/// direct `Head2` argmax into `d_best_out`, and optional `pre_ple`/`post_ple` split-graph launch overlap.
+fn PlainSoloChunk(comptime P: type) type {
+    return struct {
+        const Self = @This();
+        p: *P,
+        ids: []const u32,
+        pos0: usize,
+        h2: *const head2.Head2,
+        out: u64,
+        d_prev_toks: u64,
+        d_best_out: u64,
+        head_k: u8,
+        need_best_fallback: bool,
+        need_topk: bool,
+        split_enabled: bool,
+
+        fn launchPle(r: Self) !void {
+            const sc = r.p.s;
+            try r.p.m.ngram.gatherGpuTokens(
+                r.p.stream,
+                sc.ids,
+                r.d_prev_toks,
+                0,
+                0,
+                sc.ple_emb,
+                sc.ple_xs,
+                1,
+            );
+        }
+
+        fn launchPostHead(r: Self) !void {
+            const st = r.p.stream;
+            if (r.need_best_fallback) {
+                var a: cuda.Args = .{};
+                a.add(r.out);
+                a.add(cint(vocab));
+                a.add(@as(c_longlong, vocab));
+                a.add(r.d_best_out);
+                try cuda.launch.launch(r.h2.best_fn, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, st, &a);
+            }
+            if (r.need_topk) {
+                if (r.h2.topk_split) |ts| {
+                    try ts.run(st, r.out, vocab, vocab, 1, r.head_k, r.h2.seeds_v.ptr, r.h2.seeds_c.ptr);
+                } else {
+                    var a: cuda.Args = .{};
+                    a.add(r.out);
+                    a.add(cint(vocab));
+                    a.add(@as(c_longlong, vocab));
+                    a.add(cint(r.head_k));
+                    a.add(r.h2.seeds_v.ptr);
+                    a.add(r.h2.seeds_c.ptr);
+                    try cuda.launch.launch(r.h2.topk_fn, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, st, &a);
+                }
+            }
+        }
+
+        pub fn run(r: Self) !void {
+            r.p.split = .full;
+            try r.launchPle();
+            try r.p.chunk(r.ids, r.pos0, null);
+            try r.launchPostHead();
+        }
+
+        pub fn wantsSplit(r: Self) bool {
+            return r.split_enabled and r.p.m.layers.len > wt.ple_layer;
+        }
+
+        pub fn prePass(r: Self) Pre {
+            return .{ .r = r };
+        }
+
+        pub fn postPass(r: Self) Post {
+            return .{ .r = r };
+        }
+
+        pub const Pre = struct {
+            r: Self,
+            pub fn run(self: @This()) !void {
+                self.r.p.split = .pre_ple;
+                defer self.r.p.split = .full;
+                try self.r.launchPle();
+                try self.r.p.chunk(self.r.ids, self.r.pos0, null);
+            }
+        };
+
+        pub const Post = struct {
+            r: Self,
+            pub fn run(self: @This()) !void {
+                self.r.p.split = .post_ple;
+                defer self.r.p.split = .full;
+                try self.r.p.chunk(self.r.ids, self.r.pos0, null);
+                try self.r.launchPostHead();
+            }
+        };
+    };
 }
 
 fn PlainChunk(comptime P: type) type {
@@ -149,18 +279,47 @@ fn runFast(self: anytype, comptime Tri: type, wins: []const be.Window, out: []be
     const has_media = for (seqs) |q| {
         if (q.media != null) break true;
     } else false;
-    const runner: PlainChunk(batch.Pass(Tri)) = .{ .p = &p, .ids = ids, .h2 = h2, .out = self.logits.ptr, .n = n, .head_k = head_k, .need_best = need_best, .need_topk = need_topk };
     defer @import("cuda_batch_taps.zig").clearDevStaged();
-    if (window_graph.enabled() and window_graph.sharedGraphAllowed(n) and p.m.pocket == null and !has_media) {
-        const attn = @import("cuda_batch_lanes.zig").useAttn(&p, n);
-        // encode need_best/need_topk in head_k high bits for graph slot isolation (head_k <= 64)
-        const graph_hk: u8 = head_k | (@as(u8, @intFromBool(need_best)) << 7) | (@as(u8, @intFromBool(need_topk)) << 6);
-        const key = window_graph.SharedKey.init(lane_buf[0..n], s, scores, @intFromPtr(p.m.layers.ptr), self.logits.ptr, attn, graph_hk);
-        try window_graph.stageWindow(&p, ids, 0);
-        try e.graphs.shared.run(e.gpa, e.stream.*, key, runner);
+    var best_src: u64 = h2.cand.ptr;
+    const use_v26_solo = n == 1 and v26_pipe.m1GraphFixEnabled() and
+        window_graph.enabled() and window_graph.hasGpuPle(p.m.ngram) and
+        p.m.pocket == null and !has_media and s.lanes_dev != 0;
+    if (use_v26_solo) {
+        const d_prev_toks = s.lanes_dev + v26_pipe.d_prev_toks_off;
+        const d_best_out = s.lanes_dev + v26_pipe.d_best_out_off;
+        const direct_best = need_best and canDirectBest(&p, h2, head_k);
+        p.lanes = &.{};
+        p.hooks.head2_best = if (direct_best) d_best_out else 0;
+        const key = window_graph.Key.init(seqs[0], seqs[0].fed, 1, s, scores, @intFromPtr(p.m.layers.ptr), p.hooks);
+        const solo_runner: PlainSoloChunk(batch.Pass(Tri)) = .{
+            .p = &p,
+            .ids = ids,
+            .pos0 = seqs[0].fed,
+            .h2 = h2,
+            .out = self.logits.ptr,
+            .d_prev_toks = d_prev_toks,
+            .d_best_out = d_best_out,
+            .head_k = head_k,
+            .need_best_fallback = need_best and !direct_best,
+            .need_topk = need_topk,
+            .split_enabled = v26_pipe.m1GraphSplitEnabled(),
+        };
+        try stagePlainSolo(&p, ids, seqs[0].fed);
+        try e.graphs.plain_solo.runCaptureAfter(e.gpa, e.stream.*, key, solo_runner, 1);
+        if (need_best) best_src = d_best_out;
     } else {
-        if (window_graph.hasGpuPle(p.m.ngram)) try window_graph.stageWindow(&p, ids, 0);
-        try runner.run();
+        const runner: PlainChunk(batch.Pass(Tri)) = .{ .p = &p, .ids = ids, .h2 = h2, .out = self.logits.ptr, .n = n, .head_k = head_k, .need_best = need_best, .need_topk = need_topk };
+        if (window_graph.enabled() and window_graph.sharedGraphAllowed(n) and p.m.pocket == null and !has_media) {
+            const attn = @import("cuda_batch_lanes.zig").useAttn(&p, n);
+            // encode need_best/need_topk in head_k high bits for graph slot isolation (head_k <= 64)
+            const graph_hk: u8 = head_k | (@as(u8, @intFromBool(need_best)) << 7) | (@as(u8, @intFromBool(need_topk)) << 6);
+            const key = window_graph.SharedKey.init(lane_buf[0..n], s, scores, @intFromPtr(p.m.layers.ptr), self.logits.ptr, attn, graph_hk);
+            try window_graph.stageWindow(&p, ids, 0);
+            try e.graphs.shared.run(e.gpa, e.stream.*, key, runner);
+        } else {
+            if (window_graph.hasGpuPle(p.m.ngram)) try window_graph.stageWindow(&p, ids, 0);
+            try runner.run();
+        }
     }
     try e.complete();
     if (h2.show) h2.report(e.stream.*);
@@ -168,7 +327,7 @@ fn runFast(self: anytype, comptime Tri: type, wins: []const be.Window, out: []be
     var vals_host: [round_streams * draw.topk_max]u16 = undefined;
     var cols_host: [round_streams * draw.topk_max]i32 = undefined;
     const d = e.stream.d;
-    if (need_best) try cuda.memory.download(d, h2.cand.ptr, std.mem.sliceAsBytes(best_host[0 .. n * 4]));
+    if (need_best) try cuda.memory.download(d, best_src, std.mem.sliceAsBytes(best_host[0 .. n * 4]));
     if (need_topk) {
         const k: usize = head_k;
         try cuda.memory.download(d, h2.seeds_v.ptr, std.mem.sliceAsBytes(vals_host[0 .. n * k]));
@@ -190,7 +349,84 @@ fn runFast(self: anytype, comptime Tri: type, wins: []const be.Window, out: []be
     }
 }
 
-test "chooseHeadK: greedy, matching top_k, mixed and masked" {
+/// True iff this solo M=1 stream is eligible for V26 Lever P2 async GPU-pipelined decode.
+pub fn canPipelineM1(self: anytype, s: *const lanes.Stream, seq: *const prompt.Seq) bool {
+    const e = self.engine;
+    const h2 = e.head2 orelse return false;
+    if (self.ranks != null or h2.show or !enabled(e.driver)) return false;
+    if (@import("cuda_batch_state.zig").verifyHostLogits()) return false;
+    if (mtp.isSampled(s.sampling) or seq.media != null) return false;
+    if (!window_graph.enabled()) return false;
+    const m = if (seq.untaught) e.shipped() else e.model();
+    if (m.pocket != null) return false;
+    return window_graph.hasGpuPle(m.ngram) and m.ngram.hasPipeStep();
+}
+
+/// V26 Lever P2: Launch one solo M=1 greedy plain decode step asynchronously on `e.stream.*` using
+/// `e.graphs.plain_solo` and record its 16-byte async D2H + non-timing event into `self.pipe`.
+/// When `chained == true`, invokes 1-thread GPU `tf_thor_ple4_pipe_step` with ZERO host sync and ZERO H2D upload.
+pub fn launchPipelinedM1(
+    self: anytype,
+    comptime Tri: type,
+    s: *lanes.Stream,
+    seq: *prompt.Seq,
+    chained: bool,
+    feed_tok: u32,
+    out_handle: u64,
+) !void {
+    if (seq.fed + 1 > seq.cap) return error.UnexpectedTensor;
+    const e = self.engine;
+    const h2 = e.head2.?;
+    const sc = try e.reserve(1);
+    if (sc.lanes_dev == 0) return error.UnexpectedTensor;
+    const scores = try e.reserveScores(seq.cap, 1);
+    const m = if (seq.untaught) e.shipped() else e.model();
+    const d_prev_toks = sc.lanes_dev + v26_pipe.d_prev_toks_off;
+    const d_best_out = sc.lanes_dev + v26_pipe.d_best_out_off;
+    const pos0 = seq.fed;
+    var p: batch.Pass(Tri) = .{
+        .gpa = e.gpa,
+        .io = e.io,
+        .stream = e.stream.*,
+        .tri = self.tri(),
+        .k = &e.batch_k,
+        .s = sc,
+        .m = m,
+        .seq = seq.view(scores),
+        .lanes = &.{},
+        .hooks = .{ .logits = .all, .logits_out = self.logits.ptr, .head_k = 1, .head2_best = 0 },
+    };
+    const direct_best = canDirectBest(&p, h2, 1);
+    p.hooks.head2_best = if (direct_best) d_best_out else 0;
+    const key = window_graph.Key.init(seq, pos0, 1, sc, scores, @intFromPtr(m.layers.ptr), p.hooks);
+    const ids_buf = [_]u32{feed_tok};
+    if (chained) {
+        p.pos0 = pos0;
+        p.staged = true;
+        try p.m.ngram.pipeStep(p.stream, d_best_out, sc.ids, sc.pos, d_prev_toks, @intCast(pos0), @intCast(vocab));
+    } else {
+        try stagePlainSolo(&p, &ids_buf, pos0);
+    }
+    const solo_runner: PlainSoloChunk(batch.Pass(Tri)) = .{
+        .p = &p,
+        .ids = &ids_buf,
+        .pos0 = pos0,
+        .h2 = h2,
+        .out = self.logits.ptr,
+        .d_prev_toks = d_prev_toks,
+        .d_best_out = d_best_out,
+        .head_k = 1,
+        .need_best_fallback = !direct_best,
+        .need_topk = false,
+        .split_enabled = v26_pipe.m1GraphSplitEnabled(),
+    };
+    defer @import("cuda_batch_taps.zig").clearDevStaged();
+    try e.graphs.plain_solo.runCaptureAfter(e.gpa, e.stream.*, key, solo_runner, 1);
+    try self.pipe.recordAsync(out_handle, e.stream.*, d_best_out, @intFromPtr(s), seq.gen);
+    seq.fed += 1;
+}
+
+test "chooseHeadK: greedy, matching top_k, mixed and masked"  {
     const S = lanes.Stream;
     var s_g = try S.init(std.testing.allocator, .{ .id = "g", .prompt = &.{1}, .max_new = 4 });
     defer s_g.deinit(std.testing.allocator);

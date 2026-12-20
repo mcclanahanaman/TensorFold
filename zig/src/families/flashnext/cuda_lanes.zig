@@ -15,6 +15,7 @@ const slide_mod = @import("cuda_slide.zig");
 const train = @import("cuda_train.zig");
 const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
+const v26_pipe = @import("cuda_v26_m1_pipe.zig");
 const be = lanes.backend;
 const ring = 1024;
 const round_streams = 128; // Streams a round takes at most (V20 C128 single-round lift).
@@ -804,6 +805,8 @@ pub fn Namespace(comptime Tri: type) type {
             prefill_many_fallback: u64 = 0,
             /// V24-W2A: CUDA graph cache for solo `verifyTreeSolo` (`TF_THOR_V24_TREE_GRAPH=1`).
             tree_graphs: TreeGraphCache = .{},
+            /// V26 Track 1: Lazy pinned ring + non-timing events for 1-step-ahead M=1 pipelining (`TF_THOR_V26_M1_PIPE=1`).
+            pipe: v26_pipe.PipeRing = .{},
 
             pub fn tri(self: *Cuda) Tri {
                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
@@ -884,7 +887,7 @@ pub fn Namespace(comptime Tri: type) type {
                 return .{
                     .exact_width = if (drafting) @intCast(mtp.window()) else 2,
                     .first_copy_rows = if (drafting) mtp.max_chain + 1 else 0,
-                    .gpu_tokens = false,
+                    .gpu_tokens = !drafting and self.ranks == null and self.engine.head2 != null and v26_pipe.m1PipeEnabled(),
                     .mtp = drafting,
                     .speculate = drafting,
                     .speculate_early = false,
@@ -899,11 +902,28 @@ pub fn Namespace(comptime Tri: type) type {
                 };
             }
 
-            fn take(self: *Cuda, token: u32) u64 {
+            fn reserveHandle(self: *Cuda) u64 {
                 const h = self.next;
-                self.drawn[h % ring] = token;
                 self.next += 1;
                 return h;
+            }
+
+            fn take(self: *Cuda, token: u32) u64 {
+                const h = self.reserveHandle();
+                self.pipe.clearHostHandle(h);
+                self.drawn[h % ring] = token;
+                return h;
+            }
+
+            fn drainPipeIfNeeded(self: *Cuda) !void {
+                if (self.pipe.hasPending()) try self.pipe.drain();
+            }
+
+            fn resolveFeed(self: *Cuda, feed: be.Feed) !u32 {
+                return switch (feed) {
+                    .handle => |h| try readFn(self, h),
+                    .value => |v| v,
+                };
             }
 
             pub fn value(self: *const Cuda, feed: be.Feed) u32 {
@@ -1190,6 +1210,7 @@ pub fn Namespace(comptime Tri: type) type {
             for (own.taps_pool.items) |*b| b.free();
             own.taps_pool.deinit(own.gpa);
             own.parts.deinit(own.gpa);
+            own.pipe.deinit();
             own.tree_graphs.clear();
             own.engine.round_graph.clear();
             own.logits.free();
@@ -1433,6 +1454,7 @@ pub fn Namespace(comptime Tri: type) type {
 
         fn prefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             const l = try self.open(s);
             while (!s.yields()) if (try self.step(s, l, 0)) return; // a warm pass steps aside between chunks
             s.keepInterruptedPrefill(@intCast(l.filled.?)); // the cache keeps what it filled
@@ -1456,6 +1478,7 @@ pub fn Namespace(comptime Tri: type) type {
         /// `s.reuse.marks.len != 0` skip intermediate snapshot storms while solo `ss.len == 1` keeps full snapshotting.
         fn prefillManyFn(ptr: *anyopaque, ss: []const *lanes.Stream) anyerror!bool {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             const v163_many = v163PrefillManyEnabled();
             const v162_many = v162PrefillManyEnabled() or v163_many;
             if (self.ranks != null or ss.len < 2 or ss.len > round_streams) return notePrefillManyFallback(self, v163_many, "ranks_or_count", ss.len);
@@ -1724,6 +1747,7 @@ pub fn Namespace(comptime Tri: type) type {
         /// One chunk of the stream's prompt between the other streams' rounds; the first call opens its caches.
         fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, _: u32) anyerror!bool {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             if (self.lanes.getPtr(s) == null and self.kv.waits(s.prompt().len + s.max_new, self.lanes.count())) return false;
             const l = if (self.lanes.getPtr(s)) |x| (if (x.filled != null) x else try self.open(s)) else try self.open(s);
             return self.step(s, l, 0);
@@ -1735,6 +1759,7 @@ pub fn Namespace(comptime Tri: type) type {
 
         fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
             if (l.prefill_best) |tok| {
@@ -1747,22 +1772,75 @@ pub fn Namespace(comptime Tri: type) type {
         /// The first token drawn among `mask`'s allowed tokens (structured output), from the prompt's last row.
         fn firstMaskedFn(ptr: *anyopaque, s: *lanes.Stream, position: u64, mask: []const u32) anyerror!u64 {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             const l = try self.lane(s);
             if (l.filled != null or position != l.seq.fed) return error.PositionMismatch;
             return self.take(try self.tokenAt(&l.seq, s, position, mask));
         }
 
         fn queueFn(ptr: *anyopaque, s: *lanes.Stream, feed: be.Feed, position: u64) anyerror!u64 {
-            _ = ptr;
-            _ = s;
-            _ = feed;
-            _ = position;
-            return error.NotPipelined;
+            const self = of(ptr);
+            if (!v26_pipe.m1PipeEnabled()) return error.NotPipelined;
+            const l = try self.lane(s);
+            if (l.filled != null or position != l.seq.fed + 1) return error.PositionMismatch;
+            if (v26_pipe.shouldSkipFinalQueue(s.prompt_len, s.emitted().len, s.budgetLeft(), position, l.seq.fed, l.seq.cap)) {
+                return self.take(0);
+            }
+            if (l.deferred_snaps_n > 0) {
+                try self.drainPipeIfNeeded();
+                if (s.isCancelled()) snaps.dropDeferred(self, l) else try snaps.flushDeferred(self, s, l);
+            }
+            const plain_round = @import("cuda_plain_round.zig");
+            if (plain_round.canPipelineM1(self, s, &l.seq)) {
+                const stream_key = @intFromPtr(s);
+                if (feed == .handle and self.pipe.canChainFrom(feed.handle, stream_key, l.seq.gen)) {
+                    const out_h = self.reserveHandle();
+                    try plain_round.launchPipelinedM1(self, Tri, s, &l.seq, true, 0, out_h);
+                    self.pipe.markFedNext(feed.handle);
+                    return out_h;
+                }
+                const feed_tok = try self.resolveFeed(feed);
+                try self.drainPipeIfNeeded();
+                const out_h = self.reserveHandle();
+                try plain_round.launchPipelinedM1(self, Tri, s, &l.seq, false, feed_tok, out_h);
+                return out_h;
+            }
+            // Exact synchronous fallback for sampled, media, pocket, multi-rank, or legacy fatbin streams.
+            const feed_tok = try self.resolveFeed(feed);
+            try self.drainPipeIfNeeded();
+            var seqs_arr = [_]*prompt.Seq{&l.seq};
+            var ids_arr = [_]u32{feed_tok};
+            var at_win_arr = [_]usize{0};
+            const pos_arr = [_]u64{position};
+            const win_arr = [_]be.Window{.{
+                .stream = s,
+                .pending = feed_tok,
+                .tokens = &.{},
+                .positions = &pos_arr,
+                .held = 0,
+                .parents = null,
+            }};
+            var sampled_buf: [1]u32 = .{0};
+            var out_arr = [_]be.Verified{.{ .sampled = &sampled_buf, .drafts = &.{} }};
+            try plain_round.run(self, Tri, &win_arr, &out_arr, &seqs_arr, &ids_arr, &at_win_arr);
+            return self.take(sampled_buf[0]);
         }
 
         fn readFn(ptr: *anyopaque, handle: u64) anyerror!u32 {
             const self = of(ptr);
             if (handle >= self.next or self.next - handle > ring) return error.NoSuchToken;
+            if (try self.pipe.readAsync(handle)) |res| {
+                self.drawn[handle % ring] = res.token;
+                if (res.fed_next and res.stream_key != 0) {
+                    const st_ptr: *lanes.Stream = @ptrFromInt(res.stream_key);
+                    if (self.lanes.getPtr(st_ptr)) |lp| {
+                        if (lp.seq.gen == res.seq_gen) {
+                            @import("cuda_ple.zig").Ngram.advanceHistory(lp.seq.history[0..], &.{res.token});
+                        }
+                    }
+                }
+                return res.token;
+            }
             return self.drawn[handle % ring];
         }
 
@@ -2317,6 +2395,7 @@ pub fn Namespace(comptime Tri: type) type {
         /// A drafting stream's window in one batched pass; streams without drafts share rounds, each row its own bits.
         fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             if (windows.len == 1 and lanes.windows.soloTreeWindowEligible(windows.len, windows[0], lanes.windows.v24TreeM16Enabled())) {
                 try verifyTreeSolo(self, windows[0], &out[0]);
                 return;
@@ -2370,6 +2449,7 @@ pub fn Namespace(comptime Tri: type) type {
         /// Each window keeps its first rows (a chain's prefix) or a V24-W3 solo tree's accepted root-to-leaf path.
         fn keepFn(ptr: *anyopaque, windows: []const be.Window, paths: []const []const u32) anyerror!void {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             if (windows.len == 1 and paths.len == 1) {
                 const l = try self.lane(windows[0].stream);
                 if (l.tree_open) {
@@ -2404,6 +2484,7 @@ pub fn Namespace(comptime Tri: type) type {
         /// The head absorbs the kept rows and chains the next window's drafts (Python decode.draft).
         fn draftFn(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
             const self = of(ptr);
+            try self.drainPipeIfNeeded();
             if (self.head == null) return error.NoDraftHead;
             defer lanes_draft.depthLog(self, requests);
             const rule = lanes_draft.rule(self, requests.len);
@@ -2461,6 +2542,7 @@ pub fn Namespace(comptime Tri: type) type {
             const self = of(ptr);
             const l = self.lanes.getPtr(s) orelse return;
             if (l.deferred_snaps_n == 0) return;
+            try self.drainPipeIfNeeded();
             if (s.isCancelled() or l.filled != null) {
                 snaps.dropDeferred(self, l);
                 return;
@@ -2470,7 +2552,9 @@ pub fn Namespace(comptime Tri: type) type {
 
         fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
             const self = of(ptr);
+            self.pipe.drain() catch {};
             if (self.lanes.getPtr(s)) |lp| {
+                self.pipe.invalidateSeq(@intFromPtr(s), lp.seq.gen);
                 if (lp.deferred_snaps_n > 0 and !s.isCancelled() and lp.filled == null) {
                     snaps.flushDeferred(self, s, lp) catch {};
                 }
@@ -2494,6 +2578,58 @@ pub fn Namespace(comptime Tri: type) type {
             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
             _ = @import("cuda_plain_round.zig");
+            _ = @import("cuda_v26_m1_pipe.zig");
+        }
+
+        test "window graph: V26-P2 facts().gpu_tokens is strictly default OFF and gated on non-drafting single-GPU Head2" {
+            const t = std.testing;
+            const env = @import("sys").env;
+            var eng: prompt.Engine = undefined;
+            var h2_dummy: @import("cuda_head2.zig").Head2 = undefined;
+            eng.head2 = &h2_dummy;
+            var self: Cuda = undefined;
+            self.engine = &eng;
+            self.head = null;
+            self.ranks = null;
+            self.depth = 0;
+            self.depth_greedy = 0;
+
+            const saved: ?[:0]u8 = if (std.c.getenv(v26_pipe.m1_pipe_env)) |ptr| blk: {
+                const sp = std.mem.span(ptr);
+                const buf = try t.allocator.allocSentinel(u8, sp.len, 0);
+                @memcpy(buf, sp);
+                break :blk buf;
+            } else null;
+            defer {
+                if (saved) |sv| {
+                    _ = env.setenv(v26_pipe.m1_pipe_env, sv.ptr, 1);
+                    t.allocator.free(sv);
+                } else {
+                    _ = env.unsetenv(v26_pipe.m1_pipe_env);
+                }
+            }
+
+            _ = env.unsetenv(v26_pipe.m1_pipe_env);
+            try t.expect(!self.facts().gpu_tokens);
+
+            try t.expectEqual(@as(c_int, 0), env.setenv(v26_pipe.m1_pipe_env, "1", 1));
+            try t.expect(self.facts().gpu_tokens);
+
+            // Missing Head2 -> false
+            eng.head2 = null;
+            try t.expect(!self.facts().gpu_tokens);
+            eng.head2 = &h2_dummy;
+
+            // Drafting enabled -> false
+            var head_dummy: mtp.Head = undefined;
+            self.head = &head_dummy;
+            try t.expect(!self.facts().gpu_tokens);
+            self.head = null;
+
+            // Multi-rank TP -> false
+            var ranks_dummy: ranks.Session = undefined;
+            self.ranks = &ranks_dummy;
+            try t.expect(!self.facts().gpu_tokens);
         }
 
         test "V15-C1 prefill_many vtable gating preserves default OFF and static lifetime when ON" {

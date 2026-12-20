@@ -396,6 +396,7 @@ pub const Ple4Gpu = struct {
     gather_tokens: cuda.Function,
     gather_rows: cuda.Function,
     gather_lanes: cuda.Function,
+    pipe_step: ?cuda.Function = null,
     codes: cuda.DeviceBuffer,
     row_scales: ?cuda.DeviceBuffer = null,
     lut16: cuda.DeviceBuffer,
@@ -427,6 +428,7 @@ pub const Ple4Gpu = struct {
         const gather_tokens = try mod.function("tf_thor_ple4_gather_tokens");
         const gather_rows = try mod.function("tf_thor_ple4_gather_rows");
         const gather_lanes = try mod.function("tf_thor_ple4_gather_lanes");
+        const pipe_step: ?cuda.Function = mod.function("tf_thor_ple4_pipe_step") catch null;
 
         var codes = try uploadChunked(d, store.codesSlice());
         errdefer codes.free();
@@ -452,6 +454,7 @@ pub const Ple4Gpu = struct {
             .gather_tokens = gather_tokens,
             .gather_rows = gather_rows,
             .gather_lanes = gather_lanes,
+            .pipe_step = pipe_step,
             .codes = codes,
             .row_scales = row_scales,
             .lut16 = lut16,
@@ -558,6 +561,27 @@ pub const Ple4Gpu = struct {
         a.add(d_ple_xs);
         a.add(@as(i32, @intCast(m)));
         try cuda.launch.launch(self.gather_lanes, .{ .grid = .{ .x = @intCast(m), .y = 16, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    pub fn pipeStep(
+        self: *const Ple4Gpu,
+        stream: cuda.Stream,
+        cand_f32: u64,
+        d_ids: u64,
+        d_pos: u64,
+        d_prev_toks: u64,
+        next_pos: i32,
+        vocab_limit: i32,
+    ) !void {
+        const f = self.pipe_step orelse return error.Invalid;
+        var a: cuda.Args = .{};
+        a.add(cand_f32);
+        a.add(d_ids);
+        a.add(d_pos);
+        a.add(d_prev_toks);
+        a.add(next_pos);
+        a.add(vocab_limit);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32 } }, stream, &a);
     }
 };
 
@@ -686,6 +710,7 @@ pub const Ple4Exl3Gpu = struct {
     gather_tokens: cuda.Function,
     gather_rows: cuda.Function,
     gather_lanes: cuda.Function,
+    pipe_step: ?cuda.Function = null,
     trellis: cuda.DeviceBuffer, // [total_rows, 33] u16 (~9.84 GiB contiguous)
     head_bias: cuda.DeviceBuffer, // [16, 128] u16 (FP16)
     mult: cuda.DeviceBuffer,
@@ -703,6 +728,7 @@ pub const Ple4Exl3Gpu = struct {
         const gather_tokens = try mod.function("tf_thor_ple4_exl3_gather_tokens");
         const gather_rows = try mod.function("tf_thor_ple4_exl3_gather_rows");
         const gather_lanes = try mod.function("tf_thor_ple4_exl3_gather_lanes");
+        const pipe_step: ?cuda.Function = mod.function("tf_thor_ple4_pipe_step") catch null;
 
         const total_bytes = try std.math.mul(usize, @intCast(store.total_rows), exl3_row_bytes);
         var trellis = try cuda.DeviceBuffer.alloc(d, total_bytes);
@@ -739,6 +765,7 @@ pub const Ple4Exl3Gpu = struct {
             .gather_tokens = gather_tokens,
             .gather_rows = gather_rows,
             .gather_lanes = gather_lanes,
+            .pipe_step = pipe_step,
             .trellis = trellis,
             .head_bias = head_bias,
             .mult = mult,
@@ -830,6 +857,27 @@ pub const Ple4Exl3Gpu = struct {
         a.add(d_ple_xs);
         a.add(@as(i32, @intCast(m)));
         try cuda.launch.launch(self.gather_lanes, .{ .grid = .{ .x = @intCast(m), .y = 16, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    pub fn pipeStep(
+        self: *const Ple4Exl3Gpu,
+        stream: cuda.Stream,
+        cand_f32: u64,
+        d_ids: u64,
+        d_pos: u64,
+        d_prev_toks: u64,
+        next_pos: i32,
+        vocab_limit: i32,
+    ) !void {
+        const f = self.pipe_step orelse return error.Invalid;
+        var a: cuda.Args = .{};
+        a.add(cand_f32);
+        a.add(d_ids);
+        a.add(d_pos);
+        a.add(d_prev_toks);
+        a.add(next_pos);
+        a.add(vocab_limit);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 32 } }, stream, &a);
     }
 };
 
@@ -1198,6 +1246,33 @@ pub const Ngram = struct {
         if (g.ple4_exl3) |p| {
             const gpu = p.gpu orelse return error.Invalid;
             return gpu.gatherLanes(stream, d_tok_ids, d_lane_of_row, d_row_in_lane, d_lane_prev, d_ple_emb, d_ple_xs, m);
+        }
+        return error.Invalid;
+    }
+
+    pub fn hasPipeStep(g: *const Ngram) bool {
+        if (g.ple4) |p| if (p.gpu) |gpu| if (gpu.pipe_step != null) return true;
+        if (g.ple4_exl3) |p| if (p.gpu) |gpu| if (gpu.pipe_step != null) return true;
+        return false;
+    }
+
+    pub fn pipeStep(
+        g: *const Ngram,
+        stream: cuda.Stream,
+        cand_f32: u64,
+        d_ids: u64,
+        d_pos: u64,
+        d_prev_toks: u64,
+        next_pos: i32,
+        vocab_limit: i32,
+    ) !void {
+        if (g.ple4) |p| {
+            const gpu = p.gpu orelse return error.Invalid;
+            return gpu.pipeStep(stream, cand_f32, d_ids, d_pos, d_prev_toks, next_pos, vocab_limit);
+        }
+        if (g.ple4_exl3) |p| {
+            const gpu = p.gpu orelse return error.Invalid;
+            return gpu.pipeStep(stream, cand_f32, d_ids, d_pos, d_prev_toks, next_pos, vocab_limit);
         }
         return error.Invalid;
     }

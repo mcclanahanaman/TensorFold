@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const parts = @import("cuda_batch_state.zig");
 const wt = @import("cuda_prompt_wt.zig");
+const v26_pipe = @import("cuda_v26_m1_pipe.zig");
 
 // A key holds every host value its kernels take; uploads stay outside the graph (stageWindow); caches clear on realloc.
 
@@ -107,6 +108,7 @@ pub fn v24SoloGraphM32SplitEnabled() bool {
 
 pub fn sharedCaptureAfterV24(rows: u32, lanes: u32, v16_drain_on: bool, v24_solo_m32: bool) u8 {
     if (v24_solo_m32 and lanes == 1 and rows >= 1 and rows <= v24_solo_graph_max_m) return 0;
+    if (lanes == 1 and rows == 1 and v26_pipe.m1GraphFixEnabled()) return 1;
     return sharedCaptureAfter(rows, lanes, v16_drain_on);
 }
 
@@ -611,6 +613,10 @@ pub fn Cache(comptime K: type) type {
             c.seen.clearAndFree(gpa);
         }
 
+        fn hasCustomSplit(comptime PassT: type) bool {
+            return @hasDecl(PassT, "wantsSplit") and @hasDecl(PassT, "prePass") and @hasDecl(PassT, "postPass");
+        }
+
         fn canSplitPassType(comptime PassT: type) bool {
             if (!(@hasField(PassT, "p") and @hasField(PassT, "ids") and @hasField(PassT, "pos0"))) return false;
             const PtrInfo = @typeInfo(@FieldType(PassT, "p"));
@@ -642,8 +648,14 @@ pub fn Cache(comptime K: type) type {
                 (key.lanes == 1 and key.rows >= 1 and key.rows <= v24_solo_graph_max_m)
             else
                 false);
-            const can_split_t = comptime canSplitPassType(@TypeOf(pass));
-            const want_split = if (can_split_t) ((v24_mode == 1) and is_solo_m32 and pass.p.m.layers.len > wt.ple_layer) else false;
+            const custom_split_t = comptime hasCustomSplit(@TypeOf(pass));
+            const can_split_t = comptime (!custom_split_t and canSplitPassType(@TypeOf(pass)));
+            const want_split = if (custom_split_t)
+                pass.wantsSplit()
+            else if (can_split_t)
+                ((v24_mode == 1) and is_solo_m32 and pass.p.m.layers.len > wt.ple_layer)
+            else
+                false;
             const slot = slotOf(key);
             if (c.map.getPtr(slot)) |h| {
                 if (std.meta.eql(h.key, key)) {
@@ -652,7 +664,24 @@ pub fn Cache(comptime K: type) type {
                 }
                 // the same pass at another length, sequence or lane: recorded again, the held graph updated in place
                 var did_split_refresh = false;
-                if (comptime can_split_t) {
+                if (comptime custom_split_t) {
+                    if (want_split) {
+                        const pre_pass = pass.prePass();
+                        const post_pass = pass.postPass();
+                        if (h.post_exec) |*pe| {
+                            refresh(stream, pre_pass, &h.exec) catch |err| return c.fail(err, pass);
+                            refresh(stream, post_pass, pe) catch |err| return c.fail(err, pass);
+                        } else {
+                            var new_pre = capture(stream, pre_pass) catch |err| return c.fail(err, pass);
+                            errdefer new_pre.deinit();
+                            const new_post = capture(stream, post_pass) catch |err| return c.fail(err, pass);
+                            h.exec.deinit();
+                            h.exec = new_pre;
+                            h.post_exec = new_post;
+                        }
+                        did_split_refresh = true;
+                    }
+                } else if (comptime can_split_t) {
                     if (want_split) {
                         const P = @typeInfo(@FieldType(@TypeOf(pass), "p")).pointer.child;
                         const pre_pass: SplitChunk(P, true) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0 };
@@ -707,7 +736,22 @@ pub fn Cache(comptime K: type) type {
                     return pass.run();
                 }
             }
-            if (comptime can_split_t) {
+            if (comptime custom_split_t) {
+                if (want_split) {
+                    const pre_pass = pass.prePass();
+                    const post_pass = pass.postPass();
+                    var pre_exec = capture(stream, pre_pass) catch |err| return c.fail(err, pass);
+                    errdefer pre_exec.deinit();
+                    var post_exec = capture(stream, post_pass) catch |err| return c.fail(err, pass);
+                    errdefer post_exec.deinit();
+                    try c.map.put(gpa, slot, .{ .key = key, .exec = pre_exec, .post_exec = post_exec });
+                    c.captures += 1;
+                    if (c.captures % 64 == 1) std.log.info("{s} graphs (split): {d} calls, {d} captured, {d} updated, {d} replayed, {d} held", .{ @typeName(K), c.calls, c.captures, c.updates, c.replays, c.map.count() });
+                    try pre_exec.launchOn(stream);
+                    try post_exec.launchOn(stream);
+                    return;
+                }
+            } else if (comptime can_split_t) {
                 if (want_split) {
                     const P = @typeInfo(@FieldType(@TypeOf(pass), "p")).pointer.child;
                     const pre_pass: SplitChunk(P, true) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0 };
@@ -744,6 +788,7 @@ pub fn Cache(comptime K: type) type {
 /// The engine's graph caches, one per kind of pass.
 pub const Graphs = struct {
     window: Cache(Key) = .{},
+    plain_solo: Cache(Key) = .{},
     window_pre: Cache(Key) = .{},
     window_post: Cache(Key) = .{},
     head: Cache(HeadKey) = .{},
@@ -773,6 +818,7 @@ pub const Graphs = struct {
 
     pub fn clear(g: *Graphs, gpa: std.mem.Allocator) void {
         g.window.clear(gpa);
+        g.plain_solo.clear(gpa);
         g.window_pre.clear(gpa);
         g.window_post.clear(gpa);
         g.head.clear(gpa);
@@ -1758,8 +1804,171 @@ test "V24-W2 TF_THOR_V24_SOLO_GRAPH_M32: default-OFF invariance, M=1..32 zero-ea
     try t.expectEqual(inst_total, Fake.destroyed);
 }
 
+test "window graph: V26-P1 plain_solo custom split capture/replay/update + sharedCaptureAfterV24 lanes==1 fix" {
+    const t = std.testing;
+    const a = t.allocator;
+    const abi = cuda.abi;
+    const env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+
+    const Fake = struct {
+        var pre_runs: usize = 0;
+        var post_runs: usize = 0;
+        var full_runs: usize = 0;
+        var launches: usize = 0;
+        var instantiates: usize = 0;
+        var destroyed: usize = 0;
+        var capturing: bool = false;
+        fn reset() void {
+            pre_runs = 0;
+            post_runs = 0;
+            full_runs = 0;
+            launches = 0;
+            instantiates = 0;
+            destroyed = 0;
+            capturing = false;
+        }
+        fn begin(_: abi.Stream, _: abi.CaptureMode) callconv(.c) abi.Result {
+            capturing = true;
+            return 0;
+        }
+        fn end(_: abi.Stream, out: *abi.Graph) callconv(.c) abi.Result {
+            capturing = false;
+            out.* = @ptrFromInt(0x7000);
+            return 0;
+        }
+        fn status(_: abi.Stream, st: *abi.CaptureStatus) callconv(.c) abi.Result {
+            st.* = if (capturing) .active else .none;
+            return 0;
+        }
+        fn instantiate(out: *abi.GraphExec, _: abi.Graph, _: u64) callconv(.c) abi.Result {
+            instantiates += 1;
+            out.* = @ptrFromInt(0x8000 + instantiates);
+            return 0;
+        }
+        fn upload(_: abi.GraphExec, _: abi.Stream) callconv(.c) abi.Result {
+            return 0;
+        }
+        fn launch(_: abi.GraphExec, _: abi.Stream) callconv(.c) abi.Result {
+            launches += 1;
+            return 0;
+        }
+        fn update(_: abi.GraphExec, _: abi.Graph, info: *abi.ExecUpdateResultInfo) callconv(.c) abi.Result {
+            info.result = .success;
+            return 0;
+        }
+        fn destroyGraph(_: abi.Graph) callconv(.c) abi.Result {
+            return 0;
+        }
+        fn destroyExec(_: abi.GraphExec) callconv(.c) abi.Result {
+            destroyed += 1;
+            return 0;
+        }
+    };
+
+    const CustomSplitPass = struct {
+        split_on: bool,
+        pub fn run(_: @This()) !void {
+            Fake.full_runs += 1;
+        }
+        pub fn wantsSplit(r: @This()) bool {
+            return r.split_on;
+        }
+        pub fn prePass(_: @This()) struct {
+            pub fn run(_: @This()) !void {
+                Fake.pre_runs += 1;
+            }
+        } {
+            return .{};
+        }
+        pub fn postPass(_: @This()) struct {
+            pub fn run(_: @This()) !void {
+                Fake.post_runs += 1;
+            }
+        } {
+            return .{};
+        }
+    };
+
+    // Verify sharedCaptureAfterV24 default OFF returns 8 (v16 transient), M1_GRAPH_FIX=1 returns 1 (never 0!)
+    const saved: ?[:0]u8 = if (std.c.getenv(v26_pipe.m1_graph_fix_env)) |ptr| blk: {
+        const sp = std.mem.span(ptr);
+        const buf = try a.allocSentinel(u8, sp.len, 0);
+        @memcpy(buf, sp);
+        break :blk buf;
+    } else null;
+    defer {
+        if (saved) |sv| {
+            _ = env.setenv(v26_pipe.m1_graph_fix_env, sv.ptr, 1);
+            a.free(sv);
+        } else {
+            _ = env.unsetenv(v26_pipe.m1_graph_fix_env);
+        }
+    }
+    _ = env.unsetenv(v26_pipe.m1_graph_fix_env);
+    try t.expectEqual(@as(u8, v16_transient_capture_after), sharedCaptureAfterV24(1, 1, true, false));
+    try t.expectEqual(@as(c_int, 0), env.setenv(v26_pipe.m1_graph_fix_env, "1", 1));
+    try t.expectEqual(@as(u8, 1), sharedCaptureAfterV24(1, 1, true, false));
+    try t.expectEqual(@as(u8, v16_transient_capture_after), sharedCaptureAfterV24(3, 3, true, false));
+
+    Fake.reset();
+    var d: cuda.Driver = undefined;
+    d.api.cuStreamBeginCapture_v2 = Fake.begin;
+    d.api.cuStreamEndCapture = Fake.end;
+    d.api.cuStreamIsCapturing = Fake.status;
+    d.api.cuGraphInstantiateWithFlags = Fake.instantiate;
+    d.api.cuGraphUpload = Fake.upload;
+    d.api.cuGraphLaunch = Fake.launch;
+    d.api.cuGraphExecUpdate_v2 = Fake.update;
+    d.api.cuGraphDestroy = Fake.destroyGraph;
+    d.api.cuGraphExecDestroy = Fake.destroyExec;
+    const prev_cs = cuda.copy_source.current();
+    cuda.copy_source.setCurrent(@ptrFromInt(0x3256));
+    defer cuda.copy_source.setCurrent(prev_cs);
+    const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(1) };
+
+    var g: Graphs = .{};
+    defer g.clear(a);
+
+    const k1: Key = .{ .rows = 1, .shape = 42, .moving = 1 };
+    // Hit 0 with capture_after=1: eager (safe for lazy GPU allocs!)
+    try g.plain_solo.runCaptureAfter(a, stream, k1, CustomSplitPass{ .split_on = true }, 1);
+    try t.expectEqual(@as(usize, 1), Fake.full_runs);
+    try t.expectEqual(@as(u64, 0), g.plain_solo.captures);
+    // Hit 1: captures pre + post split graphs and launches both
+    try g.plain_solo.runCaptureAfter(a, stream, k1, CustomSplitPass{ .split_on = true }, 1);
+    try t.expectEqual(@as(u64, 1), g.plain_solo.captures);
+    try t.expectEqual(@as(usize, 1), Fake.pre_runs);
+    try t.expectEqual(@as(usize, 1), Fake.post_runs);
+    try t.expectEqual(@as(usize, 2), Fake.instantiates);
+    try t.expectEqual(@as(usize, 2), Fake.launches);
+    // Hit 2: replays both pre + post without re-recording
+    try g.plain_solo.runCaptureAfter(a, stream, k1, CustomSplitPass{ .split_on = true }, 1);
+    try t.expectEqual(@as(u64, 1), g.plain_solo.replays);
+    try t.expectEqual(@as(usize, 4), Fake.launches);
+    // Moving change: updates both pre + post in place
+    const k2: Key = .{ .rows = 1, .shape = 42, .moving = 2 };
+    try g.plain_solo.runCaptureAfter(a, stream, k2, CustomSplitPass{ .split_on = true }, 1);
+    try t.expectEqual(@as(u64, 1), g.plain_solo.updates);
+    try t.expectEqual(@as(usize, 2), Fake.pre_runs);
+    try t.expectEqual(@as(usize, 2), Fake.post_runs);
+    // Monolithic toggle (`split_on=false`): collapses cleanly into single exec
+    const k3: Key = .{ .rows = 1, .shape = 42, .moving = 3 };
+    try g.plain_solo.runCaptureAfter(a, stream, k3, CustomSplitPass{ .split_on = false }, 1);
+    try t.expectEqual(@as(u64, 2), g.plain_solo.updates);
+    try t.expectEqual(@as(usize, 2), Fake.full_runs);
+    try t.expectEqual(@as(usize, 7), Fake.launches);
+
+    const inst_total = Fake.instantiates;
+    g.clear(a);
+    try t.expectEqual(inst_total, Fake.destroyed);
+}
+
 test {
     _ = @import("cuda_window_graph_test.zig");
+    _ = @import("cuda_v26_m1_pipe.zig");
     _ = @import("cuda_prompt_windows.zig");
     _ = @import("cuda_batch_taps.zig");
     _ = @import("cuda_lanes_draft.zig");
