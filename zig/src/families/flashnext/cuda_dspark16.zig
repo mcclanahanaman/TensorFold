@@ -26,7 +26,7 @@ const Glue = @import("cuda_glue.zig").Glue;
 const Tri = @import("cuda_launch.zig").Tri;
 const seq_sizes = @import("cuda_seq_bytes.zig");
 const window_graph = @import("cuda_window_graph.zig");
-const v25_opt = @import("cuda_v25_tree_opt.zig");
+const v25_pool = @import("cuda_v25_pool_fix.zig");
 
 pub const Cost = lanes.config.Cost;
 
@@ -482,7 +482,7 @@ pub fn v19TreeM() u32 {
 }
 
 /// ALDRISE DSpark-24 4-Specialist Pool Domain Routing (credit: ALDRISE @robertjala, dspark_pool_classify.h).
-pub const PoolDomain = v25_opt.PoolDomain;
+pub const PoolDomain = v25_pool.PoolDomain;
 
 // Exact sorted Qwen4 token-ID keyword tables from ALDRISE `src/dspark_pool_classify.h` (Apache-2.0).
 const k_cpp_ids = [_]u32{
@@ -3175,18 +3175,8 @@ pub const DSpark16 = struct {
     // V24 opt-in Decode-Saturation levers (default OFF -> bit-exact V23-Final invariance)
     v24_fix_warm_sink: bool = false,
     v24_dspark24_all_graph: bool = false,
-    // V25 Track B opt-in JSON Spec-Decode levers (ALL strictly default OFF -> bit-exact V24 parity)
     v25_pool_fix: bool = false,
-    pool_slots: v25_opt.SlotMap = v25_opt.SlotMap.initLegacy(),
-    v25_json_graft: bool = false,
-    v25_tree_opt_stop: bool = false,
-    v25_tree_tau: f64 = 0.75,
-    v19_tree_m_explicit: bool = false,
-    v25_tree_max_m: u8 = 16,
-    v25_tree_min_ev: f64 = 0.40,
-    v25_json_value_tree: bool = false,
-    v25_opt_stop_lookahead: bool = false,
-    v25_json_moe_tau: f64 = 0.50,
+    pool_slots: v25_pool.SlotMap = v25_pool.SlotMap.initLegacy(),
     kv_prefix_cache: [max_kv_prefix_entries]?KvPrefixEntry = @splat(null),
     kv_prefix_seq: u64 = 0,
     stats: Stats = .{},
@@ -3255,128 +3245,6 @@ pub const DSpark16 = struct {
             .photon_sink_pins = if (self.v19_dspark24) self.cfg.photon_sink_pins else 0,
             .mk_vocab = self.mk_vocab,
         };
-    }
-
-    const JsonStructuralCtx = struct {
-        proposer: ?lanes.proposer.Proposer,
-        history: []const u32,
-        pending: u32,
-        position: u64,
-        fn query(ctx: @This(), tail_after_pending: []const u32, out_buf: *[16]u32) []const u32 {
-            return lanes.proposer.queryJsonStructural(ctx.proposer, ctx.history, ctx.pending, ctx.position, tail_after_pending, out_buf);
-        }
-    };
-
-    /// Strictly JSON-scoped solo tree trigger: when `TF_THOR_V25_JSON_VALUE_TREE=1` is enabled without
-    /// an explicit `TF_THOR_V19_TREE_M`, non-JSON streams (`prose`, `code_edit`, `code_fresh`, `math`)
-    /// stay 100% on the fast linear path (zero tree overhead, zero regression!).
-    fn wantSoloTreeForStream(self: *const DSpark16, it: lanes.drafter.Hold) bool {
-        if (self.v19_tree_m == 0) return false;
-        if (self.v25_json_value_tree and !self.v19_tree_m_explicit) {
-            lanes.proposer.syncJsonHistory(it.stream.proposer, it.tokens, true);
-            return lanes.proposer.isJsonActive(it.stream.proposer);
-        }
-        return true;
-    }
-
-    fn buildSoloTreeProposal(
-        self: *const DSpark16,
-        it: lanes.drafter.Hold,
-        ids_2d: []const [16]u32,
-        probs_2d: []const [16]f32,
-        depth: usize,
-    ) TreeProposal16 {
-        if (!self.v25_tree_opt_stop and !self.v25_json_value_tree) {
-            var graft_buf: [16]u32 = undefined;
-            const graft_slice: []const u32 = lanes.proposer.queryGraftBranch(it.stream.proposer, it.tokens, it.pending, &graft_buf);
-            return TreeProposal16.build(it.pending, ids_2d, probs_2d, depth, graft_slice);
-        }
-        lanes.proposer.syncJsonHistory(it.stream.proposer, it.tokens, true);
-        const in_json = lanes.proposer.isJsonActive(it.stream.proposer);
-        if (self.v25_json_value_tree and !self.v19_tree_m_explicit and !in_json) return .{};
-        var graft_buf: [16]u32 = undefined;
-        const root_graft: []const u32 = if (in_json)
-            lanes.proposer.queryJsonStructural(it.stream.proposer, it.tokens, it.pending, it.position, &.{}, &graft_buf)
-        else
-            lanes.proposer.queryGraftBranch(it.stream.proposer, it.tokens, it.pending, &graft_buf);
-        const tp = v25_opt.buildAdaptiveTree(
-            TreeProposal16,
-            it.pending,
-            ids_2d,
-            probs_2d,
-            depth,
-            root_graft,
-            .{
-                .opt_stop = self.v25_tree_opt_stop,
-                .json_value_tree = self.v25_json_value_tree,
-                .in_json_mode = in_json,
-                .max_m = @min(self.v25_tree_max_m, @as(u8, @intCast(@min(@as(u32, 16), @max(@as(u32, 2), self.v19_tree_m))))),
-                .min_ev = self.v25_tree_min_ev,
-                .tau = self.v25_tree_tau,
-                .t_m1_verify = lookupWindowMs(self.costs[0..self.n_costs], 1),
-                .draft_ms = self.draft_ms,
-            },
-            JsonStructuralCtx{ .proposer = it.stream.proposer, .history = it.tokens, .pending = it.pending, .position = it.position },
-            JsonStructuralCtx.query,
-        );
-        // Non-branching JSON rounds (deterministic keys or L_schema==0 hex) return empty so they stay on fast linear verify!
-        if (self.v25_json_value_tree and !self.v19_tree_m_explicit and !v25_opt.isTreeBranching(&tp)) return .{};
-        return tp;
-    }
-
-    fn applyV25LinearJsonGraft(self: *const DSpark16, it: lanes.drafter.Hold, st: *StreamState, depth: u32, req_depth: u32) u32 {
-        if (!self.v25_json_graft and !self.v25_opt_stop_lookahead) return depth;
-        lanes.proposer.syncJsonHistory(it.stream.proposer, it.tokens, true);
-        if (!self.v25_json_graft or !lanes.proposer.isJsonActive(it.stream.proposer)) return depth;
-        const res = v25_opt.graftLinearDraftChain(
-            st.held_toks[0..req_depth],
-            st.held_conf[0..req_depth],
-            depth,
-            req_depth,
-            JsonStructuralCtx{ .proposer = it.stream.proposer, .history = it.tokens, .pending = it.pending, .position = it.position },
-            JsonStructuralCtx.query,
-        );
-        return @intCast(@min(res.depth, @as(usize, req_depth)));
-    }
-
-    fn selectMoeHorizonFor(self: *const DSpark16, it: lanes.drafter.Hold, conf: []const f32, lim: u32, temp: f32, surv_out: []f64) u32 {
-        if (self.v25_opt_stop_lookahead) {
-            lanes.proposer.syncJsonHistory(it.stream.proposer, it.tokens, true);
-            if (lanes.proposer.isJsonActive(it.stream.proposer)) {
-                if (self.v25_json_moe_tau <= 0.0) {
-                    return selectConfidenceHorizon(
-                        conf,
-                        lim,
-                        self.costs[0..self.n_costs],
-                        self.draft_ms,
-                        temp,
-                        surv_out,
-                    );
-                }
-                return v25_opt.selectMoeOptStopLookahead(
-                    conf,
-                    lim,
-                    lookupWindowMs(self.costs[0..self.n_costs], 1),
-                    self.draft_ms,
-                    temp,
-                    self.v24_moe_opt_stop,
-                    self.v24_moe_stop_tau,
-                    true,
-                    self.v25_json_moe_tau,
-                    surv_out,
-                );
-            }
-        }
-        return selectMoeOptStopHorizon(
-            conf,
-            lim,
-            self.costs[0..self.n_costs],
-            self.draft_ms,
-            temp,
-            self.v24_moe_opt_stop,
-            self.v24_moe_stop_tau,
-            surv_out,
-        );
     }
 
     pub fn lastTreeProposal(p: *anyopaque, s: *lanes.Stream) ?TreeProposal16 {
@@ -4589,7 +4457,7 @@ pub const DSpark16 = struct {
         // Read back drafted tokens and calibrated confidences in one sync (plus optional --tree-m 16 top-k)
         const out_toks_pin = self.scratch.host_pin.slice(u32)[64..][0..depth];
         const out_conf_pin = self.scratch.host_pin.slice(f32)[96..][0..depth];
-        const want_tree = self.wantSoloTreeForStream(it) and self.v19_shortlist_k > 0 and self.k.w20_shortlist_k != null;
+        const want_tree = self.v19_tree_m > 0 and self.v19_shortlist_k > 0 and self.k.w20_shortlist_k != null;
         const tree_ids_pin = self.scratch.host_pin.slice(u32)[128..][0 .. depth * 16];
         const tree_probs_pin = self.scratch.host_pin.slice(f32)[128 + max_block * 16 ..][0 .. depth * 16];
         try self.scratch.d_draft_toks.downloadAsync(0, std.mem.sliceAsBytes(out_toks_pin), self.stream.handle);
@@ -4606,7 +4474,10 @@ pub const DSpark16 = struct {
                 @memcpy(&ids_2d[si], tree_ids_pin[si * 16 ..][0..16]);
                 @memcpy(&probs_2d[si], tree_probs_pin[si * 16 ..][0..16]);
             }
-            st.held_tree = self.buildSoloTreeProposal(it, ids_2d[0..depth], probs_2d[0..depth], depth);
+            // Pull optional short-match graft (min_match=3) from the stream's Slot-SAM / Dual-SAM proposer if available
+            var graft_buf: [16]u32 = undefined;
+            const graft_slice: []const u32 = lanes.proposer.queryGraftBranch(it.stream.proposer, it.tokens, it.pending, &graft_buf);
+            st.held_tree = TreeProposal16.build(it.pending, ids_2d[0..depth], probs_2d[0..depth], depth, graft_slice);
         } else {
             st.held_tree = .{};
         }
@@ -4618,12 +4489,20 @@ pub const DSpark16 = struct {
             st.held_conf[j] = 0.0;
             st.held_probs[j] = 0.0;
         }
-        const eff_d: u32 = if (st.held_tree.nodes <= 1) self.applyV25LinearJsonGraft(it, st, depth, req_depth) else depth;
         st.held_depth = req_depth;
 
         // Compute calibrated survival probabilities (or V19.1 hard-cut exact verify width M) for lanes.allocateDrafts.
         const chosen_m: u32 = if (self.v24_moe_opt_stop != 0)
-            self.selectMoeHorizonFor(it, st.held_conf[0..eff_d], eff_d, temp, st.held_probs[0..eff_d])
+            selectMoeOptStopHorizon(
+                st.held_conf[0..depth],
+                depth,
+                self.costs[0..self.n_costs],
+                self.draft_ms,
+                temp,
+                self.v24_moe_opt_stop,
+                self.v24_moe_stop_tau,
+                st.held_probs[0..depth],
+            )
         else if (self.v191_conf_hard_m != 0)
             selectHardCutHorizon(
                 st.held_conf[0..depth],
@@ -5536,9 +5415,8 @@ pub const DSpark16 = struct {
         const spec_idx: u8 = if (b_cnt == 1) states[0].specialist_idx else 0;
         const w_solo = self.weightsFor(spec_idx);
         const use_sink: bool = b_cnt == 1 and w_solo.photon_sink_pins > 0 and bk.attn_splitk_ring_batch_sink != null and (!self.v191_fix_sink or states[0].sink_pins_valid);
-        const stream_wants_tree = b_cnt == 1 and self.wantSoloTreeForStream(items[0]);
-        const solo_shortlist = canUseSoloShortlistGraph(self.v20_solo_shortlist_graph or stream_wants_tree, b_cnt, if (b_cnt == 1) temps[0] else 1.0, self.v19_shortlist_k, has_sl_kernels);
-        const want_solo_tree = solo_shortlist and stream_wants_tree;
+        const solo_shortlist = canUseSoloShortlistGraph(self.v20_solo_shortlist_graph or self.v19_tree_m > 0, b_cnt, if (b_cnt == 1) temps[0] else 1.0, self.v19_shortlist_k, has_sl_kernels);
+        const want_solo_tree = solo_shortlist and self.v19_tree_m > 0;
         const t_tiles = (bs_stride + 7) / 8;
         const n_splits = chooseBatchAttnSplits(self.v18_dyn_splits, b_cnt, self.cfg.num_kv_heads, t_tiles, max_eff_swa);
         try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, spec_idx, use_sink);
@@ -5564,7 +5442,9 @@ pub const DSpark16 = struct {
                     @memcpy(&ids_2d[si], tree_ids_pin[si * 16 ..][0..16]);
                     @memcpy(&probs_2d[si], tree_probs_pin[si * 16 ..][0..16]);
                 }
-                states[0].held_tree = self.buildSoloTreeProposal(items[0], ids_2d[0..max_d], probs_2d[0..max_d], @intCast(max_d));
+                var graft_buf: [16]u32 = undefined;
+                const graft_slice: []const u32 = lanes.proposer.queryGraftBranch(items[0].stream.proposer, items[0].tokens, items[0].pending, &graft_buf);
+                states[0].held_tree = TreeProposal16.build(items[0].pending, ids_2d[0..max_d], probs_2d[0..max_d], @intCast(max_d), graft_slice);
             } else {
                 states[0].held_tree = .{};
             }
@@ -5590,10 +5470,6 @@ pub const DSpark16 = struct {
                 st.held_conf[j] = 0.0;
                 st.held_probs[j] = 0.0;
             }
-            const eff_d_b: u32 = if (b_cnt == 1 and st.held_tree.nodes <= 1 and !uniform)
-                self.applyV25LinearJsonGraft(items[bi], st, d_b, req_d_b)
-            else
-                d_b;
             st.held_depth = req_d_b;
             if (uniform) {
                 // V14-W15B: uniform depth across wide batched DSpark16 lanes (bypass variable conf_m early-stop
@@ -5602,7 +5478,16 @@ pub const DSpark16 = struct {
                 st.chosen_m = d_b + 1;
             } else {
                 const chosen_m: u32 = if (self.v24_moe_opt_stop != 0)
-                    self.selectMoeHorizonFor(items[bi], st.held_conf[0..eff_d_b], eff_d_b, temps[bi], st.held_probs[0..eff_d_b])
+                    selectMoeOptStopHorizon(
+                        st.held_conf[0..d_b],
+                        d_b,
+                        self.costs[0..self.n_costs],
+                        self.draft_ms,
+                        temps[bi],
+                        self.v24_moe_opt_stop,
+                        self.v24_moe_stop_tau,
+                        st.held_probs[0..d_b],
+                    )
                 else if (self.v191_conf_hard_m != 0)
                     selectHardCutHorizon(
                         st.held_conf[0..d_b],
@@ -5812,7 +5697,7 @@ pub const DSpark16 = struct {
                         self.v191_prose_mtp,
                         self.v191_prose_mtp_warm_guard,
                         kv_warm,
-                        @intFromEnum(self.pool_slots.domainOfSlot(st.specialist_idx)),
+                        st.specialist_idx,
                         st.solo_dspark_rounds,
                         self.v191_prose_mtp_min_rounds,
                         st.solo_dspark_kept_sum,
@@ -5923,7 +5808,7 @@ pub const DSpark16 = struct {
             .prefill_warm_last_row = true,
             .shared_depth_ladder = ladder,
             .uniform_shared_min_b = if (s.mode == .batched_dspark) s.adaptive_depth.effectiveUniformMinB(@intCast(s.uniform_min_b)) else 0,
-            .tree_nodes = if (s.v19_tree_m > 1 and s.v19_tree_m_explicit and lanes.windows.v24TreeM16Enabled()) @min(@as(u32, s.v19_tree_m) - 1, 15) else 0,
+            .tree_nodes = if (s.v19_tree_m > 1 and lanes.windows.v24TreeM16Enabled()) @min(@as(u32, s.v19_tree_m) - 1, 15) else 0,
         };
     }
 
@@ -5941,7 +5826,7 @@ pub const DSpark16 = struct {
             fd
         else if (self.v19_dspark24)
             (if (self.v25_pool_fix)
-                v25_opt.classifyPromptIdsV25(s.prompt(), &k_cpp_ids, &k_py_ids, &k_web_ids, &k_prose_ids)
+                v25_pool.classifyPromptIdsV25(s.prompt(), &k_cpp_ids, &k_py_ids, &k_web_ids, &k_prose_ids)
             else
                 classifyPromptIds(s.prompt()))
         else
@@ -6154,7 +6039,7 @@ pub const DSpark16 = struct {
         const st = self.streams.getPtr(s) orelse return false;
         if (lanes.windows.v24TreeM16Enabled() and st.held_tree.nodes > 1 and st.held_tree.validate()) {
             const tn = @min(out.len, @as(usize, st.held_tree.nodes - 1));
-            for (0..tn) |i| out[i] = if (self.v25_tree_opt_stop or self.v25_json_value_tree) 1.0 else @as(f64, st.held_tree.probs[1 + i]);
+            for (0..tn) |i| out[i] = @as(f64, st.held_tree.probs[1 + i]);
             for (tn..out.len) |i| out[i] = 0.0;
             return true;
         }
@@ -6792,22 +6677,7 @@ pub fn open(
     const v191_prose_mtp_warm_guard = parseBoolEnv(if (std.c.getenv(v191_prose_mtp_warm_guard_env)) |v| std.mem.span(v) else null);
     const v24_fix_warm_sink = v24FixWarmSinkEnabled();
     const v24_dspark24_all_graph = v24Dspark24AllGraphEnabled();
-    const v25_pool_fix = v25_opt.poolFixEnabled();
-    const v25_json_graft = lanes.proposer.json_sam.graftEnabled();
-    const v25_tree_opt_stop = v25_opt.treeOptStopEnabled();
-    const v25_tree_tau = v25_opt.treeTau();
-    const v25_tree_max_m = v25_opt.treeMaxM();
-    const v25_tree_min_ev = v25_opt.treeMinEv();
-    const v25_json_value_tree = v25_opt.jsonValueTreeEnabled();
-    const v25_opt_stop_lookahead = v25_opt.optStopLookaheadEnabled();
-    const v25_json_moe_tau = v25_opt.jsonMoeTau();
-    const raw_tree_m_set = std.c.getenv(v19_tree_m_env) != null;
-    const resolved_tree_m: u32 = if (raw_tree_m_set)
-        v19TreeM()
-    else if (v25_tree_opt_stop or v25_json_value_tree)
-        @as(u32, v25_tree_max_m)
-    else
-        v19TreeM();
+    const resolved_tree_m = v19TreeM();
     const resolved_shortlist_k = v19ShortlistK(v19_dspark24 or resolved_tree_m > 0);
 
     // Phase 1A hybrid mode OR V19.1 Solo Prose 248K MTP router: load built-in MTP head + native Glue.
@@ -6920,24 +6790,15 @@ pub fn open(
         .v191_prose_mtp_warm_guard = v191_prose_mtp_warm_guard,
         .v24_fix_warm_sink = v24_fix_warm_sink,
         .v24_dspark24_all_graph = v24_dspark24_all_graph,
-        .v25_pool_fix = v25_pool_fix,
-        .pool_slots = if (v25_pool_fix) v25_opt.SlotMap.initPrimary(v25_opt.detectPrimaryDomain(cfg.v20_domain, dir)) else v25_opt.SlotMap.initLegacy(),
-        .v25_json_graft = v25_json_graft,
-        .v25_tree_opt_stop = v25_tree_opt_stop,
-        .v25_tree_tau = v25_tree_tau,
-        .v19_tree_m_explicit = raw_tree_m_set and resolved_tree_m > 0,
-        .v25_tree_max_m = v25_tree_max_m,
-        .v25_tree_min_ev = v25_tree_min_ev,
-        .v25_json_value_tree = v25_json_value_tree,
-        .v25_opt_stop_lookahead = v25_opt_stop_lookahead,
-        .v25_json_moe_tau = v25_json_moe_tau,
+        .v25_pool_fix = v25_pool.poolFixEnabled(),
+        .pool_slots = if (v25_pool.poolFixEnabled()) v25_pool.SlotMap.initPrimary(v25_pool.detectPrimaryDomain(cfg.v20_domain, dir)) else v25_pool.SlotMap.initLegacy(),
     };
 
     // V19 Lever A (+ V25 P0 `TF_THOR_V25_POOL_FIX=1`): load all 3 sibling DSpark-24 specialists with `st_same()` aliasing!
     if (v19_dspark24) {
         if (pool_parent) |pp| {
-            const primary_dom: PoolDomain = if (v25_pool_fix) v25_opt.detectPrimaryDomain(cfg.v20_domain, dir) else .deep;
-            const extra_domains: [3]PoolDomain = if (v25_pool_fix) v25_opt.planExtraDomains(primary_dom).extras else .{ .think, .webpy, .go };
+            const primary_dom: PoolDomain = if (self.v25_pool_fix) v25_pool.detectPrimaryDomain(cfg.v20_domain, dir) else .deep;
+            const extra_domains: [3]PoolDomain = if (self.v25_pool_fix) v25_pool.planExtraDomains(primary_dom).extras else .{ .think, .webpy, .go };
             var total_pool_owned: usize = 0;
             var total_pool_aliased: usize = 0;
             var n_extra: usize = 0;
@@ -6950,7 +6811,7 @@ pub fn open(
                     total_pool_owned += bundle.owned_bytes;
                     total_pool_aliased += bundle.aliased_bytes;
                     self.pool_extra[idx] = bundle;
-                    if (v25_pool_fix) self.pool_slots.registerExtra(idx, dom);
+                    if (self.v25_pool_fix) self.pool_slots.registerExtra(idx, dom);
                     n_extra += 1;
                 } else |err| {
                     std.log.warn("flashnext(thor): V19 DSpark-24 specialist {s} skipped ({s})", .{ @tagName(dom), @errorName(err) });
@@ -7034,16 +6895,13 @@ pub fn open(
     if (v24_moe_opt_stop != 0) {
         std.log.info("flashnext(thor): V24 W3 MOE_OPT_STOP active (mode={d}, tau={d:.3})", .{ v24_moe_opt_stop, v24_moe_stop_tau });
     }
+    if (self.v25_pool_fix) {
+        std.log.info("flashnext(thor): V25 P0 POOL_FIX active (primary={s})", .{@tagName(self.pool_slots.domainOfSlot(0))});
+    }
     if (v24_fix_warm_sink or v24_dspark24_all_graph or resolved_tree_m > 0) {
         std.log.info(
             "flashnext(thor): V24 W1 active (fix_warm_sink={}, dspark24_all_graph={}, tree_m={d}, shortlist_k={d}, batch_sink_k={})",
             .{ v24_fix_warm_sink, v24_dspark24_all_graph, resolved_tree_m, resolved_shortlist_k, if (bk) |b| b.attn_splitk_ring_batch_sink != null else false },
-        );
-    }
-    if (v25_pool_fix or lanes.proposer.json_sam.enabled() or v25_json_graft or v25_tree_opt_stop or v25_json_value_tree or v25_opt_stop_lookahead) {
-        std.log.info(
-            "flashnext(thor): V25 Track-B active (pool_fix={} primary={s}, json_sam={}, json_graft={}, tree_opt_stop={} tau={d:.2} max_m={d} min_ev={d:.2}, json_value_tree={}, opt_stop_la={} json_tau={d:.2})",
-            .{ v25_pool_fix, @tagName(self.pool_slots.domainOfSlot(0)), lanes.proposer.json_sam.enabled(), v25_json_graft, v25_tree_opt_stop, v25_tree_tau, v25_tree_max_m, v25_tree_min_ev, v25_json_value_tree, v25_opt_stop_lookahead, v25_json_moe_tau },
         );
     }
 
@@ -8580,7 +8438,7 @@ test "V24 W3 MoE Coupon-Collector optimal draft stopping curve (p=0.50, 0.80, 0.
 }
 
 test {
-    _ = v25_opt;
+    _ = v25_pool;
 }
 
 test "V25 P0: parseConfigJson extracts v20_domain cleanly across all 4 specialists" {

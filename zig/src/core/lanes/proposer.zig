@@ -11,7 +11,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 pub const slot_sam = @import("slot_sam.zig");
-pub const json_sam = @import("json_sam.zig");
 
 /// What the round loop asks of a proposer: a copied continuation, its evidence, and how it fared.
 pub const Proposer = struct {
@@ -659,58 +658,6 @@ pub fn queryGraftBranch(maybe_proposer: ?Proposer, history: []const u32, pending
     return &.{};
 }
 
-/// V25 Track B Iter-2: Strict structural-only JSON-SAM tail query for post-DSpark linear & tree leaf grafting.
-/// Automatically handles `history` already ending with `pending` (no double-pending bug) and NEVER falls back
-/// to stale copied values from Dual-SAM.
-pub fn queryJsonStructural(
-    maybe_proposer: ?Proposer,
-    history: []const u32,
-    pending: u32,
-    position: u64,
-    tail_after_pending: []const u32,
-    out_buf: *[16]u32,
-) []const u32 {
-    const p = maybe_proposer orelse return &.{};
-    if (p.vtable != &SuffixLookup.vtable) return &.{};
-    const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
-    if (s.params.min_match > 64 or history.len == 0 or history.len >= 24576) return &.{};
-    if (s.dual_sam) |*ds| if (ds.isInThink()) return &.{};
-    const vocab = s.resolveJsonVocab() orelse return &.{};
-    if (s.json_session == null) s.json_session = .{};
-    const includes_pending = history.len >= position and position > 0 and history[history.len - 1] == pending;
-    var combined: [24]u32 = undefined;
-    const eff_tail: []const u32 = if (includes_pending) tail_after_pending else blk: {
-        combined[0] = pending;
-        const n = @min(tail_after_pending.len, combined.len - 1);
-        if (n > 0) @memcpy(combined[1..][0..n], tail_after_pending[0..n]);
-        break :blk combined[0 .. 1 + n];
-    };
-    const hit = s.json_session.?.queryStructuralOnly(s.gpa, vocab, history, eff_tail, json_sam.k_key, out_buf) catch return &.{};
-    if (!hit.passesGate(json_sam.k_key, 2)) return &.{};
-    return out_buf[0..@min(hit.run, out_buf.len)];
-}
-
-/// Sync the stream's lazy JSON-SAM session up to `history`.
-pub fn syncJsonHistory(maybe_proposer: ?Proposer, history: []const u32, force_sync: bool) void {
-    const p = maybe_proposer orelse return;
-    if (p.vtable != &SuffixLookup.vtable) return;
-    const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
-    if (!(force_sync or json_sam.enabled() or s.test_vocab != null) or history.len == 0 or history.len >= 24576) return;
-    if (s.dual_sam) |*ds| if (ds.isInThink()) return;
-    const vocab = s.resolveJsonVocab() orelse return;
-    if (s.json_session == null) s.json_session = .{};
-    s.json_session.?.syncHistory(s.gpa, vocab, history) catch {};
-}
-
-/// True when the stream's JSON-SAM session is inside an active JSON object (`kv_pairs >= 2` and `depth > 0`).
-pub fn isJsonActive(maybe_proposer: ?Proposer) bool {
-    const p = maybe_proposer orelse return false;
-    if (p.vtable != &SuffixLookup.vtable) return false;
-    const s: *SuffixLookup = @ptrCast(@alignCast(p.ptr));
-    if (s.json_session) |*js| return js.isJsonActive();
-    return false;
-}
-
 /// Feed stream prompt_len and <think> state into a `SuffixLookup` or `DualSam` proposer (no-op for custom proposers).
 pub fn syncStreamHints(maybe_proposer: ?Proposer, prompt_len: usize, think_open: bool, think_end: i64) void {
     const p = maybe_proposer orelse return;
@@ -774,9 +721,6 @@ pub const SuffixLookup = struct {
     slot_tokens: u64 = 0,
     stream_prompt_len: usize = 0,
     stream_max_new: usize = 0,
-    // V25 Track B (opt-in, default OFF): lazy structural-only JSON-SAM session (never preempts DSpark/Dual-SAM).
-    json_session: ?json_sam.Session = null,
-    test_vocab: ?*const slot_sam.Vocab = null,
 
     pub fn init(gpa: Allocator, params: Params) !SuffixLookup {
         if (params.ngram < 1 or params.ngram > max_ngram) return error.BadNgram;
@@ -795,14 +739,7 @@ pub const SuffixLookup = struct {
         };
     }
 
-    pub fn resolveJsonVocab(s: *const SuffixLookup) ?*const slot_sam.Vocab {
-        if (s.test_vocab) |v| return v;
-        if (slot_sam.globalCorpus()) |c| return &c.vocab;
-        return null;
-    }
-
     pub fn deinit(s: *SuffixLookup) void {
-        if (s.json_session) |*js| js.deinit(s.gpa);
         if (s.slot_session) |*ss| ss.deinit(s.gpa);
         if (s.dual_sam) |*ds| ds.deinit();
         s.clearIndex();

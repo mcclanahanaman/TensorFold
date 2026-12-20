@@ -825,13 +825,8 @@ pub fn v24TreeM16EnabledFor(raw: ?[]const u8) bool {
 }
 
 pub fn v24TreeM16Enabled() bool {
-    if (std.c.getenv(v24_tree_m16_env)) |v| {
-        const s = std.mem.trim(u8, std.mem.span(v), " \t\r\n");
-        if (s.len > 0) return v24TreeM16EnabledFor(s);
-    }
-    const v25_topt = if (std.c.getenv("TF_THOR_V25_TREE_OPT_STOP")) |v| std.mem.span(v) else null;
-    const v25_jval = if (std.c.getenv("TF_THOR_V25_JSON_VALUE_TREE")) |v| std.mem.span(v) else null;
-    return v24TreeM16EnabledFor(v25_topt) or v24TreeM16EnabledFor(v25_jval);
+    const raw = if (std.c.getenv(v24_tree_m16_env)) |v| std.mem.span(v) else null;
+    return v24TreeM16EnabledFor(raw);
 }
 
 /// True when a verify round is eligible for Thor's solo B=1 M <= 16 branching tree verification path.
