@@ -912,3 +912,132 @@ DEFINE_QTIP_W2(4, 32, 4)
 DEFINE_QTIP_W2(5, 32, 4)
 DEFINE_QTIP_W2(6, 32, 4)
 DEFINE_QTIP_W2(7, 32, 4)
+
+// ---- V27 Track D1: sm_110a 20-SM LUT4/w4_frag Batched Saturation (M>=2) + Wave-22 osaq295 (TAG=8) ----
+#include "thor_qtip_v27_batched.cuh"
+
+// V27 Track D1: 1-pass zero-loop Sylvester Had-64 pre-rotation of X [M, 2048] -> X_had_h2 [M, 1024] + X_sc [M].
+// 1024 threads (32 warps = all 32 Had-64 blocks in parallel -> 66.7% SM occupancy vs 16.6% stock, 0 loop!).
+extern "C" __global__ void __launch_bounds__(1024, 1)
+tf_thor_qtip_had64_prerot_v27(
+    const __nv_bfloat16* __restrict__ X_bf16,
+    __half2* __restrict__ X_had_h2,
+    float* __restrict__ X_sc,
+    float* __restrict__ inter_amax,
+    int32_t M,
+    int32_t routed_k
+) {
+    const int tok = static_cast<int>(blockIdx.x);
+    if (tok >= M) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    if (inter_amax && tok == 0) {
+        const int total = M * routed_k;
+        for (int i = tid; i < total; i += 1024) inter_amax[i] = 0.0f;
+    }
+    const __nv_bfloat16* x_row = X_bf16 + static_cast<int64_t>(tok) * 2048 + wid * 64;
+    float a = __bfloat162float(x_row[lane]);
+    float b = __bfloat162float(x_row[32 + lane]);
+    tf_thor_qtip::had64_warp(a, b, lane);
+    float am = fmaxf(fabsf(a), fabsf(b));
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    __shared__ float s_wmax[32];
+    if (lane == 0) s_wmax[wid] = am;
+    __syncthreads();
+    if (wid == 0) {
+        float g = s_wmax[lane];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) g = fmaxf(g, __shfl_xor_sync(0xffffffffu, g, o));
+        if (lane == 0) s_wmax[0] = fmaxf(g * (1.0f / 256.0f), 1e-6f);
+    }
+    __syncthreads();
+    const float sc = s_wmax[0];
+    if (tid == 0) X_sc[tok] = sc;
+    const float inv = 1.0f / sc;
+    a *= inv;
+    b *= inv;
+    const float ap = __shfl_xor_sync(0xffffffffu, a, 1);
+    const float bp = __shfl_xor_sync(0xffffffffu, b, 1);
+    if ((lane & 1) == 0) {
+        __half2* dst = X_had_h2 + static_cast<int64_t>(tok) * 1024 + wid * 32;
+        dst[lane >> 1]        = __floats2half2_rn(a, ap);
+        dst[16 + (lane >> 1)] = __floats2half2_rn(b, bp);
+    }
+}
+
+// Single-pass Sylvester Had-64 pre-rotation of Stage-1 `inter_out [pairs, 512]` -> `inter_had_h2 [pairs, 256]`.
+// Bit-identical to inline Stage-2 Had-64; eliminates 16x redundant FWHT-64 work across W2 CTAs at M >= 4.
+// Grid: dim3(pairs, 1, 1), Block: dim3(256, 1, 1) (8 warps = 8 Had-64 blocks of 512).
+extern "C" __global__ void __launch_bounds__(256)
+tf_thor_qtip_inter_had64_v27(
+    const float* __restrict__ inter_in,   // [pairs, 512]
+    const float* __restrict__ inter_amax, // [pairs]
+    __half2* __restrict__ inter_had_h2,   // [pairs, 256]
+    int32_t pairs
+) {
+    const int row = static_cast<int>(blockIdx.x);
+    if (row >= pairs) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const float sc = fmaxf(tf_thor_qtip::ld_cg_f32(inter_amax + row) * (1.0f / 256.0f), 1e-6f);
+    const float inv = 1.0f / sc;
+    const float* pin = inter_in + static_cast<int64_t>(row) * 512 + wid * 64;
+    float a = tf_thor_qtip::ld_cg_f32(pin + lane);
+    float b = tf_thor_qtip::ld_cg_f32(pin + 32 + lane);
+    tf_thor_qtip::had64_warp(a, b, lane);
+    a *= inv;
+    b *= inv;
+    const float ap = __shfl_xor_sync(0xffffffffu, a, 1);
+    const float bp = __shfl_xor_sync(0xffffffffu, b, 1);
+    if ((lane & 1) == 0) {
+        __half2* dst = inter_had_h2 + static_cast<int64_t>(row) * 256 + wid * 32;
+        dst[lane >> 1]      = __floats2half2_rn(a, ap);
+        dst[16 + (lane >> 1)] = __floats2half2_rn(b, bp);
+    }
+}
+
+#define DEFINE_QTIP_W13_V27(TAG, MT, MINB) \
+extern "C" __global__ void __launch_bounds__(128, MINB) \
+tf_thor_qtip_w13_v27_b##TAG##_m##MT( \
+    const __half2* __restrict__ X_had_h2, const float* __restrict__ X_sc, \
+    const uint4* __restrict__ W13_q, const __half* __restrict__ W13_rs, \
+    const uint32_t* __restrict__ d_lut256, const int32_t* __restrict__ items, \
+    const int32_t* __restrict__ counts, const int32_t* __restrict__ members, \
+    float* __restrict__ inter_out, float* __restrict__ inter_amax, int32_t slots \
+) { \
+    tf_thor_qtip_v27::moe_qtip_w13_v27_impl<TAG, MT>( \
+        X_had_h2, X_sc, W13_q, W13_rs, d_lut256, items, counts, members, inter_out, inter_amax, slots); \
+}
+
+#define DEFINE_QTIP_W2_V27(TAG, MT, MINB) \
+extern "C" __global__ void __launch_bounds__(128, MINB) \
+tf_thor_qtip_w2_v27_b##TAG##_m##MT( \
+    const __half2* __restrict__ inter_had_h2, const float* __restrict__ inter_amax, \
+    const uint4* __restrict__ W2_q, const __half* __restrict__ W2_rs, \
+    const uint32_t* __restrict__ d_lut256, const int32_t* __restrict__ items, \
+    const int32_t* __restrict__ counts, const int32_t* __restrict__ members, \
+    float* __restrict__ y_out \
+) { \
+    tf_thor_qtip_v27::moe_qtip_w2_v27_impl<TAG, MT>( \
+        inter_had_h2, inter_amax, W2_q, W2_rs, d_lut256, items, counts, members, y_out); \
+}
+
+#define DEFINE_QTIP_V27_ALL_TILES(TAG) \
+    DEFINE_QTIP_W13_V27(TAG, 4, 5) \
+    DEFINE_QTIP_W13_V27(TAG, 8, 5) \
+    DEFINE_QTIP_W13_V27(TAG, 16, 5) \
+    DEFINE_QTIP_W13_V27(TAG, 32, 4) \
+    DEFINE_QTIP_W2_V27(TAG, 4, 5) \
+    DEFINE_QTIP_W2_V27(TAG, 8, 5) \
+    DEFINE_QTIP_W2_V27(TAG, 16, 5) \
+    DEFINE_QTIP_W2_V27(TAG, 32, 4)
+
+// Instantiate uniform v1 TAG in {4,5,6,7} AND wave-22 per-expert mixed-K osaq295 TAG=8
+DEFINE_QTIP_V27_ALL_TILES(4)
+DEFINE_QTIP_V27_ALL_TILES(5)
+DEFINE_QTIP_V27_ALL_TILES(6)
+DEFINE_QTIP_V27_ALL_TILES(7)
+DEFINE_QTIP_V27_ALL_TILES(8)

@@ -7,10 +7,8 @@
 namespace thor_dspark_v27 {
 
 static constexpr int V27_SLOT_K = 32;
-static constexpr int V27_TREE_MAX_NODES = 24;
-static constexpr int V27_TREE_MAX_DEPTH = 15;
 
-// Exact ABI twin of `V27DraftSlot` in `zig/src/families/flashnext/cuda_v27_tree.zig`.
+// Exact ABI twin of `V27DraftSlot` in `zig/src/families/flashnext/cuda_v27_shortlist.zig`.
 struct alignas(16) V27DraftSlot {
     int32_t sub[V27_SLOT_K];    // Top-32 sub-vocab indices
     float   score[V27_SLOT_K];  // Top-32 unary logits (with ext_bias applied)

@@ -27,7 +27,7 @@ const Tri = @import("cuda_launch.zig").Tri;
 const seq_sizes = @import("cuda_seq_bytes.zig");
 const window_graph = @import("cuda_window_graph.zig");
 const v25_pool = @import("cuda_v25_pool_fix.zig");
-const v27_tree = @import("cuda_v27_tree.zig");
+const v27_shortlist = @import("cuda_v27_shortlist.zig");
 
 pub const Cost = lanes.config.Cost;
 
@@ -1642,9 +1642,8 @@ pub const HoldGraphKey = struct {
     specialist_idx: u8 = 0,
     /// V24 SG-1/SG-3: separate captured graph when PHOTON `sink_pins=32` attention is active.
     use_sink: bool = false,
-    /// V27 Track B1/B2: separate captured graph for fused unary shortlist and GPU `20->10` Spancast tree.
+    /// V27 Track B1: separate captured graph for solo fused Q3 unary shortlist.
     v27_fused_shortlist: bool = false,
-    v27_spancast_tree: bool = false,
 };
 
 pub fn canUseSoloHoldGraph(
@@ -1662,8 +1661,8 @@ pub fn canUseSoloHoldGraph(
 /// V27 Track B1 (`TF_THOR_V27_FUSED_SHORTLIST=1`): restrict fused Q3 unary shortlist to solo (`b_cnt == 1`, `m_pred <= 24`),
 /// where 1-pass `lm_head_unary_sl_m8/m16/m24` wins every SMB/cal_100/long-ctx prompt. Multi-lane `b_cnt >= 2` (`C8`/`C32`/`C64`)
 /// executes the exact untouched V26 `tryGemmMx8Batch` (MXFP8 tcgen05) + `v165_mma_topk` fast path with zero weight-read amplification.
-pub fn canUseV27FusedShortlistBatch(v27_fused_on: bool, use_v27_tree: bool, has_fused_kernels: bool, b_cnt: usize) bool {
-    return (v27_fused_on or use_v27_tree) and has_fused_kernels and b_cnt == 1;
+pub fn canUseV27FusedShortlistBatch(v27_fused_on: bool, has_fused_kernels: bool, b_cnt: usize) bool {
+    return v27_fused_on and has_fused_kernels and b_cnt == 1;
 }
 
 pub fn canUseSoloShortlistGraph(enabled: bool, b_cnt: usize, temp: f32, shortlist_k: u32, has_kernels: bool) bool {
@@ -2965,8 +2964,8 @@ const Scratch = struct {
     }
 };
 
-/// Lazily allocated scratch for V27 Track B1 (`TF_THOR_V27_FUSED_SHORTLIST=1`) & Track B2 (`TF_THOR_V27_SPANCAST_TREE=1`).
-/// Zero bytes allocated when both V27 opt-in flags are OFF (100% V26 invariance).
+/// Lazily allocated scratch for V27 Track B1 (`TF_THOR_V27_FUSED_SHORTLIST=1`, solo `b_cnt == 1`).
+/// Zero bytes allocated when V27 Track B1 is OFF (100% V26 invariance).
 const V27Scratch = struct {
     cap_slots: usize,
     n_blks: usize,
@@ -2975,10 +2974,6 @@ const V27Scratch = struct {
     d_blk_max: cuda.DeviceBuffer,
     d_blk_sum: cuda.DeviceBuffer,
     d_slots: cuda.DeviceBuffer,
-    d_graft: cuda.DeviceBuffer,
-    d_tree_out: cuda.DeviceBuffer,
-    pin_graft: cuda.HostBuffer,
-    pin_tree_out: cuda.HostBuffer,
 
     fn alloc(d: *const cuda.Driver, cap_slots: usize, n_blks: usize) !V27Scratch {
         const cap = @max(cap_slots, @as(usize, max_block));
@@ -2993,23 +2988,11 @@ const V27Scratch = struct {
         errdefer s.d_blk_max.free();
         s.d_blk_sum = try cuda.DeviceBuffer.alloc(d, cap * n_blks * 4);
         errdefer s.d_blk_sum.free();
-        s.d_slots = try cuda.DeviceBuffer.alloc(d, cap * @sizeOf(v27_tree.V27DraftSlot));
-        errdefer s.d_slots.free();
-        s.d_graft = try cuda.DeviceBuffer.alloc(d, @sizeOf(v27_tree.V27GraftIn));
-        errdefer s.d_graft.free();
-        s.d_tree_out = try cuda.DeviceBuffer.alloc(d, @sizeOf(v27_tree.V27TreeOut));
-        errdefer s.d_tree_out.free();
-        s.pin_graft = try cuda.HostBuffer.alloc(d, 256);
-        errdefer s.pin_graft.free();
-        s.pin_tree_out = try cuda.HostBuffer.alloc(d, 512);
+        s.d_slots = try cuda.DeviceBuffer.alloc(d, cap * @sizeOf(v27_shortlist.V27DraftSlot));
         return s;
     }
 
     fn free(s: *V27Scratch) void {
-        s.pin_tree_out.free();
-        s.pin_graft.free();
-        s.d_tree_out.free();
-        s.d_graft.free();
         s.d_slots.free();
         s.d_blk_sum.free();
         s.d_blk_max.free();
@@ -3036,9 +3019,6 @@ const StreamState = struct {
     /// V19 DSpark-24 assigned pool specialist (0=deep, 1=think, 2=webpy, 3=go) & optional --tree-m 16 proposal.
     specialist_idx: u8 = 0,
     held_tree: TreeProposal16 = .{},
-    held_tree24: v27_tree.V27TreeOut = .{},
-    held_tree24_budget: u8 = 0,
-    held_tree24_use: bool = false,
     /// V19.1 per-stream adaptive draft depth, warm-cache sink guard, and solo MTP router state.
     sink_pins_valid: bool = false,
     ema_chosen_m: f64 = 16.0,
@@ -3244,14 +3224,9 @@ pub const DSpark16 = struct {
     v24_dspark24_all_graph: bool = false,
     v25_pool_fix: bool = false,
     pool_slots: v25_pool.SlotMap = v25_pool.SlotMap.initLegacy(),
-    // V27 Track B1/B2 opt-in levers (default OFF -> 100% V26 invariance)
+    // V27 Track B1 opt-in lever (default OFF -> 100% V26 invariance)
     v27_fused_shortlist: bool = false,
-    v27_spancast_tree: bool = false,
-    v27_spancast_m: u32 = lanes.spancast_tree.default_spancast_m,
-    v27_spancast_depth: u32 = lanes.spancast_tree.default_spancast_depth,
-    v27_spancast_tau: f64 = 1.0,
-    v27_spancast_min_gain: f64 = 0.03,
-    v27_k: v27_tree.DsparkV27Kernels = .{},
+    v27_k: v27_shortlist.DsparkV27Kernels = .{},
     v27_scratch: ?V27Scratch = null,
     kv_prefix_cache: [max_kv_prefix_entries]?KvPrefixEntry = @splat(null),
     kv_prefix_seq: u64 = 0,
@@ -3344,16 +3319,6 @@ pub const DSpark16 = struct {
         return &self.v27_scratch.?;
     }
 
-    fn uploadV27Graft(self: *DSpark16, vs: *V27Scratch, it: lanes.drafter.Hold) !void {
-        var graft_buf: [16]u32 = undefined;
-        const graft_slice = lanes.proposer.queryGraftBranch(it.stream.proposer, it.tokens, it.pending, &graft_buf);
-        const match_len: i32 = if (graft_slice.len > 0) @intCast(@max(graft_slice.len, 4)) else 0;
-        const g_in = v27_tree.V27GraftIn.fromSlice(graft_slice, match_len);
-        const dst = vs.pin_graft.slice(u8)[0..@sizeOf(v27_tree.V27GraftIn)];
-        @memcpy(dst, std.mem.asBytes(&g_in));
-        try vs.d_graft.uploadAsync(0, dst, self.stream.handle);
-    }
-
     fn launchV27LmHeadUnary(
         self: *DSpark16,
         vs: *V27Scratch,
@@ -3395,43 +3360,7 @@ pub const DSpark16 = struct {
         }
     }
 
-    fn applyV27TreeDecision(self: *const DSpark16, st: *StreamState, vs: *const V27Scratch) void {
-        var out: v27_tree.V27TreeOut = undefined;
-        @memcpy(std.mem.asBytes(&out), vs.pin_tree_out.slice(u8)[0..@sizeOf(v27_tree.V27TreeOut)]);
-        if (out.nodes > 1 and out.validate()) {
-            const dec = lanes.spancast_tree.selectSpancastBudget(
-                out.reach[0..out.nodes],
-                out.parents[0..out.nodes],
-                out.nodes,
-                self.costs[0..self.n_costs],
-                self.draft_ms,
-                self.v27_spancast_tau,
-                self.v27_spancast_min_gain,
-            );
-            st.held_tree24 = out;
-            st.held_tree24_budget = @intCast(@min(dec.budget_nodes, out.nodes));
-            st.held_tree24_use = dec.use_tree and st.held_tree24_budget > 1;
-        } else {
-            st.held_tree24 = .{};
-            st.held_tree24_budget = 0;
-            st.held_tree24_use = false;
-        }
-    }
-
     fn treeFn(p: *anyopaque, s: *lanes.Stream, gpa: std.mem.Allocator) anyerror!?lanes.stream.Held {
-        const self = of(p);
-        if (self.v27_spancast_tree) {
-            const st = self.streams.getPtr(s) orelse return null;
-            if (!st.held_tree24_use or st.held_tree24_budget <= 1 or !st.held_tree24.validate()) return null;
-            const budget: usize = @min(@as(usize, st.held_tree24_budget), @as(usize, st.held_tree24.nodes));
-            if (budget <= 1) return null;
-            const n = budget - 1;
-            const toks = try gpa.dupe(u32, st.held_tree24.tokens[1 .. 1 + n]);
-            errdefer gpa.free(toks);
-            const pars = try gpa.alloc(i32, n);
-            for (0..n) |i| pars[i] = st.held_tree24.parents[1 + i] - 1;
-            return .{ .count = @intCast(n), .tokens = toks, .parents = pars };
-        }
         if (!lanes.windows.v24TreeM16Enabled()) return null;
         const tp = lastTreeProposal(p, s) orelse return null;
         if (tp.nodes <= 1) return null;
@@ -4386,8 +4315,8 @@ pub const DSpark16 = struct {
             @as(c_int, @intCast(k_cnt)),
         });
 
-        // V27 Track B1/B2: Fused Q3 LM-head unary Top-4 -> w82 O(1) histogram Top-32 -> single-CTA Markov / 20->10 Spancast tree.
-        if ((self.v27_fused_shortlist or self.v27_spancast_tree) and self.v27_k.hasFusedShortlist()) {
+        // V27 Track B1: Fused Q3 LM-head unary Top-4 -> w82 O(1) histogram Top-32 -> single-CTA Markov.
+        if (self.v27_fused_shortlist and self.v27_k.hasFusedShortlist()) {
             const vs = try self.ensureV27Scratch(@max(j_end, @as(usize, max_block)));
             try self.launchV27LmHeadUnary(vs, w, self.scratch.pred_had_h2.ptr, self.scratch.pred_sc.ptr, k_cnt, v_sub);
             const eng_q34_v: u64 = if (w.has_engram56) w.eng_q_proj else 0;
@@ -4403,59 +4332,31 @@ pub const DSpark16 = struct {
                 vs.d_blk_id.ptr, vs.d_blk_val.ptr, vs.d_blk_max.ptr, vs.d_blk_sum.ptr,
                 vs.d_slots.ptr, @as(c_int, @intCast(j_start)), @as(c_int, @intCast(n_blks)),
             });
-            const run_tree = self.v27_spancast_tree and self.v27_k.hasSpancastTree() and temp == 0.0 and j_start == 0;
-            if (run_tree) {
-                try self.run(self.v27_k.spancast_tree_k.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, .{
-                    self.scratch.d_hp.ptr,
-                    if (w.has_engram56) self.scratch.d_q34.ptr else @as(u64, 0),
-                    if (w.has_engram56) self.scratch.d_q56.ptr else @as(u64, 0),
-                    w.sel_pred_cb,
-                    if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
-                    w.eng_gate_scale, w.eng_gate_bias, w.eng_gate_scale_56, w.eng_gate_bias_56,
-                    @as(c_int, @intCast(self.cfg.engram_slots_34)), @as(c_int, @intCast(self.cfg.engram_slots_56)),
-                    vs.d_slots.ptr, w.d_sub_ids, w.sel_succ_i8, w.sel_succ_sc,
-                    self.scratch.d_hist_init.ptr, vs.d_graft.ptr, vs.d_tree_out.ptr,
-                    self.scratch.d_draft_toks.ptr, self.scratch.d_conf_probs.ptr,
-                    @as(c_int, @intCast(j_end)), @as(c_int, @intCast(self.v27_spancast_m)),
-                    @as(c_int, @intCast(self.v27_spancast_depth)), @as(c_int, @intCast(v_sub)),
-                    @as(c_int, @intCast(w.mk_vocab)),
-                });
-            } else {
-                try self.run(self.v27_k.w82_markov_batch_k.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, .{
-                    self.scratch.d_hp.ptr,
-                    if (w.has_engram56) self.scratch.d_q34.ptr else @as(u64, 0),
-                    if (w.has_engram56) self.scratch.d_q56.ptr else @as(u64, 0),
-                    w.sel_pred_cb,
-                    if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
-                    w.eng_gate_scale, w.eng_gate_bias, w.eng_gate_scale_56, w.eng_gate_bias_56,
-                    @as(c_int, @intCast(self.cfg.engram_slots_34)), @as(c_int, @intCast(self.cfg.engram_slots_56)),
-                    vs.d_slots.ptr, w.d_sub_ids, w.sel_succ_i8, w.sel_succ_sc,
-                    self.scratch.d_hist_init.ptr, self.scratch.d_hist_cur.ptr,
-                    self.scratch.d_draft_toks.ptr, self.scratch.d_conf_probs.ptr,
-                    @as(u64, 0), @as(c_int, 1), @as(c_int, @intCast(j_end)),
-                    @as(c_int, @intCast(j_start)), @as(c_int, @intCast(j_end)),
-                    @as(c_int, @intCast(v_sub)), @as(c_int, @intCast(w.mk_vocab)),
-                    temp, top_k, top_p, seed, step_idx,
-                });
-            }
+            try self.run(self.v27_k.w82_markov_batch_k.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, .{
+                self.scratch.d_hp.ptr,
+                if (w.has_engram56) self.scratch.d_q34.ptr else @as(u64, 0),
+                if (w.has_engram56) self.scratch.d_q56.ptr else @as(u64, 0),
+                w.sel_pred_cb,
+                if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
+                w.eng_gate_scale, w.eng_gate_bias, w.eng_gate_scale_56, w.eng_gate_bias_56,
+                @as(c_int, @intCast(self.cfg.engram_slots_34)), @as(c_int, @intCast(self.cfg.engram_slots_56)),
+                vs.d_slots.ptr, w.d_sub_ids, w.sel_succ_i8, w.sel_succ_sc,
+                self.scratch.d_hist_init.ptr, self.scratch.d_hist_cur.ptr,
+                self.scratch.d_draft_toks.ptr, self.scratch.d_conf_probs.ptr,
+                @as(u64, 0), @as(c_int, 1), @as(c_int, @intCast(j_end)),
+                @as(c_int, @intCast(j_start)), @as(c_int, @intCast(j_end)),
+                @as(c_int, @intCast(v_sub)), @as(c_int, @intCast(w.mk_vocab)),
+                temp, top_k, top_p, seed, step_idx,
+            });
             return;
         }
 
@@ -4652,9 +4553,7 @@ pub const DSpark16 = struct {
             st.held_depth = 0;
             return;
         }
-        var depth: u32 = chooseSoloDraftDepth(req_depth, self.v191_draft_adapt, st.ema_chosen_m, st.chosen_m);
-        const want_v27_tree_pre = self.v27_spancast_tree and self.v27_k.hasSpancastTree() and (it.sampling == null or it.sampling.?.temperature <= 0.0);
-        if (want_v27_tree_pre) depth = @min(req_depth, self.v27_spancast_depth);
+        const depth: u32 = chooseSoloDraftDepth(req_depth, self.v191_draft_adapt, st.ema_chosen_m, st.chosen_m);
         const bs: usize = @as(usize, depth) + 1;
         const anchor_pos: i64 = @intCast(it.position -| 1);
 
@@ -4686,12 +4585,7 @@ pub const DSpark16 = struct {
         st.step_idx += 1;
         st.sync.onEnterDsparkHold();
 
-        const want_v27_tree = self.v27_spancast_tree and self.v27_k.hasSpancastTree() and temp == 0.0;
-        if (want_v27_tree) {
-            const vs = try self.ensureV27Scratch(@max(@as(usize, depth), @as(usize, max_block)));
-            try self.uploadV27Graft(vs, it);
-        }
-        const do_2pass = !want_v27_tree and self.pass2_unmask > 0 and self.cfg.is_causal and depth > self.pass2_unmask;
+        const do_2pass = self.pass2_unmask > 0 and self.cfg.is_causal and depth > self.pass2_unmask;
         if (do_2pass) {
             const u_2p: usize = @min(@as(usize, self.pass2_unmask), @min(@as(usize, 3), @as(usize, depth) - 1));
             try self.runBackbone(st, w, anchor_pos, u_2p + 1);
@@ -4715,26 +4609,17 @@ pub const DSpark16 = struct {
         // Read back drafted tokens and calibrated confidences in one sync (plus optional --tree-m 16 top-k)
         const out_toks_pin = self.scratch.host_pin.slice(u32)[64..][0..depth];
         const out_conf_pin = self.scratch.host_pin.slice(f32)[96..][0..depth];
-        const want_tree = !want_v27_tree and !self.v27_fused_shortlist and self.v19_tree_m > 0 and self.v19_shortlist_k > 0 and self.k.w20_shortlist_k != null;
+        const want_tree = !self.v27_fused_shortlist and self.v19_tree_m > 0 and self.v19_shortlist_k > 0 and self.k.w20_shortlist_k != null;
         const tree_ids_pin = self.scratch.host_pin.slice(u32)[128..][0 .. depth * 16];
         const tree_probs_pin = self.scratch.host_pin.slice(f32)[128 + max_block * 16 ..][0 .. depth * 16];
         try self.scratch.d_draft_toks.downloadAsync(0, std.mem.sliceAsBytes(out_toks_pin), self.stream.handle);
         try self.scratch.d_conf_probs.downloadAsync(0, std.mem.sliceAsBytes(out_conf_pin), self.stream.handle);
-        if (want_v27_tree) {
-            const vs = &self.v27_scratch.?;
-            try vs.d_tree_out.downloadAsync(0, vs.pin_tree_out.slice(u8)[0..@sizeOf(v27_tree.V27TreeOut)], self.stream.handle);
-        } else if (want_tree) {
+        if (want_tree) {
             try self.scratch.d_tree_top_ids.downloadAsync(0, std.mem.sliceAsBytes(tree_ids_pin), self.stream.handle);
             try self.scratch.d_tree_top_probs.downloadAsync(0, std.mem.sliceAsBytes(tree_probs_pin), self.stream.handle);
         }
         try self.stream.synchronize();
-        if (want_v27_tree) {
-            st.held_tree = .{};
-            self.applyV27TreeDecision(st, &self.v27_scratch.?);
-        } else if (want_tree) {
-            st.held_tree24 = .{};
-            st.held_tree24_budget = 0;
-            st.held_tree24_use = false;
+        if (want_tree) {
             var ids_2d: [max_block][16]u32 = undefined;
             var probs_2d: [max_block][16]f32 = undefined;
             for (0..depth) |si| {
@@ -4747,20 +4632,16 @@ pub const DSpark16 = struct {
             st.held_tree = TreeProposal16.build(it.pending, ids_2d[0..depth], probs_2d[0..depth], depth, graft_slice);
         } else {
             st.held_tree = .{};
-            st.held_tree24 = .{};
-            st.held_tree24_budget = 0;
-            st.held_tree24_use = false;
         }
 
-        const target_held: u32 = @min(@as(u32, max_block), @max(req_depth, it.depth));
         @memcpy(st.held_toks[0..depth], out_toks_pin);
         @memcpy(st.held_conf[0..depth], out_conf_pin);
-        for (depth..target_held) |j| {
+        for (depth..req_depth) |j| {
             st.held_toks[j] = it.pending;
             st.held_conf[j] = 0.0;
             st.held_probs[j] = 0.0;
         }
-        st.held_depth = target_held;
+        st.held_depth = req_depth;
 
         // Compute calibrated survival probabilities (or V19.1 hard-cut exact verify width M) for lanes.allocateDrafts.
         const chosen_m: u32 = if (self.v24_moe_opt_stop != 0)
@@ -5059,7 +4940,6 @@ pub const DSpark16 = struct {
         specialist_idx: u8,
         use_sink: bool,
         v27_fused_shortlist: bool,
-        v27_spancast_tree: bool,
     ) !void {
         const h_dim: usize = self.cfg.hidden_size;
         const inter: usize = self.cfg.intermediate_size;
@@ -5299,8 +5179,8 @@ pub const DSpark16 = struct {
             @as(c_int, @intCast(max_d)),
         });
 
-        // V27 Track B1/B2 (CUDA-graph safe): fused Q3 LM-head unary Top-4 -> w82 O(1) histogram Top-32 -> single-launch Markov / 20->10 tree!
-        if (v27_fused_shortlist or v27_spancast_tree) {
+        // V27 Track B1 (CUDA-graph safe, solo b_cnt == 1): fused Q3 LM-head unary Top-4 -> w82 O(1) histogram Top-32 -> single-launch Markov!
+        if (v27_fused_shortlist) {
             const vs = &self.v27_scratch.?;
             try self.launchV27LmHeadUnary(vs, w, bs.pred_had_h2.ptr, bs.pred_sc.ptr, m_pred, v_sub);
             const eng_q34_v: u64 = if (w.has_engram56) w.eng_q_proj else 0;
@@ -5316,59 +5196,32 @@ pub const DSpark16 = struct {
                 vs.d_blk_id.ptr, vs.d_blk_val.ptr, vs.d_blk_max.ptr, vs.d_blk_sum.ptr,
                 vs.d_slots.ptr, @as(c_int, 0), @as(c_int, @intCast(n_blks)),
             });
-            if (v27_spancast_tree and b_cnt == 1) {
-                try self.run(self.v27_k.spancast_tree_k.?, .{ 1, 1, 1 }, .{ 256, 1, 1 }, .{
-                    bs.d_hp.ptr,
-                    if (w.has_engram56) bs.d_q34.ptr else @as(u64, 0),
-                    if (w.has_engram56) bs.d_q56.ptr else @as(u64, 0),
-                    w.sel_pred_cb,
-                    if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
-                    w.eng_gate_scale, w.eng_gate_bias, w.eng_gate_scale_56, w.eng_gate_bias_56,
-                    @as(c_int, @intCast(self.cfg.engram_slots_34)), @as(c_int, @intCast(self.cfg.engram_slots_56)),
-                    vs.d_slots.ptr, w.d_sub_ids, w.sel_succ_i8, w.sel_succ_sc,
-                    bs.d_hist_init.ptr, vs.d_graft.ptr, vs.d_tree_out.ptr,
-                    bs.d_draft_toks.ptr, bs.d_conf_probs.ptr,
-                    @as(c_int, @intCast(max_d)), @as(c_int, @intCast(self.v27_spancast_m)),
-                    @as(c_int, @intCast(self.v27_spancast_depth)), @as(c_int, @intCast(v_sub)),
-                    @as(c_int, @intCast(w.mk_vocab)),
-                });
-            } else {
-                try self.run(self.v27_k.w82_markov_batch_k.?, .{ b_cnt, 1, 1 }, .{ 256, 1, 1 }, .{
-                    bs.d_hp.ptr,
-                    if (w.has_engram56) bs.d_q34.ptr else @as(u64, 0),
-                    if (w.has_engram56) bs.d_q56.ptr else @as(u64, 0),
-                    w.sel_pred_cb,
-                    if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
-                    if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
-                    w.eng_gate_scale, w.eng_gate_bias, w.eng_gate_scale_56, w.eng_gate_bias_56,
-                    @as(c_int, @intCast(self.cfg.engram_slots_34)), @as(c_int, @intCast(self.cfg.engram_slots_56)),
-                    vs.d_slots.ptr, w.d_sub_ids, w.sel_succ_i8, w.sel_succ_sc,
-                    bs.d_hist_init.ptr, bs.d_hist_cur.ptr,
-                    bs.d_draft_toks.ptr, bs.d_conf_probs.ptr,
-                    bs.head_lanes.ptr,
-                    @as(c_int, @intCast(b_cnt)), @as(c_int, @intCast(max_d)),
-                    @as(c_int, 0), @as(c_int, @intCast(max_d)),
-                    @as(c_int, @intCast(v_sub)), @as(c_int, @intCast(w.mk_vocab)),
-                    @as(f32, 0.0), @as(c_int, 0), @as(f32, 1.0), @as(u64, 42), @as(u64, 0),
-                });
-            }
+            try self.run(self.v27_k.w82_markov_batch_k.?, .{ b_cnt, 1, 1 }, .{ 256, 1, 1 }, .{
+                bs.d_hp.ptr,
+                if (w.has_engram56) bs.d_q34.ptr else @as(u64, 0),
+                if (w.has_engram56) bs.d_q56.ptr else @as(u64, 0),
+                w.sel_pred_cb,
+                if (w.has_engram56) w.eng_tables[0] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[1] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[2] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[3] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[4] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[5] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[6] else @as(u64, 0),
+                if (w.has_engram56) w.eng_tables[7] else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj else @as(u64, 0),
+                if (w.has_engram56) w.eng_k_proj_56 else @as(u64, 0),
+                w.eng_gate_scale, w.eng_gate_bias, w.eng_gate_scale_56, w.eng_gate_bias_56,
+                @as(c_int, @intCast(self.cfg.engram_slots_34)), @as(c_int, @intCast(self.cfg.engram_slots_56)),
+                vs.d_slots.ptr, w.d_sub_ids, w.sel_succ_i8, w.sel_succ_sc,
+                bs.d_hist_init.ptr, bs.d_hist_cur.ptr,
+                bs.d_draft_toks.ptr, bs.d_conf_probs.ptr,
+                bs.head_lanes.ptr,
+                @as(c_int, @intCast(b_cnt)), @as(c_int, @intCast(max_d)),
+                @as(c_int, 0), @as(c_int, @intCast(max_d)),
+                @as(c_int, @intCast(v_sub)), @as(c_int, @intCast(w.mk_vocab)),
+                @as(f32, 0.0), @as(c_int, 0), @as(f32, 1.0), @as(u64, 42), @as(u64, 0),
+            });
             return;
         }
 
@@ -5593,11 +5446,10 @@ pub const DSpark16 = struct {
         specialist_idx: u8,
         use_sink: bool,
         v27_fused_shortlist: bool,
-        v27_spancast_tree: bool,
     ) !void {
-        const allow_graph = self.v18_hold_graph_enabled or solo_shortlist or v27_fused_shortlist or v27_spancast_tree or (self.v24_dspark24_all_graph and b_cnt == 1);
+        const allow_graph = self.v18_hold_graph_enabled or solo_shortlist or v27_fused_shortlist or (self.v24_dspark24_all_graph and b_cnt == 1);
         if (!allow_graph or self.v18_hold_graph_off) {
-            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist, v27_spancast_tree);
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist);
         }
         const key: HoldGraphKey = .{
             .b_cnt = @intCast(b_cnt),
@@ -5608,7 +5460,6 @@ pub const DSpark16 = struct {
             .specialist_idx = specialist_idx,
             .use_sink = use_sink,
             .v27_fused_shortlist = v27_fused_shortlist,
-            .v27_spancast_tree = v27_spancast_tree,
         };
         if (self.hold_graphs.getPtr(key)) |exec| {
             return exec.launchOn(self.stream);
@@ -5618,18 +5469,18 @@ pub const DSpark16 = struct {
             const seen_ent = try self.hold_graph_seen.getOrPut(self.gpa, key);
             if (!seen_ent.found_existing) {
                 seen_ent.value_ptr.* = 1;
-                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist, v27_spancast_tree);
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist);
             }
             if (seen_ent.value_ptr.* < cap_after) {
                 seen_ent.value_ptr.* += 1;
-                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist, v27_spancast_tree);
+                return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist);
             }
         }
-        const graph_cap: usize = if (self.v24_dspark24_all_graph or self.v27_fused_shortlist or self.v27_spancast_tree) 128 else 64;
+        const graph_cap: usize = if (self.v24_dspark24_all_graph or self.v27_fused_shortlist) 128 else 64;
         if (self.hold_graphs.count() >= graph_cap) self.clearHoldGraphs();
         const exec_res: anyerror!cuda.graph.Exec = blk: {
             cuda.graph.beginCapture(self.stream, .thread_local) catch |err| break :blk err;
-            self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist, v27_spancast_tree) catch |err| {
+            self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist) catch |err| {
                 if (cuda.graph.endCapture(self.stream)) |g| {
                     var discarded = g;
                     discarded.deinit();
@@ -5651,7 +5502,7 @@ pub const DSpark16 = struct {
         } else |err| {
             std.log.warn("flashnext(dspark16): V18 holdBatch CUDA graph capture failed ({s}); falling back to eager", .{@errorName(err)});
             self.v18_hold_graph_off = true;
-            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist, v27_spancast_tree);
+            return self.launchHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, specialist_idx, use_sink, v27_fused_shortlist);
         }
     }
 
@@ -5668,13 +5519,7 @@ pub const DSpark16 = struct {
             const st = self.streams.getPtr(it.stream) orelse return error.UnknownStream;
             states[bi] = st;
             const req_d: u32 = @min(it.depth, self.v19_max_depth);
-            const v27_solo_tree_pre = b_cnt == 1 and self.v27_spancast_tree and self.v27_k.hasSpancastTree() and (it.sampling == null or it.sampling.?.temperature <= 0.0);
-            const d_b: u32 = if (v27_solo_tree_pre)
-                @min(req_d, self.v27_spancast_depth)
-            else if (b_cnt == 1)
-                chooseSoloDraftDepth(req_d, self.v191_draft_adapt, st.ema_chosen_m, st.chosen_m)
-            else
-                req_d;
+            const d_b: u32 = if (b_cnt == 1) chooseSoloDraftDepth(req_d, self.v191_draft_adapt, st.ema_chosen_m, st.chosen_m) else req_d;
             depths[bi] = d_b;
             max_d = @max(max_d, d_b);
         }
@@ -5771,17 +5616,15 @@ pub const DSpark16 = struct {
         const spec_idx: u8 = if (b_cnt == 1) states[0].specialist_idx else 0;
         const w_solo = self.weightsFor(spec_idx);
         const use_sink: bool = b_cnt == 1 and w_solo.photon_sink_pins > 0 and bk.attn_splitk_ring_batch_sink != null and (!self.v191_fix_sink or states[0].sink_pins_valid);
-        const use_v27_tree = self.v27_spancast_tree and self.v27_k.hasSpancastTree() and b_cnt == 1 and temps[0] == 0.0;
-        const use_v27_fused = canUseV27FusedShortlistBatch(self.v27_fused_shortlist, use_v27_tree, self.v27_k.hasFusedShortlist(), b_cnt);
-        if (use_v27_fused or use_v27_tree) {
-            const vs = try self.ensureV27Scratch(m_pred);
-            if (use_v27_tree) try self.uploadV27Graft(vs, items[0]);
+        const use_v27_fused = canUseV27FusedShortlistBatch(self.v27_fused_shortlist, self.v27_k.hasFusedShortlist(), b_cnt);
+        if (use_v27_fused) {
+            _ = try self.ensureV27Scratch(m_pred);
         }
-        const solo_shortlist = !use_v27_fused and !use_v27_tree and canUseSoloShortlistGraph(self.v20_solo_shortlist_graph or self.v19_tree_m > 0, b_cnt, if (b_cnt == 1) temps[0] else 1.0, self.v19_shortlist_k, has_sl_kernels);
+        const solo_shortlist = !use_v27_fused and canUseSoloShortlistGraph(self.v20_solo_shortlist_graph or self.v19_tree_m > 0, b_cnt, if (b_cnt == 1) temps[0] else 1.0, self.v19_shortlist_k, has_sl_kernels);
         const want_solo_tree = solo_shortlist and self.v19_tree_m > 0;
         const t_tiles = (bs_stride + 7) / 8;
         const n_splits = chooseBatchAttnSplits(self.v18_dyn_splits, b_cnt, self.cfg.num_kv_heads, t_tiles, max_eff_swa);
-        try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, spec_idx, use_sink, use_v27_fused, use_v27_tree);
+        try self.runHoldBatchBody(bk, bs, b_cnt, max_d, bs_stride, m_tot, m_pred, t_tiles, n_splits, solo_shortlist, spec_idx, use_sink, use_v27_fused);
 
         // 5. ONE single downloadAsync + ONE single stream.synchronize() for all B streams!
         const out_bytes = m_pred * 4;
@@ -5791,22 +5634,13 @@ pub const DSpark16 = struct {
         const tree_probs_pin = self.scratch.host_pin.slice(f32)[128 + max_block * 16 ..][0 .. max_d * 16];
         try bs.d_draft_toks.downloadAsync(0, pin_u8[out_toks_off .. out_toks_off + out_bytes], self.stream.handle);
         try bs.d_conf_probs.downloadAsync(0, pin_u8[out_conf_off .. out_conf_off + out_bytes], self.stream.handle);
-        if (use_v27_tree) {
-            const vs = &self.v27_scratch.?;
-            try vs.d_tree_out.downloadAsync(0, vs.pin_tree_out.slice(u8)[0..@sizeOf(v27_tree.V27TreeOut)], self.stream.handle);
-        } else if (want_solo_tree) {
+        if (want_solo_tree) {
             try self.scratch.d_tree_top_ids.downloadAsync(0, std.mem.sliceAsBytes(tree_ids_pin), self.stream.handle);
             try self.scratch.d_tree_top_probs.downloadAsync(0, std.mem.sliceAsBytes(tree_probs_pin), self.stream.handle);
         }
         try self.stream.synchronize();
         if (b_cnt == 1) {
-            if (use_v27_tree) {
-                states[0].held_tree = .{};
-                self.applyV27TreeDecision(states[0], &self.v27_scratch.?);
-            } else if (want_solo_tree) {
-                states[0].held_tree24 = .{};
-                states[0].held_tree24_budget = 0;
-                states[0].held_tree24_use = false;
+            if (want_solo_tree) {
                 var ids_2d: [max_block][16]u32 = undefined;
                 var probs_2d: [max_block][16]f32 = undefined;
                 for (0..max_d) |si| {
@@ -5818,17 +5652,9 @@ pub const DSpark16 = struct {
                 states[0].held_tree = TreeProposal16.build(items[0].pending, ids_2d[0..max_d], probs_2d[0..max_d], @intCast(max_d), graft_slice);
             } else {
                 states[0].held_tree = .{};
-                states[0].held_tree24 = .{};
-                states[0].held_tree24_budget = 0;
-                states[0].held_tree24_use = false;
             }
         } else {
-            for (states[0..b_cnt]) |st| {
-                st.held_tree = .{};
-                st.held_tree24 = .{};
-                st.held_tree24_budget = 0;
-                st.held_tree24_use = false;
-            }
+            for (states[0..b_cnt]) |st| st.held_tree = .{};
         }
 
         const eff_uniform_min_b: usize = self.adaptive_depth.effectiveUniformMinB(@intCast(self.uniform_min_b));
@@ -5841,7 +5667,7 @@ pub const DSpark16 = struct {
                 continue;
             }
             const base = bi * max_d;
-            const req_d_b: u32 = @min(@as(u32, max_block), @max(@min(items[bi].depth, self.v19_max_depth), items[bi].depth));
+            const req_d_b: u32 = @min(items[bi].depth, self.v19_max_depth);
             @memcpy(st.held_toks[0..d_b], out_toks_pin[base..][0..d_b]);
             @memcpy(st.held_conf[0..d_b], out_conf_pin[base..][0..d_b]);
             for (d_b..req_d_b) |j| {
@@ -5909,12 +5735,7 @@ pub const DSpark16 = struct {
     ) !bool {
         if (self.mtp_head == null or self.mtp_glue == null) return false;
         for (holds) |it| {
-            if (self.streams.getPtr(it.stream)) |st| {
-                st.held_tree = .{};
-                st.held_tree24 = .{};
-                st.held_tree24_budget = 0;
-                st.held_tree24_use = false;
-            }
+            if (self.streams.getPtr(it.stream)) |st| st.held_tree = .{};
         }
         const n = holds.len;
         if (n == 0 or n > mtp_ops.max_lanes) return false;
@@ -6117,7 +5938,7 @@ pub const DSpark16 = struct {
             // Route B=1 through CUDA-graphed holdBatch(1); V24 unlocks all 4 specialists (0..3) + graphed sink attention.
             if (holds.len == 1) {
                 if (self.streams.getPtr(holds[0].stream)) |st| {
-                    if (canUseSoloHoldGraph(self.v191_solo_hold_graph, self.v20_solo_shortlist_graph, self.v24_dspark24_all_graph or self.v27_fused_shortlist or self.v27_spancast_tree, st.specialist_idx, holds.len)) {
+                    if (canUseSoloHoldGraph(self.v191_solo_hold_graph, self.v20_solo_shortlist_graph, self.v24_dspark24_all_graph or self.v27_fused_shortlist, st.specialist_idx, holds.len)) {
                         const w0 = self.weightsFor(st.specialist_idx);
                         const want_sink = w0.photon_sink_pins > 0 and (!self.v191_fix_sink or st.sink_pins_valid);
                         if (!want_sink or bk.attn_splitk_ring_batch_sink != null) {
@@ -6185,19 +6006,14 @@ pub const DSpark16 = struct {
             .stream_bytes = stream_bytes,
             .window_costs = s.costs[0..s.n_costs],
             .lane_costs = s.costs[0..s.n_costs],
-            .chances = s.conf_m_mode != 0 or s.v191_conf_hard_m != 0 or s.v191_prose_mtp != 0 or s.v27_spancast_tree,
+            .chances = s.conf_m_mode != 0 or s.v191_conf_hard_m != 0 or s.v191_prose_mtp != 0,
             .confidence_floor = null,
             .slack = eff_depth,
             .copy_first = true,
             .prefill_warm_last_row = true,
             .shared_depth_ladder = ladder,
             .uniform_shared_min_b = if (s.mode == .batched_dspark) s.adaptive_depth.effectiveUniformMinB(@intCast(s.uniform_min_b)) else 0,
-            .tree_nodes = if (s.v27_spancast_tree and s.v27_k.hasSpancastTree())
-                @min(s.v27_spancast_m -| 1, @as(u32, v27_tree.tree_max_nodes - 1))
-            else if (s.v19_tree_m > 1 and lanes.windows.v24TreeM16Enabled())
-                @min(@as(u32, s.v19_tree_m) - 1, 15)
-            else
-                0,
+            .tree_nodes = if (s.v19_tree_m > 1 and lanes.windows.v24TreeM16Enabled()) @min(@as(u32, s.v19_tree_m) - 1, 15) else 0,
         };
     }
 
@@ -6426,13 +6242,6 @@ pub const DSpark16 = struct {
     fn chancesFn(p: *anyopaque, s: *lanes.Stream, out: []f64) anyerror!bool {
         const self = of(p);
         const st = self.streams.getPtr(s) orelse return false;
-        if (self.v27_spancast_tree and st.held_tree24_use and st.held_tree24_budget > 1 and st.held_tree24.validate()) {
-            const budget: usize = @min(@as(usize, st.held_tree24_budget), @as(usize, st.held_tree24.nodes));
-            const tn = @min(out.len, budget - 1);
-            for (0..tn) |i| out[i] = @as(f64, st.held_tree24.reach[1 + i]);
-            for (tn..out.len) |i| out[i] = 0.0;
-            return true;
-        }
         if (lanes.windows.v24TreeM16Enabled() and st.held_tree.nodes > 1 and st.held_tree.validate()) {
             const tn = @min(out.len, @as(usize, st.held_tree.nodes - 1));
             for (0..tn) |i| out[i] = @as(f64, st.held_tree.probs[1 + i]);
@@ -7074,14 +6883,9 @@ pub fn open(
     const v191_prose_mtp_warm_guard = parseBoolEnv(if (std.c.getenv(v191_prose_mtp_warm_guard_env)) |v| std.mem.span(v) else null);
     const v24_fix_warm_sink = v24FixWarmSinkEnabled();
     const v24_dspark24_all_graph = v24Dspark24AllGraphEnabled();
-    const v27_k = v27_tree.DsparkV27Kernels.load(&mod);
-    const v27_spancast_tree = lanes.spancast_tree.v27SpancastTreeEnabled() and v27_k.hasSpancastTree();
-    const v27_fused_shortlist = (lanes.spancast_tree.v27FusedShortlistEnabled() or v27_spancast_tree) and v27_k.hasFusedShortlist();
-    const v27_spancast_m = lanes.spancast_tree.v27SpancastMaxNodes();
-    const v27_spancast_depth = lanes.spancast_tree.v27SpancastMaxDepth();
-    const v27_spancast_tau = lanes.spancast_tree.v27SpancastTau();
-    const v27_spancast_min_gain = lanes.spancast_tree.v27SpancastMinBranchGain();
-    const resolved_tree_m = if (v27_spancast_tree) v27_spancast_m else v19TreeM();
+    const v27_k = v27_shortlist.DsparkV27Kernels.load(&mod);
+    const v27_fused_shortlist = v27_shortlist.v27FusedShortlistEnabled() and v27_k.hasFusedShortlist();
+    const resolved_tree_m = v19TreeM();
     const resolved_shortlist_k = v19ShortlistK(v19_dspark24 or resolved_tree_m > 0);
 
     // Phase 1A hybrid mode OR V19.1 Solo Prose 248K MTP router: load built-in MTP head + native Glue.
@@ -7197,11 +7001,6 @@ pub fn open(
         .v25_pool_fix = v25_pool.poolFixEnabled(),
         .pool_slots = if (v25_pool.poolFixEnabled()) v25_pool.SlotMap.initPrimary(v25_pool.detectPrimaryDomain(cfg.v20_domain, dir)) else v25_pool.SlotMap.initLegacy(),
         .v27_fused_shortlist = v27_fused_shortlist,
-        .v27_spancast_tree = v27_spancast_tree,
-        .v27_spancast_m = v27_spancast_m,
-        .v27_spancast_depth = v27_spancast_depth,
-        .v27_spancast_tau = v27_spancast_tau,
-        .v27_spancast_min_gain = v27_spancast_min_gain,
         .v27_k = v27_k,
     };
 
@@ -7315,11 +7114,8 @@ pub fn open(
             .{ v24_fix_warm_sink, v24_dspark24_all_graph, resolved_tree_m, resolved_shortlist_k, if (bk) |b| b.attn_splitk_ring_batch_sink != null else false },
         );
     }
-    if (v27_fused_shortlist or v27_spancast_tree) {
-        std.log.info(
-            "flashnext(thor): V27 Track B active (fused_shortlist={}, spancast_tree={}, tree_m={d}, max_depth={d}, tau={d:.2}, min_gain={d:.3})",
-            .{ v27_fused_shortlist, v27_spancast_tree, v27_spancast_m, v27_spancast_depth, v27_spancast_tau, v27_spancast_min_gain },
-        );
+    if (v27_fused_shortlist) {
+        std.log.info("flashnext(thor): V27 Track B1 active (solo fused_shortlist=true, b_cnt==1)", .{});
     }
 
     return .{
@@ -8856,26 +8652,22 @@ test "V24 W3 MoE Coupon-Collector optimal draft stopping curve (p=0.50, 0.80, 0.
 
 test {
     _ = v25_pool;
-    _ = v27_tree;
+    _ = v27_shortlist;
 }
 
-test "V27 Track B1/B2: HoldGraphKey isolation, default-OFF invariance, and Spancast tree budget decision" {
+test "V27 Track B1: HoldGraphKey isolation, default-OFF invariance, and solo b_cnt==1 guard" {
     const t = std.testing;
     const k_base: HoldGraphKey = .{ .b_cnt = 1, .max_d = 10, .n_splits = 1, .scratch_gen = 1 };
     const k_b1: HoldGraphKey = .{ .b_cnt = 1, .max_d = 10, .n_splits = 1, .scratch_gen = 1, .v27_fused_shortlist = true };
-    const k_b2: HoldGraphKey = .{ .b_cnt = 1, .max_d = 10, .n_splits = 1, .scratch_gen = 1, .v27_fused_shortlist = true, .v27_spancast_tree = true };
-    try t.expect(!k_base.v27_fused_shortlist and !k_base.v27_spancast_tree);
+    try t.expect(!k_base.v27_fused_shortlist);
     try t.expect(!std.meta.eql(k_base, k_b1));
-    try t.expect(!std.meta.eql(k_b1, k_b2));
-    const empty_k: v27_tree.DsparkV27Kernels = .{};
+    const empty_k: v27_shortlist.DsparkV27Kernels = .{};
     try t.expect(!empty_k.hasFusedShortlist());
-    try t.expect(!empty_k.hasSpancastTree());
     // Wave-4A: B1 fused shortlist is strictly solo (b_cnt == 1); C8/C32/C64 stay on untouched V26 MXFP8 tcgen05!
-    try t.expect(canUseV27FusedShortlistBatch(true, false, true, 1));
-    try t.expect(canUseV27FusedShortlistBatch(false, true, true, 1));
-    try t.expect(!canUseV27FusedShortlistBatch(false, false, true, 1));
-    try t.expect(!canUseV27FusedShortlistBatch(true, false, false, 1));
-    for ([_]usize{ 0, 2, 8, 16, 32, 64 }) |b| try t.expect(!canUseV27FusedShortlistBatch(true, false, true, b));
+    try t.expect(canUseV27FusedShortlistBatch(true, true, 1));
+    try t.expect(!canUseV27FusedShortlistBatch(false, true, 1));
+    try t.expect(!canUseV27FusedShortlistBatch(true, false, 1));
+    for ([_]usize{ 0, 2, 8, 16, 32, 64 }) |b| try t.expect(!canUseV27FusedShortlistBatch(true, true, b));
 }
 
 test "V25 P0: parseConfigJson extracts v20_domain cleanly across all 4 specialists" {

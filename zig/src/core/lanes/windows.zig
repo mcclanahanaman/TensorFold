@@ -12,7 +12,6 @@ const fill = @import("fill.zig");
 const shape = @import("shape.zig");
 const ev = @import("events.zig");
 const trail = @import("trail.zig");
-const spancast_tree = @import("spancast_tree.zig");
 const Engine = @import("engine.zig").Engine;
 const Stream = @import("stream.zig").Stream;
 const Value = ev.Value;
@@ -114,10 +113,9 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
         }
     }
     if (!p.context_copy and e.cfg.fill_lanes > 0 and s.drafts and p.kind != .forced and (p.parents == null or p.lanes != null)) try fillLanes(e, s, &p);
-    if (treeVerificationEnabled() and p.parents != null) {
-        const max_drafts: usize = treeVerificationMaxNodes() -| 1;
+    if (v24TreeM16Enabled() and p.parents != null) {
         if (!e.alone) {
-            // Solo-only branching tree gate: keep multi-stream shared rounds on pure chain prefix.
+            // Solo-only V24 M <= 16 tree gate: keep multi-stream shared rounds on pure chain prefix.
             if (p.held == 0 and p.tokens.len > 0) {
                 var chain_len: usize = 0;
                 while (chain_len < p.parents.?.len and p.parents.?[chain_len] == @as(i32, @intCast(chain_len)) - 1) : (chain_len += 1) {}
@@ -125,9 +123,9 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
                 p.parents = null;
                 if (p.count() == 0) p.kind = .none;
             }
-        } else if (p.held == 0 and p.tokens.len > max_drafts) {
-            // Enforce exact M <= max_nodes budget (1 pending root + <= max_drafts) via topological sanitize.
-            const clamped = try accept.sanitizeTree(a, p.tokens, p.parents.?, max_drafts);
+        } else if (p.held == 0 and p.tokens.len > 15) {
+            // Enforce exact M <= 16 node budget (1 pending root + <= 15 draft nodes) via topological sanitize.
+            const clamped = try accept.sanitizeTree(a, p.tokens, p.parents.?, 15);
             p.tokens = clamped.tokens;
             p.parents = if (accept.isChain(clamped.parents)) null else clamped.parents;
             if (p.count() == 0) p.kind = .none;
@@ -831,30 +829,12 @@ pub fn v24TreeM16Enabled() bool {
     return v24TreeM16EnabledFor(raw);
 }
 
-/// True when either V24 `TF_THOR_V24_TREE_M16=1` or V27 `TF_THOR_V27_SPANCAST_TREE=1` is active (default OFF).
-pub fn treeVerificationEnabled() bool {
-    return v24TreeM16Enabled() or spancast_tree.v27SpancastTreeEnabled();
-}
-
-/// Active solo branching-tree verify node ceiling (`20..24` under V27 Spancast, `16` under V24 M16).
-pub fn treeVerificationMaxNodes() usize {
-    return if (spancast_tree.v27SpancastTreeEnabled())
-        @intCast(spancast_tree.v27SpancastMaxNodes())
-    else
-        16;
-}
-
-/// True when a verify round is eligible for Thor's solo B=1 `M <= max_nodes` branching tree verification path.
-pub fn soloTreeWindowEligibleMax(windows_len: usize, w: be.Window, tree_on: bool, max_nodes: usize) bool {
-    if (!tree_on or windows_len != 1) return false;
-    if (w.held != 0 or w.parents == null) return false;
-    const rows = w.rows();
-    return rows >= 2 and rows <= max_nodes;
-}
-
 /// True when a verify round is eligible for Thor's solo B=1 M <= 16 branching tree verification path.
 pub fn soloTreeWindowEligible(windows_len: usize, w: be.Window, tree_m16_on: bool) bool {
-    return soloTreeWindowEligibleMax(windows_len, w, tree_m16_on, 16);
+    if (!tree_m16_on or windows_len != 1) return false;
+    if (w.held != 0 or w.parents == null) return false;
+    const rows = w.rows();
+    return rows >= 2 and rows <= 16;
 }
 
 test "V24-W3 TF_THOR_V24_TREE_M16 defaults OFF and gates solo B=1 M<=16 branching windows cleanly" {

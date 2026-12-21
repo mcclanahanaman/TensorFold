@@ -131,7 +131,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
             const view = owned.view();
             const use_w4 = if (self.k.thor) |*th| th.takesW4A4(view, n, s.slots) else false;
             const use_exp = !use_w4 and (if (self.k.thor) |*th| th.takesExp(view, n) else false);
-            const v27_c8_t16 = if (self.k.thor) |*th| v27_c8_pipe.c8MoeUseTile16For(v27_c8_pipe.c8PipeEnabled(), n, th.nat16_v26 != null) else false;
+            const v27_c8_t16 = if (self.k.thor) |*th| v27_c8_pipe.c8MoeUseTile16For(v27_c8_pipe.c8PipeEnabled(), n, self.lanes.len, th.nat16_v26 != null) else false;
             const use_b36 = !use_w4 and !use_exp and !v27_c8_t16 and (if (self.k.thor) |*th| th.takesB36_32(view, n) else false);
             if (use_w4 or use_exp) {
                 const pt = if (use_w4) self.k.thor.?.w4_tile else self.k.thor.?.exp_tile;

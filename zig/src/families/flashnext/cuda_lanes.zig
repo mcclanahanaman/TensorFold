@@ -16,7 +16,6 @@ const train = @import("cuda_train.zig");
 const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
 const v26_pipe = @import("cuda_v26_m1_pipe.zig");
-const v27_tree = @import("cuda_v27_tree.zig");
 const v27_c8_pipe = @import("cuda_v27_c8_pipe.zig");
 const be = lanes.backend;
 const ring = 1024;
@@ -139,12 +138,6 @@ pub fn v24TreeGraphEnabled() bool {
     return v24TreeGraphEnabledFor(raw);
 }
 
-/// Active solo tree CUDA-graph policy: auto-enabled under `TF_THOR_V27_SPANCAST_TREE=1` unless `TF_THOR_V24_TREE_GRAPH=0`.
-pub fn treeGraphEnabled() bool {
-    if (std.c.getenv(v24_tree_graph_env)) |v| return v24TreeGraphEnabledFor(std.mem.span(v));
-    return lanes.spancast_tree.v27SpancastTreeEnabled();
-}
-
 pub fn computeTreeQsaGridY(base_pos: usize, max_depth: usize, dense_keys: usize, index_ratio: usize, index_heads: usize) u32 {
     const max_end = base_pos + max_depth + 1;
     if (max_end <= dense_keys or index_ratio == 0) return 0;
@@ -213,15 +206,10 @@ pub const TreeGraphCache = struct {
         n_verify: u8 = 0,
         n_prep: u8 = 0,
         n_qsa: u8 = 0,
-        is_24: bool = false,
         last_ple: gdn_rec.TreeConvPlan = .{},
         last_gdn: gdn_rec.TreeConvPlan = .{},
         last_dfs: gdn_rec.TreeDfsPlan = .{},
         last_attn: gdn_rec.TreeAttnPlan = .{},
-        last_ple24: v27_tree.TreeConvPlan24 = .{},
-        last_gdn24: v27_tree.TreeConvPlan24 = .{},
-        last_dfs24: v27_tree.TreeDfsPlan24 = .{},
-        last_attn24: v27_tree.TreeAttnPlan24 = .{},
 
         pub fn releaseHandles(self: *Slot) void {
             if (self.exec) |*ex| ex.deinit();
@@ -280,50 +268,6 @@ pub const TreeGraphCache = struct {
                     try patchKernelPlanArg(d, exec.handle, nd, qsa_spec, @ptrCast(@constCast(&attn_plan)));
                 }
                 sl.last_attn = attn_plan;
-            }
-            try exec.launchOn(stream);
-        }
-
-        pub fn patchAndLaunch24(
-            sl: *Slot,
-            d: *const cuda.Driver,
-            stream: cuda.Stream,
-            ple_plan: v27_tree.TreeConvPlan24,
-            gdn_plan: v27_tree.TreeConvPlan24,
-            dfs_plan: v27_tree.TreeDfsPlan24,
-            attn_plan: v27_tree.TreeAttnPlan24,
-        ) !void {
-            const exec = sl.exec orelse return error.Invalid;
-            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_ple24), std.mem.asBytes(&ple_plan))) {
-                if (sl.ple_node) |nd| {
-                    try patchKernelPlanArg(d, exec.handle, nd, treeGraphKernelPlanSpec(.ple_conv, sl.paged), @ptrCast(@constCast(&ple_plan)));
-                }
-                sl.last_ple24 = ple_plan;
-            }
-            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_gdn24), std.mem.asBytes(&gdn_plan))) {
-                const spec = treeGraphKernelPlanSpec(.gdn_front, sl.paged);
-                for (sl.front_nodes[0..sl.n_front]) |nd| {
-                    try patchKernelPlanArg(d, exec.handle, nd, spec, @ptrCast(@constCast(&gdn_plan)));
-                }
-                sl.last_gdn24 = gdn_plan;
-            }
-            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_dfs24), std.mem.asBytes(&dfs_plan))) {
-                const spec = treeGraphKernelPlanSpec(.gdn_verify, sl.paged);
-                for (sl.verify_nodes[0..sl.n_verify]) |nd| {
-                    try patchKernelPlanArg(d, exec.handle, nd, spec, @ptrCast(@constCast(&dfs_plan)));
-                }
-                sl.last_dfs24 = dfs_plan;
-            }
-            if (!std.mem.eql(u8, std.mem.asBytes(&sl.last_attn24), std.mem.asBytes(&attn_plan))) {
-                const prep_spec = treeGraphKernelPlanSpec(.attn_prep, sl.paged);
-                for (sl.prep_nodes[0..sl.n_prep]) |nd| {
-                    try patchKernelPlanArg(d, exec.handle, nd, prep_spec, @ptrCast(@constCast(&attn_plan)));
-                }
-                const qsa_spec = treeGraphKernelPlanSpec(.attn_qsa_build, sl.paged);
-                for (sl.qsa_nodes[0..sl.n_qsa]) |nd| {
-                    try patchKernelPlanArg(d, exec.handle, nd, qsa_spec, @ptrCast(@constCast(&attn_plan)));
-                }
-                sl.last_attn24 = attn_plan;
             }
             try exec.launchOn(stream);
         }
@@ -468,78 +412,6 @@ pub const TreeGraphCache = struct {
         sl.n_prep = @intCast(n_prep);
         sl.n_qsa = @intCast(n_qsa);
         sl.paged = paged;
-        sl.is_24 = false;
-    }
-
-    pub fn indexNodes24(
-        sl: *Slot,
-        gpa: std.mem.Allocator,
-        d: *const cuda.Driver,
-        source: cuda.graph.Graph,
-        rec: gdn_rec.RecoverSsm,
-        fmt: gdn_rec.GdnStateFmt,
-        paged: bool,
-        want_ple: usize,
-        want_linear: usize,
-        want_attn: usize,
-    ) !void {
-        if (want_linear > gdn_rec.tree_max_gdn_layers or want_attn > gdn_rec.tree_max_attn_layers) return error.Invalid;
-        const t24 = rec.tree24;
-        const ple_fn = if (want_ple > 0) (t24.ple_conv orelse return error.Invalid).handle else null;
-        const front_fn = (t24.gdn_front orelse return error.Invalid).handle;
-        const verify_fn = (switch (fmt) {
-            .f32 => t24.gdn_verify_f32,
-            .f16 => t24.gdn_verify_f16,
-            .bf16 => t24.gdn_verify_bf16,
-        } orelse return error.Invalid).handle;
-        const prep_fn = ((if (paged) t24.attn_prep_kv4_paged else t24.attn_prep_kv4) orelse return error.Invalid).handle;
-        const qsa_fn = ((if (paged) t24.attn_qsa_build_paged else t24.attn_qsa_build) orelse return error.Invalid).handle;
-
-        const total = try source.nodeCount();
-        const buf = try gpa.alloc(cuda.graph.Node, total);
-        defer gpa.free(buf);
-        const all = try source.nodes(buf);
-
-        var n_ple: usize = 0;
-        var n_front: usize = 0;
-        var n_verify: usize = 0;
-        var n_prep: usize = 0;
-        var n_qsa: usize = 0;
-        for (all) |node| {
-            if (!cuda.graph.isKernelNode(d, node)) continue;
-            var kp: cuda.abi.KernelNodeParams = undefined;
-            if (d.api.cuGraphKernelNodeGetParams_v2(node, &kp) != cuda.abi.success) continue;
-            if (ple_fn != null and kp.func == ple_fn.?) {
-                if (kp.params == null or kp.extra != null or n_ple >= 1) return error.Invalid;
-                sl.ple_node = node;
-                n_ple += 1;
-            } else if (kp.func == front_fn) {
-                if (kp.params == null or kp.extra != null or n_front >= want_linear) return error.Invalid;
-                sl.front_nodes[n_front] = node;
-                n_front += 1;
-            } else if (kp.func == verify_fn) {
-                if (kp.params == null or kp.extra != null or n_verify >= want_linear) return error.Invalid;
-                sl.verify_nodes[n_verify] = node;
-                n_verify += 1;
-            } else if (kp.func == prep_fn) {
-                if (kp.params == null or kp.extra != null or n_prep >= want_attn) return error.Invalid;
-                sl.prep_nodes[n_prep] = node;
-                n_prep += 1;
-            } else if (kp.func == qsa_fn) {
-                if (kp.params == null or kp.extra != null or n_qsa >= want_attn) return error.Invalid;
-                sl.qsa_nodes[n_qsa] = node;
-                n_qsa += 1;
-            }
-        }
-        if (n_ple != want_ple or n_front != want_linear or n_verify != want_linear or n_prep != want_attn or n_qsa != want_attn) {
-            return error.Invalid;
-        }
-        sl.n_front = @intCast(n_front);
-        sl.n_verify = @intCast(n_verify);
-        sl.n_prep = @intCast(n_prep);
-        sl.n_qsa = @intCast(n_qsa);
-        sl.paged = paged;
-        sl.is_24 = true;
     }
 };
 
@@ -587,20 +459,6 @@ pub fn treeNodePleHistory(
     base_history: [2]i64,
     ids: []const u32,
     plan: *const lanes.draft_tree.TreePlan16,
-    r: usize,
-) [2]i64 {
-    if (r == 0) return base_history;
-    const p1: usize = @intCast(plan.parents[r]);
-    if (p1 == 0) return .{ base_history[1], @intCast(ids[0]) };
-    const p2: usize = @intCast(plan.parents[p1]);
-    return .{ @intCast(ids[p2]), @intCast(ids[p1]) };
-}
-
-/// V27 Track B2: Exact 2-token PLE 3-gram ancestor history `(anc2, anc1)` for `M <= 24` Spancast tree node `r`.
-pub fn treeNodePleHistory24(
-    base_history: [2]i64,
-    ids: []const u32,
-    plan: *const lanes.spancast_tree.TreePlan24,
     r: usize,
 ) [2]i64 {
     if (r == 0) return base_history;
@@ -888,14 +746,12 @@ pub fn Namespace(comptime Tri: type) type {
             tap_sink_rows: u32 = 0, // contiguous prefix rows [0..tap_sink_rows) preserved in tap_sink/hc4_sink
             shared_hc4: SharedHc4 = .{}, // V16.2: transient slice into head.prefill_streams for batched drafter absorb
             prefill_best: ?u32 = null, // V18: GPU-computed exact greedy first token from prefillManyFn
-            // V24-W3 / V27 Track B2: Solo B=1 M<=24 branching tree verification & uncompacted post-L39 feature ring window.
+            // V24-W3: Solo B=1 M<=16 branching tree verification & uncompacted post-L39 feature ring window.
             tree_open: bool = false,
-            tree_is_24: bool = false,
             tree_fed0: usize = 0,
             tree_rows: usize = 0,
-            tree_ids: [v27_tree.tree_max_nodes]u32 = @splat(0),
+            tree_ids: [16]u32 = @splat(0),
             tree_plan: lanes.draft_tree.TreePlan16 = .{},
-            tree_plan24: lanes.spancast_tree.TreePlan24 = .{},
             tree_feat_fed0: usize = 0,
             tree_feat_rows: usize = 0,
         };
@@ -1024,7 +880,7 @@ pub fn Namespace(comptime Tri: type) type {
                     &ranked_table
                 else if (prefillManyEnabled())
                     &scoring_many_table
-                else if (lanes.windows.treeVerificationEnabled())
+                else if (lanes.windows.v24TreeM16Enabled())
                     &scoring_tree_table
                 else
                     &scoring_table;
@@ -1592,7 +1448,7 @@ pub fn Namespace(comptime Tri: type) type {
         /// handled a suffix exceeding `d.rows_cap`, preserving exact `lane_taps.features` when OFF or cleared.
         fn featuresManyFn(ptr: *anyopaque, s: *lanes.Stream, layers: []const u32, start: u64, count: u32) anyerror!be.Features {
             const self = of(ptr);
-            if (lanes.windows.treeVerificationEnabled()) {
+            if (lanes.windows.v24TreeM16Enabled()) {
                 if (try treeFeaturesView(self, s, layers, start, count)) |f| return f;
             }
             var f = try lane_taps.features(ptr, s, layers, start, count);
@@ -2146,32 +2002,18 @@ pub fn Namespace(comptime Tri: type) type {
 
             const parents = w.parents orelse return error.HeldDraftsNotBuilt;
             const rows = w.rows();
-            const max_nodes = lanes.windows.treeVerificationMaxNodes();
-            if (rows == 0 or rows > max_nodes or rows > v27_tree.tree_max_nodes or parents.len != rows or w.positions.len != rows) {
+            if (rows == 0 or rows > gdn_rec.tree_max_nodes or parents.len != rows or w.positions.len != rows) {
                 return error.WindowTooWide;
             }
             if (rows > mtp.window() or l.seq.fed + rows > l.seq.cap) return error.WindowTooWide;
 
             const rec = self.engine.batch_k.gdn_recover orelse return error.HeldDraftsNotBuilt;
-            const has_t24 = rec.supportsTree24(l.seq.gdn_state_fmt, l.seq.kv_nvfp4, l.seq.pg().pt != 0, d.log != null);
-            const use_tree24 = (rows > gdn_rec.tree_max_nodes) or (lanes.spancast_tree.v27SpancastTreeEnabled() and has_t24);
-            if (use_tree24) {
-                if (!has_t24) return error.HeldDraftsNotBuilt;
-            } else {
-                if (!rec.supportsTree(l.seq.gdn_state_fmt, l.seq.kv_nvfp4, l.seq.pg().pt != 0)) {
-                    return error.HeldDraftsNotBuilt;
-                }
+            if (!rec.supportsTree(l.seq.gdn_state_fmt, l.seq.kv_nvfp4, l.seq.pg().pt != 0)) {
+                return error.HeldDraftsNotBuilt;
             }
 
-            var plan16: lanes.draft_tree.TreePlan16 = .{};
-            var plan24: lanes.spancast_tree.TreePlan24 = .{};
-            if (use_tree24) {
-                plan24 = try lanes.spancast_tree.TreePlan24.fromWindowParents(parents);
-                if (!plan24.validateWindowPositions(l.seq.fed, w.positions)) return error.PositionMismatch;
-            } else {
-                plan16 = try lanes.draft_tree.TreePlan16.fromWindowParents(parents);
-                if (!plan16.validateWindowPositions(l.seq.fed, w.positions)) return error.PositionMismatch;
-            }
+            const plan = try lanes.draft_tree.TreePlan16.fromWindowParents(parents);
+            if (!plan.validateWindowPositions(l.seq.fed, w.positions)) return error.PositionMismatch;
 
             l.shared_hc4 = .{};
             l.tree_feat_rows = 0;
@@ -2190,7 +2032,7 @@ pub fn Namespace(comptime Tri: type) type {
                 );
             }
 
-            var ids_buf: [v27_tree.tree_max_nodes]u32 = @splat(0);
+            var ids_buf: [16]u32 = @splat(0);
             ids_buf[0] = w.pending;
             if (w.tokens.len > 0) {
                 @memcpy(ids_buf[1..rows], w.tokens);
@@ -2201,19 +2043,6 @@ pub fn Namespace(comptime Tri: type) type {
             const e = self.engine;
             const s = try e.reserve(rows);
             const scores = try e.reserveScores(l.seq.cap, s.cap);
-            const head2_mod = @import("cuda_head2.zig");
-            const use_direct_best = lanes.spancast_tree.v27SpancastTreeEnabled() and
-                !mtp.isSampled(w.stream.sampling) and
-                w.masks.len == 0 and
-                d.best.ptr != 0 and
-                e.head2 != null and
-                e.head2.?.check == null and
-                e.head_q.native != null and
-                e.head_q.native.?.mode == .bf16 and
-                e.head_q.native.?.scale == 1.0 and
-                cuda.qmmf.slices(e.head_q.native.?) == 1 and
-                rows < cuda.qmmf.prompt_rows and
-                head2_mod.fastHeadEligible(1, e.collective != null, e.head_q.n, rows);
             var p: prompt.batch.Pass(Tri) = .{
                 .gpa = e.gpa,
                 .io = e.io,
@@ -2228,8 +2057,6 @@ pub fn Namespace(comptime Tri: type) type {
                     .logits_out = d.logits.ptr,
                     .streams = d.streams.ptr,
                     .host_logits = false,
-                    .head_k = if (use_direct_best) 1 else 0,
-                    .head2_best = if (use_direct_best) d.best.ptr else 0,
                 },
                 .rows = rows,
                 .pos0 = base_pos,
@@ -2238,15 +2065,11 @@ pub fn Namespace(comptime Tri: type) type {
             cuda.thor_lane.clearPrequantGlobal();
             defer cuda.thor_lane.clearPrequantGlobal();
 
-            const gdn_conv_plan = if (!use_tree24) gdn_rec.TreeConvPlan.fromGdn(&plan16) else gdn_rec.TreeConvPlan{};
-            const ple_conv_plan = if (!use_tree24) gdn_rec.TreeConvPlan.fromPle(&plan16) else gdn_rec.TreeConvPlan{};
-            const dfs_plan = if (!use_tree24) gdn_rec.TreeDfsPlan.fromTree(&plan16) else gdn_rec.TreeDfsPlan{};
-            const attn_plan = if (!use_tree24) gdn_rec.TreeAttnPlan.fromTree(&plan16, base_pos) else gdn_rec.TreeAttnPlan{};
-            const gdn_conv_plan24 = if (use_tree24) v27_tree.TreeConvPlan24.fromGdn(&plan24) else v27_tree.TreeConvPlan24{};
-            const ple_conv_plan24 = if (use_tree24) v27_tree.TreeConvPlan24.fromPle(&plan24) else v27_tree.TreeConvPlan24{};
-            const dfs_plan24 = if (use_tree24) v27_tree.TreeDfsPlan24.fromTree(&plan24) else v27_tree.TreeDfsPlan24{};
-            const attn_plan24 = if (use_tree24) v27_tree.TreeAttnPlan24.fromTree(&plan24, base_pos) else v27_tree.TreeAttnPlan24{};
-            const max_depth: usize = @intCast(if (use_tree24) plan24.maxDepth() else plan16.maxDepth());
+            const gdn_conv_plan = gdn_rec.TreeConvPlan.fromGdn(&plan);
+            const ple_conv_plan = gdn_rec.TreeConvPlan.fromPle(&plan);
+            const dfs_plan = gdn_rec.TreeDfsPlan.fromTree(&plan);
+            const attn_plan = gdn_rec.TreeAttnPlan.fromTree(&plan, base_pos);
+            const max_depth: usize = @intCast(plan.maxDepth());
             const max_end = base_pos + max_depth + 1;
             const nb = prompt.batch.scoreStride(l.seq.cap);
             const prefix_blocks = base_pos / weights.index_ratio;
@@ -2267,12 +2090,9 @@ pub fn Namespace(comptime Tri: type) type {
             if (has_ple) {
                 if (has_gpu_ple4) {
                     const heads = p.m.ngram.hash.heads;
-                    var row_ids: [v27_tree.tree_max_nodes * 16]i64 = undefined;
+                    var row_ids: [16 * 16]i64 = undefined;
                     for (0..rows) |r| {
-                        const h_pair = if (use_tree24)
-                            treeNodePleHistory24(l.seq.history, ids, &plan24, r)
-                        else
-                            treeNodePleHistory(l.seq.history, ids, &plan16, r);
+                        const h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
                         try ple_mod.lastIds(p.m.ngram.hash, &h_pair, @intCast(ids[r]), row_ids[r * heads ..][0..heads]);
                     }
                     const dev_host = s.hostLanesDev();
@@ -2284,10 +2104,7 @@ pub fn Namespace(comptime Tri: type) type {
                     const emb_h = s.hostEmb(rows);
                     const xs_h = s.hostXs(rows);
                     for (0..rows) |r| {
-                        var h_pair = if (use_tree24)
-                            treeNodePleHistory24(l.seq.history, ids, &plan24, r)
-                        else
-                            treeNodePleHistory(l.seq.history, ids, &plan16, r);
+                        var h_pair = treeNodePleHistory(l.seq.history, ids, &plan, r);
                         try p.m.ngram.rows(
                             &h_pair,
                             ids[r..][0..1],
@@ -2313,15 +2130,10 @@ pub fn Namespace(comptime Tri: type) type {
                     n_max_end: usize,
                     n_prefix_blocks: usize,
                     gpu_ple4: bool,
-                    is_24: bool,
                     gdn_cp: gdn_rec.TreeConvPlan,
                     ple_cp: gdn_rec.TreeConvPlan,
                     dfs_p: gdn_rec.TreeDfsPlan,
                     attn_p: gdn_rec.TreeAttnPlan,
-                    gdn_cp24: v27_tree.TreeConvPlan24,
-                    ple_cp24: v27_tree.TreeConvPlan24,
-                    dfs_p24: v27_tree.TreeDfsPlan24,
-                    attn_p24: v27_tree.TreeAttnPlan24,
                 ) !void {
                     const sc = pass.s;
                     pass.pending = null;
@@ -2342,39 +2154,21 @@ pub fn Namespace(comptime Tri: type) type {
                             const vsk = try pass.lane(sc.ple_emb, sc.ple_xs, lw.val, sc.dummy, sc.ple_part, n_rows, 4);
                             try pass.sumSlices(sc.ple_part, sc.ple_vals, true, n_rows * weights.dims, vsk);
                             try pass.tri.pleGate(sc.ple_keys, sc.ple_vals, sc.h, lw.nk.ptr, lw.nq.ptr, sc.ple_gated, sc.ple_pss, weights.eps, n_rows, weights.dims, weights.streams);
-                            if (is_24) {
-                                try rec_ssm.tree24.pleConv(
-                                    pass.stream,
-                                    sc.ple_gated,
-                                    sc.ple_pss,
-                                    lw.nc.ptr,
-                                    lane_ptr.seq.tail.ptr,
-                                    lw.ple_cw.ptr,
-                                    sc.h,
-                                    sc.h,
-                                    draft_ptr.saved.ptr + draft_ptr.layout.nrow_at,
-                                    weights.eps,
-                                    weights.dims,
-                                    weights.streams,
-                                    ple_cp24,
-                                );
-                            } else {
-                                try rec_ssm.pleTreeConv(
-                                    pass.stream,
-                                    sc.ple_gated,
-                                    sc.ple_pss,
-                                    lw.nc.ptr,
-                                    lane_ptr.seq.tail.ptr,
-                                    lw.ple_cw.ptr,
-                                    sc.h,
-                                    sc.h,
-                                    draft_ptr.saved.ptr + draft_ptr.layout.nrow_at,
-                                    weights.eps,
-                                    weights.dims,
-                                    weights.streams,
-                                    ple_cp,
-                                );
-                            }
+                            try rec_ssm.pleTreeConv(
+                                pass.stream,
+                                sc.ple_gated,
+                                sc.ple_pss,
+                                lw.nc.ptr,
+                                lane_ptr.seq.tail.ptr,
+                                lw.ple_cw.ptr,
+                                sc.h,
+                                sc.h,
+                                draft_ptr.saved.ptr + draft_ptr.layout.nrow_at,
+                                weights.eps,
+                                weights.dims,
+                                weights.streams,
+                                ple_cp,
+                            );
                         }
 
                         try pass.writeback(0, n_rows);
@@ -2388,15 +2182,10 @@ pub fn Namespace(comptime Tri: type) type {
                             const lk = draft_ptr.keep.layers[layer];
                             _ = try pass.lane(sc.mixed, sc.xsm, lw.proj, sc.proj, sc.dummy, n_rows, 1);
                             try pass.copy(lk.proj, sc.proj, n_rows * lw.heads.projWidth() * 2);
+                            try rec_ssm.treeFront(pass.stream, sc.proj, lane_ptr.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, sc.gq, sc.gk, sc.gv, sc.ggb, gdn_cp);
                             const log_ptr: u64 = if (draft_ptr.log != null) lk.log else 0;
                             const ctl_ptr: u64 = if (draft_ptr.log != null) lk.log_ctl else 0;
-                            if (is_24) {
-                                try rec_ssm.tree24.gdnFront(pass.stream, sc.proj, lane_ptr.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, sc.gq, sc.gk, sc.gv, sc.ggb, gdn_cp24);
-                                try rec_ssm.tree24.gdnVerify(pass.stream, sc.gq, sc.gk, sc.gv, sc.ggb, log_ptr, ctl_ptr, @intCast(prompt.batch.late_rows), lane_ptr.seq.state[li].ptr, dfs_p24, sc.ys, lane_ptr.seq.gdn_state_fmt);
-                            } else {
-                                try rec_ssm.treeFront(pass.stream, sc.proj, lane_ptr.seq.conv[li].ptr, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, sc.gq, sc.gk, sc.gv, sc.ggb, gdn_cp);
-                                try rec_ssm.treeVerifyFmt(pass.stream, sc.gq, sc.gk, sc.gv, sc.ggb, log_ptr, ctl_ptr, lane_ptr.seq.state[li].ptr, dfs_p, sc.ys, lane_ptr.seq.gdn_state_fmt);
-                            }
+                            try rec_ssm.treeVerifyFmt(pass.stream, sc.gq, sc.gk, sc.gv, sc.ggb, log_ptr, ctl_ptr, lane_ptr.seq.state[li].ptr, dfs_p, sc.ys, lane_ptr.seq.gdn_state_fmt);
                             if (rec_ssm.gdn_norm_v16 != null) {
                                 try rec_ssm.gdnNormV16(pass.stream, sc.ys, sc.proj, lw.norm.ptr, weights.eps, sc.gout, sc.gxs, n_rows);
                             } else {
@@ -2414,9 +2203,7 @@ pub fn Namespace(comptime Tri: type) type {
                             const pooled = lane_ptr.seq.pooled[ai].ptr;
                             const pg = lane_ptr.seq.pg();
                             _ = try pass.lane(sc.mixed, sc.xsm, lw.proj, sc.proj, sc.dummy, n_rows, 1);
-                            if (is_24) {
-                                try rec_ssm.tree24.attnPrepKv4(pass.stream, sc.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, sc.inv, sc.q, kc, vc, sc.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_p24, pg);
-                            } else if (lane_ptr.seq.kv_nvfp4) {
+                            if (lane_ptr.seq.kv_nvfp4) {
                                 try rec_ssm.attnTreePrepKv4(pass.stream, sc.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, sc.inv, sc.q, kc, vc, sc.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_p, pg);
                             } else {
                                 try rec_ssm.attnTreePrepBf16(pass.stream, sc.proj, lw.q_scale.ptr, lw.k_scale.ptr, lw.i_scale.ptr, sc.inv, sc.q, kc, vc, sc.iq, ikc, weights.eps, pn, h.q, h.kv, weights.index_heads, weights.index_dim, weights.half, attn_p, pg);
@@ -2424,11 +2211,7 @@ pub fn Namespace(comptime Tri: type) type {
                             if (n_max_end > weights.dense_keys and n_prefix_blocks > 0) {
                                 try pass.tri.qsaScores(sc.iq, pooled, sc.pos, pass.seq.scores, n_nb, n_rows, n_prefix_blocks, pg);
                             }
-                            if (is_24) {
-                                try rec_ssm.tree24.attnQsaBuild(pass.stream, sc.iq, ikc, lw.ik_scale.ptr, sc.inv, pass.seq.scores, sc.qids, sc.qnk, sc.qspr, weights.eps, n_nb, weights.index_idw, weights.index_top, weights.index_ratio, weights.index_heads, weights.index_dim, weights.half, attn_p24, pg);
-                            } else {
-                                try rec_ssm.attnTreeQsaBuild(pass.stream, sc.iq, ikc, lw.ik_scale.ptr, sc.inv, pass.seq.scores, sc.qids, sc.qnk, sc.qspr, weights.eps, n_nb, weights.index_idw, weights.index_top, weights.index_ratio, weights.index_heads, weights.index_dim, weights.half, attn_p, pg);
-                            }
+                            try rec_ssm.attnTreeQsaBuild(pass.stream, sc.iq, ikc, lw.ik_scale.ptr, sc.inv, pass.seq.scores, sc.qids, sc.qnk, sc.qspr, weights.eps, n_nb, weights.index_idw, weights.index_top, weights.index_ratio, weights.index_heads, weights.index_dim, weights.half, attn_p, pg);
                             try thor_pass.attnChunks(pass, sc.q, kc, vc, sc.pos, sc.po, sc.pm, sc.pl, sc.qids, sc.qnk, sc.qspr, n_rows, h, n_chunks, true, pg);
                             try pass.tri.attnMerge(sc.po, sc.pm, sc.pl, sc.pos, sc.ao, sc.qnk, sc.qspr, n_rows, h, true);
                             try pass.tri.attnGate(sc.ao, sc.proj, sc.gated, sc.gxs_attn, n_rows, pn, h.q, weights.head_dim);
@@ -2452,7 +2235,7 @@ pub fn Namespace(comptime Tri: type) type {
             };
 
             var ran_graphed = false;
-            if (treeGraphEnabled() and self.set == null and e.pockets.mask() == 0) {
+            if (v24TreeGraphEnabled() and self.set == null and e.pockets.mask() == 0) {
                 const taps_mod = @import("cuda_batch_taps.zig");
                 const pg0 = l.seq.pg();
                 var ph = std.hash.Wyhash.init(0x7472_6565_5f70_7472);
@@ -2465,7 +2248,6 @@ pub fn Namespace(comptime Tri: type) type {
                     s.ple_xs,
                     scores,
                     d.logits.ptr,
-                    d.best.ptr,
                     d.streams.ptr,
                     d.saved.ptr,
                     if (d.log) |b| b.ptr else 0,
@@ -2516,51 +2298,35 @@ pub fn Namespace(comptime Tri: type) type {
                         (@as(u16, @intFromBool(l.seq.untaught)) << 4) |
                         (@as(u16, @intFromBool(has_gpu_ple4)) << 5) |
                         (@as(u16, @intFromBool(has_ple)) << 6) |
-                        (@as(u16, @intFromBool(rec.gdn_norm_v16 != null)) << 7) |
-                        (@as(u16, @intFromBool(use_tree24)) << 8) |
-                        (@as(u16, @intFromBool(use_direct_best)) << 9),
+                        (@as(u16, @intFromBool(rec.gdn_norm_v16 != null)) << 7),
                     .gdn_fmt = @intFromEnum(l.seq.gdn_state_fmt),
                 };
 
                 const slot = self.tree_graphs.findOrAlloc(key);
                 if (slot.exec != null) {
-                    const launch_res = if (use_tree24)
-                        slot.patchAndLaunch24(e.driver, self.stream, ple_conv_plan24, gdn_conv_plan24, dfs_plan24, attn_plan24)
-                    else
-                        slot.patchAndLaunch(e.driver, self.stream, ple_conv_plan, gdn_conv_plan, dfs_plan, attn_plan);
-                    if (launch_res) {
+                    if (slot.patchAndLaunch(e.driver, self.stream, ple_conv_plan, gdn_conv_plan, dfs_plan, attn_plan)) {
                         ran_graphed = true;
                     } else |_| {
                         slot.markFailed();
                     }
                 } else if (!slot.failed and slot.hits >= tree_graph_capture_after) {
                     if (cuda.graph.beginCapture(self.stream, .thread_local)) {
-                        const cap_res = BodyRunner.run(&p, l, d, rec, rows, chunks, nb, max_end, prefix_blocks, has_gpu_ple4, use_tree24, gdn_conv_plan, ple_conv_plan, dfs_plan, attn_plan, gdn_conv_plan24, ple_conv_plan24, dfs_plan24, attn_plan24);
+                        const cap_res = BodyRunner.run(&p, l, d, rec, rows, chunks, nb, max_end, prefix_blocks, has_gpu_ple4, gdn_conv_plan, ple_conv_plan, dfs_plan, attn_plan);
                         if (cuda.graph.endCapture(self.stream)) |g_raw| {
                             var source = g_raw;
                             if (cap_res) {
                                 const want_ple: usize = if (has_ple) 1 else 0;
-                                const idx_ok = if (use_tree24)
-                                    TreeGraphCache.indexNodes24(slot, self.gpa, e.driver, source, rec, l.seq.gdn_state_fmt, pg0.pt != 0, want_ple, want_linear, want_attn)
-                                else
-                                    TreeGraphCache.indexNodes(slot, self.gpa, e.driver, source, rec, l.seq.gdn_state_fmt, l.seq.kv_nvfp4, pg0.pt != 0, want_ple, want_linear, want_attn);
+                                const idx_ok = TreeGraphCache.indexNodes(slot, self.gpa, e.driver, source, rec, l.seq.gdn_state_fmt, l.seq.kv_nvfp4, pg0.pt != 0, want_ple, want_linear, want_attn);
                                 if (idx_ok) {
                                     if (source.instantiate()) |ex_raw| {
                                         var exec = ex_raw;
                                         if (exec.upload(self.stream)) {
                                             slot.source = source;
                                             slot.exec = exec;
-                                            if (use_tree24) {
-                                                slot.last_ple24 = ple_conv_plan24;
-                                                slot.last_gdn24 = gdn_conv_plan24;
-                                                slot.last_dfs24 = dfs_plan24;
-                                                slot.last_attn24 = attn_plan24;
-                                            } else {
-                                                slot.last_ple = ple_conv_plan;
-                                                slot.last_gdn = gdn_conv_plan;
-                                                slot.last_dfs = dfs_plan;
-                                                slot.last_attn = attn_plan;
-                                            }
+                                            slot.last_ple = ple_conv_plan;
+                                            slot.last_gdn = gdn_conv_plan;
+                                            slot.last_dfs = dfs_plan;
+                                            slot.last_attn = attn_plan;
                                             try exec.launchOn(self.stream);
                                             ran_graphed = true;
                                         } else |_| {
@@ -2591,24 +2357,19 @@ pub fn Namespace(comptime Tri: type) type {
                 }
             }
             if (!ran_graphed) {
-                try BodyRunner.run(&p, l, d, rec, rows, chunks, nb, max_end, prefix_blocks, has_gpu_ple4, use_tree24, gdn_conv_plan, ple_conv_plan, dfs_plan, attn_plan, gdn_conv_plan24, ple_conv_plan24, dfs_plan24, attn_plan24);
+                try BodyRunner.run(&p, l, d, rec, rows, chunks, nb, max_end, prefix_blocks, has_gpu_ple4, gdn_conv_plan, ple_conv_plan, dfs_plan, attn_plan);
             }
 
             d.fed0 = base_pos;
             d.rows = rows;
             d.open = false;
-            d.best_queued = use_direct_best;
+            d.best_queued = false;
             try drawTreeRows(self, d, w, o.sampled[0..rows]);
 
             l.tree_open = true;
-            l.tree_is_24 = use_tree24;
             l.tree_fed0 = base_pos;
             l.tree_rows = rows;
-            if (use_tree24) {
-                l.tree_plan24 = plan24;
-            } else {
-                l.tree_plan = plan16;
-            }
+            l.tree_plan = plan;
             l.tree_ids = ids_buf;
         }
 
@@ -2618,25 +2379,19 @@ pub fn Namespace(comptime Tri: type) type {
         ///   3) 10L DSA Attention in-place ascending KV/IKC compaction (1 launch) + QSA pooling.
         fn keepTreeSolo(self: *Cuda, l: *Lane, path: []const u32) anyerror!void {
             if (!l.tree_open) return error.CannotRewind;
-            const path_ok = if (l.tree_is_24) l.tree_plan24.validateAcceptedPath(path) else l.tree_plan.validateAcceptedPath(path);
-            if (!path_ok) return error.CannotRewind;
+            if (!l.tree_plan.validateAcceptedPath(path)) return error.CannotRewind;
             const gdn_rec = @import("cuda_gdn_recover.zig");
             const rec = self.engine.batch_k.gdn_recover orelse return error.CannotRewind;
             const d = if (l.draft) |*x| x else return error.CannotRewind;
             const e = self.engine;
             const s = try e.reserve(path.len);
-            const path_plan = if (!l.tree_is_24) gdn_rec.TreePathPlan.fromPath(path) else gdn_rec.TreePathPlan{};
-            const path_plan24 = if (l.tree_is_24) v27_tree.TreePathPlan24.fromPath(path) else v27_tree.TreePathPlan24{};
+            const path_plan = gdn_rec.TreePathPlan.fromPath(path);
 
             // 1. Layer-1 PLE history & 9-tap tail commit.
             var hist = l.seq.history;
             for (path) |node| hist = .{ hist[1], @intCast(l.tree_ids[node]) };
             l.seq.history = hist;
-            if (l.tree_is_24) {
-                try rec.tree24.pleShiftTail(self.stream, l.seq.tail.ptr, d.saved.ptr + d.layout.nrow_at, weights.wide, path_plan24);
-            } else {
-                try rec.pleTreeShiftTail(self.stream, l.seq.tail.ptr, d.saved.ptr + d.layout.nrow_at, weights.wide, path_plan);
-            }
+            try rec.pleTreeShiftTail(self.stream, l.seq.tail.ptr, d.saved.ptr + d.layout.nrow_at, weights.wide, path_plan);
 
             // 2. 30L GDN winning-path commit + 3-tap conv shift.
             var shift_batch: gdn_rec.TreeShiftBatch = .{};
@@ -2665,16 +2420,10 @@ pub fn Namespace(comptime Tri: type) type {
             if (d.log != null) {
                 // `verifyTreeSolo` was read-only (did NOT flush old pending rows into state), so `treeCommitLog30L`
                 // appends `path.len` rows after `(log_first + pending) % late_rows`, increasing `d.pending` by `path.len`.
-                if (l.tree_is_24) {
-                    try rec.tree24CommitLog30L(self.stream, commit_batch, path_plan24);
-                    try rec.tree24Shift30L(self.stream, shift_batch, path_plan24);
-                } else {
-                    try rec.treeCommitLog30L(self.stream, commit_batch, path_plan);
-                    try rec.treeShift30L(self.stream, shift_batch, path_plan);
-                }
+                try rec.treeCommitLog30L(self.stream, commit_batch, path_plan);
+                try rec.treeShift30L(self.stream, shift_batch, path_plan);
                 d.pending += @intCast(path.len);
-                const flush_headroom: usize = if (l.tree_is_24) v27_tree.tree_max_nodes else gdn_rec.tree_max_nodes;
-                if (d.pending > rec.store_above or d.pending + flush_headroom > prompt.batch.late_rows) {
+                if (d.pending > rec.store_above or d.pending + gdn_rec.tree_max_nodes > prompt.batch.late_rows) {
                     try self.ops().flushLate(&l.seq, d);
                 }
             } else {
@@ -2709,11 +2458,7 @@ pub fn Namespace(comptime Tri: type) type {
                 ai_cnt += 1;
             }
             kv_batch.n_layers = @intCast(ai_cnt);
-            if (l.tree_is_24) {
-                try rec.attnTree24CompactKv10L(self.stream, kv_batch, path_plan24);
-            } else {
-                try rec.attnTreeCompactKv10L(self.stream, kv_batch, path_plan);
-            }
+            try rec.attnTreeCompactKv10L(self.stream, kv_batch, path_plan);
 
             try s.ready();
             const pos_h = s.hostPos(4);
@@ -2734,14 +2479,14 @@ pub fn Namespace(comptime Tri: type) type {
             l.tree_feat_fed0 = l.tree_fed0;
             l.tree_feat_rows = l.tree_rows;
             l.tree_open = false;
-            if (!treeGraphEnabled()) e.round_graph.clear();
+            if (!v24TreeGraphEnabled()) e.round_graph.clear();
         }
 
         /// A drafting stream's window in one batched pass; streams without drafts share rounds, each row its own bits.
         fn verifyFn(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
             const self = of(ptr);
             try self.drainPipeIfNeeded();
-            if (windows.len == 1 and lanes.windows.soloTreeWindowEligibleMax(windows.len, windows[0], lanes.windows.treeVerificationEnabled(), lanes.windows.treeVerificationMaxNodes())) {
+            if (windows.len == 1 and lanes.windows.soloTreeWindowEligible(windows.len, windows[0], lanes.windows.v24TreeM16Enabled())) {
                 try verifyTreeSolo(self, windows[0], &out[0]);
                 return;
             }
@@ -2802,8 +2547,7 @@ pub fn Namespace(comptime Tri: type) type {
                     return;
                 }
                 if (windows[0].parents != null and l.tree_feat_rows > 0 and l.seq.fed == l.tree_fed0 + paths[0].len) {
-                    const ok = if (l.tree_is_24) l.tree_plan24.validateAcceptedPath(paths[0]) else l.tree_plan.validateAcceptedPath(paths[0]);
-                    if (!ok) return error.CannotRewind;
+                    if (!l.tree_plan.validateAcceptedPath(paths[0])) return error.CannotRewind;
                     return;
                 }
             }
@@ -3631,59 +3375,11 @@ test "V24-W2A TreeGraph: opt-in flag, warmup guard, QSA grid binning, ABI arg sp
     try t.expectEqual(tree_graph_max_entries, used);
 }
 
-test "V27 Track B2: M<=24 TreePlan24 PLE history (0 sibling bleed), TreeGraph default-OFF/auto-ON, and window eligibility" {
-    const t = std.testing;
-    const env = struct {
-        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
-    };
-    const old_v27 = if (std.c.getenv(lanes.spancast_tree.v27_spancast_tree_env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer {
-        if (old_v27) |v| {
-            _ = env.setenv(lanes.spancast_tree.v27_spancast_tree_env, v, 1);
-            t.allocator.free(v);
-        } else _ = env.unsetenv(lanes.spancast_tree.v27_spancast_tree_env);
-    }
-    const old_tg = if (std.c.getenv(v24_tree_graph_env)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
-    defer {
-        if (old_tg) |v| {
-            _ = env.setenv(v24_tree_graph_env, v, 1);
-            t.allocator.free(v);
-        } else _ = env.unsetenv(v24_tree_graph_env);
-    }
-    _ = env.unsetenv(lanes.spancast_tree.v27_spancast_tree_env);
-    _ = env.unsetenv(v24_tree_graph_env);
-    try t.expect(!treeGraphEnabled());
-    try t.expectEqual(@as(usize, 16), lanes.windows.treeVerificationMaxNodes());
-
-    _ = env.setenv(lanes.spancast_tree.v27_spancast_tree_env, "1", 1);
-    try t.expect(treeGraphEnabled());
-    try t.expectEqual(@as(usize, 20), lanes.windows.treeVerificationMaxNodes());
-
-    _ = env.setenv(v24_tree_graph_env, "0", 1);
-    try t.expect(!treeGraphEnabled());
-
-    // 20->10 tree: verify exact root->node PLE 3-gram history across deep spine and forks with zero sibling bleed.
-    const par = [_]i32{ -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 11, 12, 1, 14, 15, 2, 17, 4 };
-    var ids: [20]u32 = undefined;
-    for (0..20) |i| ids[i] = @intCast(1000 + i);
-    const plan24 = try lanes.spancast_tree.TreePlan24.fromWindowParents(&par);
-    const base_h = [2]i64{ 7, 9 };
-    try t.expectEqual([2]i64{ 7, 9 }, treeNodePleHistory24(base_h, &ids, &plan24, 0));
-    try t.expectEqual([2]i64{ 9, 1000 }, treeNodePleHistory24(base_h, &ids, &plan24, 1));
-    try t.expectEqual([2]i64{ 9, 1000 }, treeNodePleHistory24(base_h, &ids, &plan24, 11)); // sibling of 1
-    try t.expectEqual([2]i64{ 1000, 1011 }, treeNodePleHistory24(base_h, &ids, &plan24, 12));
-    try t.expectEqual([2]i64{ 1011, 1012 }, treeNodePleHistory24(base_h, &ids, &plan24, 13));
-    try t.expectEqual([2]i64{ 1000, 1001 }, treeNodePleHistory24(base_h, &ids, &plan24, 14));
-    try t.expectEqual([2]i64{ 1003, 1004 }, treeNodePleHistory24(base_h, &ids, &plan24, 19)); // fork off node 4
-}
-
 test {
     _ = @import("cuda_lanes_snap.zig");
-    _ = v27_tree;
 }
 
-test "V27 Wave-4A: TreeGraphCache.indexNodes & indexNodes24 filter by cuGraphNodeGetType and never call cuGraphKernelNodeGetParams_v2 on non-kernel nodes" {
+test "V27 Wave-4A: TreeGraphCache.indexNodes filters by cuGraphNodeGetType and never calls cuGraphKernelNodeGetParams_v2 on non-kernel nodes" {
     const t = std.testing;
     const abi = cuda.abi;
     const Fake = struct {
@@ -3775,26 +3471,6 @@ test "V27 Wave-4A: TreeGraphCache.indexNodes & indexNodes24 filter by cuGraphNod
     rec.tree_verify_f16 = .{ .d = &drv, .handle = f_verify };
     rec.attn_tree_prep_kv4 = .{ .d = &drv, .handle = f_prep };
     rec.attn_tree_qsa_build = .{ .d = &drv, .handle = f_qsa };
-    rec.tree24 = .{
-        .ple_conv = .{ .d = &drv, .handle = f_ple },
-        .gdn_front = .{ .d = &drv, .handle = f_front },
-        .gdn_verify_f16 = .{ .d = &drv, .handle = f_verify },
-        .attn_prep_kv4 = .{ .d = &drv, .handle = f_prep },
-        .attn_qsa_build = .{ .d = &drv, .handle = f_qsa },
-    };
-
-    Fake.non_kernel_param_calls = 0;
-    Fake.kernel_param_calls = 0;
-    var sl24: TreeGraphCache.Slot = .{};
-    try TreeGraphCache.indexNodes24(&sl24, t.allocator, &drv, src, rec, .f16, false, 1, 1, 1);
-    try t.expectEqual(@as(usize, 0), Fake.non_kernel_param_calls);
-    try t.expectEqual(@as(usize, 5), Fake.kernel_param_calls);
-    try t.expectEqual(@as(?cuda.graph.Node, @as(cuda.graph.Node, @ptrFromInt(0x2002))), sl24.ple_node);
-    try t.expectEqual(@as(u8, 1), sl24.n_front);
-    try t.expectEqual(@as(u8, 1), sl24.n_verify);
-    try t.expectEqual(@as(u8, 1), sl24.n_prep);
-    try t.expectEqual(@as(u8, 1), sl24.n_qsa);
-    try t.expect(sl24.is_24);
 
     Fake.non_kernel_param_calls = 0;
     Fake.kernel_param_calls = 0;
@@ -3802,5 +3478,9 @@ test "V27 Wave-4A: TreeGraphCache.indexNodes & indexNodes24 filter by cuGraphNod
     try TreeGraphCache.indexNodes(&sl16, t.allocator, &drv, src, rec, .f16, true, false, 1, 1, 1);
     try t.expectEqual(@as(usize, 0), Fake.non_kernel_param_calls);
     try t.expectEqual(@as(usize, 5), Fake.kernel_param_calls);
-    try t.expect(!sl16.is_24);
+    try t.expectEqual(@as(?cuda.graph.Node, @as(cuda.graph.Node, @ptrFromInt(0x2002))), sl16.ple_node);
+    try t.expectEqual(@as(u8, 1), sl16.n_front);
+    try t.expectEqual(@as(u8, 1), sl16.n_verify);
+    try t.expectEqual(@as(u8, 1), sl16.n_prep);
+    try t.expectEqual(@as(u8, 1), sl16.n_qsa);
 }

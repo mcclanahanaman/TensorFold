@@ -11,6 +11,7 @@ const launch_ = @import("launch.zig");
 const memory_ = @import("memory.zig");
 const stream_ = @import("stream.zig");
 const grouped = @import("grouped.zig");
+pub const v27 = @import("thor_qtip_v27.zig");
 
 const Driver = driver_.Driver;
 const Module = module_.Module;
@@ -27,29 +28,41 @@ pub const w13_filename = "q4_qtip_w13_optA_tp1.bin";
 pub const w2_filename = "q4_qtip_w2_353b_tp1.bin";
 pub const osaq10_w13_filename = "q4_qtip_w13_w21_osaq10_tp1.bin";
 pub const osaq10_w2_filename = "q4_qtip_w2_w21_osaq10_tp1.bin";
+/// V27 Track D1 Wave-22 2.95-bpw per-expert mixed-K filenames (Apache-2.0 ALDRISE @robertjala).
+pub const osaq295_w13_filename = v27.osaq295_w13_filename;
+pub const osaq295_w2_filename = v27.osaq295_w2_filename;
 
 pub const Variant = enum {
     optA,
     osaq10,
+    osaq295,
 };
 
-pub fn resolveVariant(v19_raw: ?[]const u8, legacy_raw: ?[]const u8) Variant {
+pub fn resolveVariantEx(v27_osaq295_raw: ?[]const u8, v19_raw: ?[]const u8, legacy_raw: ?[]const u8) Variant {
+    if (v27.isOn(v27_osaq295_raw)) return .osaq295;
     const raw = v19_raw orelse legacy_raw orelse return .optA;
     const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "osaq295")) return .osaq295;
     if (std.ascii.eqlIgnoreCase(t, "osaq10")) return .osaq10;
     return .optA;
 }
 
+pub fn resolveVariant(v19_raw: ?[]const u8, legacy_raw: ?[]const u8) Variant {
+    return resolveVariantEx(null, v19_raw, legacy_raw);
+}
+
 pub fn variantFromEnv() Variant {
+    const v27_295 = if (std.c.getenv(v27.osaq295_env)) |v| std.mem.span(v) else null;
     const v19 = if (std.c.getenv(v19_variant_env)) |v| std.mem.span(v) else null;
     const leg = if (std.c.getenv(variant_env)) |v| std.mem.span(v) else null;
-    return resolveVariant(v19, leg);
+    return resolveVariantEx(v27_295, v19, leg);
 }
 
 pub fn filenamesFor(v: Variant) struct { w13: []const u8, w2: []const u8 } {
     return switch (v) {
         .optA => .{ .w13 = w13_filename, .w2 = w2_filename },
         .osaq10 => .{ .w13 = osaq10_w13_filename, .w2 = osaq10_w2_filename },
+        .osaq295 => .{ .w13 = osaq295_w13_filename, .w2 = osaq295_w2_filename },
     };
 }
 
@@ -104,10 +117,21 @@ pub const QtipMoeFileHdr = extern struct {
         if (bytes.len < @sizeOf(QtipMoeFileHdr) or file_size < @sizeOf(QtipMoeFileHdr)) return error.BadQtipHeader;
         var hdr: QtipMoeFileHdr = undefined;
         @memcpy(std.mem.asBytes(&hdr), bytes[0..@sizeOf(QtipMoeFileHdr)]);
-        if (hdr.magic != magic or hdr.version != version or hdr.kind != expected_kind) return error.BadQtipHeader;
+        if (hdr.magic != magic or (hdr.version != version and hdr.version != v27.version_v2) or hdr.kind != expected_kind) return error.BadQtipHeader;
         if (hdr.num_layers != num_layers or hdr.num_routed != num_routed) return error.BadQtipHeader;
         if (hdr.moe_I != moe_i or hdr.hidden_size != hidden_size or hdr.had_size != had_size) return error.BadQtipHeader;
         if (hdr.lut_mode != lut_mode_hyb2048) return error.BadQtipHeader;
+        if (hdr.version == v27.version_v2) {
+            if (hdr.num_shared != num_shared or hdr.flags != 1 or hdr.reserved[0] != 0 or hdr.reserved[1] != 0) return error.BadQtipHeader;
+            var pos: u64 = @sizeOf(QtipMoeFileHdr);
+            const min_v2: u64 = v27.index_bytes + (if (expected_kind == kind_w13) @as(u64, 257 * 2048) else @as(u64, 257 * 4096));
+            for (hdr.layers) |ent| {
+                if (ent.bits_x2 != 7 or ent.flags != 1 or ent.byte_offset != pos or ent.byte_size < min_v2) return error.BadQtipHeader;
+                pos = std.math.add(u64, pos, ent.byte_size) catch return error.BadQtipHeader;
+            }
+            if (pos != file_size) return error.BadQtipHeader;
+            return hdr;
+        }
         for (hdr.layers) |ent| {
             if (ent.bits_x2 < 4 or ent.bits_x2 > 7) return error.BadQtipHeader;
             const min_bytes: u64 = if (expected_kind == kind_w13)
@@ -199,6 +223,8 @@ pub const OwnedLayer = struct {
     w2_rs: DeviceBuffer,
     w13_bits_x2: u8,
     w2_bits_x2: u8,
+    w13_indexed: bool = false,
+    w2_indexed: bool = false,
     layer_idx: u16,
     lut_hyb2048: [256]u32,
 
@@ -211,7 +237,7 @@ pub const OwnedLayer = struct {
     }
 };
 
-fn uploadFileSpan(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, d: *const Driver, file_off: u64, len: usize) !DeviceBuffer {
+fn uploadFileSpan(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, d: *const Driver, file_off: u64, len: usize, check_pos_f16: bool) !DeviceBuffer {
     var buf = try DeviceBuffer.alloc(d, len);
     errdefer buf.free();
     const chunk_cap: usize = @min(len, 32 * 1024 * 1024);
@@ -222,6 +248,7 @@ fn uploadFileSpan(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, d: *con
         const take = @min(chunk_cap, len - done);
         const got = try file.readPositionalAll(io, stage[0..take], file_off + done);
         if (got != take) return error.UnexpectedEof;
+        if (check_pos_f16) try v27.validatePositiveFiniteFp16(stage[0..take]);
         try buf.upload(done, stage[0..take]);
         done += take;
     }
@@ -263,23 +290,38 @@ pub fn loadLayerFromDir(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, di
 
     const e13 = w13.hdr.layers[layer_idx];
     const e2 = w2.hdr.layers[layer_idx];
-    const sp13 = routedW13Bytes(e13.bits_x2);
-    const sp2 = routedW2Bytes(e2.bits_x2);
+    const w13_idx = (w13.hdr.version == v27.version_v2);
+    const w2_idx = (w2.hdr.version == v27.version_v2);
+    const sp13: RoutedSpan = if (w13_idx) blk: {
+        var desc: [v27.index_bytes]u8 = undefined;
+        const got = try w13.file.readPositionalAll(io, &desc, e13.byte_offset);
+        if (got != desc.len) return error.UnexpectedEof;
+        const lay = try v27.validateV2Index(kind_w13, &desc, e13.byte_size);
+        break :blk .{ .q_bytes = lay.routed_q_bytes, .rs_bytes = lay.routed_rs_bytes };
+    } else routedW13Bytes(e13.bits_x2);
+    const sp2: RoutedSpan = if (w2_idx) blk: {
+        var desc: [v27.index_bytes]u8 = undefined;
+        const got = try w2.file.readPositionalAll(io, &desc, e2.byte_offset);
+        if (got != desc.len) return error.UnexpectedEof;
+        const lay = try v27.validateV2Index(kind_w2, &desc, e2.byte_size);
+        break :blk .{ .q_bytes = lay.routed_q_bytes, .rs_bytes = lay.routed_rs_bytes };
+    } else routedW2Bytes(e2.bits_x2);
 
-    var w13_q = try uploadFileSpan(gpa, io, w13.file, d, e13.byte_offset, sp13.q_bytes);
+    var w13_q = try uploadFileSpan(gpa, io, w13.file, d, e13.byte_offset, sp13.q_bytes, false);
     errdefer w13_q.free();
-    var w13_rs = try uploadFileSpan(gpa, io, w13.file, d, e13.byte_offset + sp13.q_bytes, sp13.rs_bytes);
+    var w13_rs = try uploadFileSpan(gpa, io, w13.file, d, e13.byte_offset + sp13.q_bytes, sp13.rs_bytes, w13_idx);
     errdefer w13_rs.free();
-    var w2_q = try uploadFileSpan(gpa, io, w2.file, d, e2.byte_offset, sp2.q_bytes);
+    var w2_q = try uploadFileSpan(gpa, io, w2.file, d, e2.byte_offset, sp2.q_bytes, false);
     errdefer w2_q.free();
-    var w2_rs = try uploadFileSpan(gpa, io, w2.file, d, e2.byte_offset + sp2.q_bytes, sp2.rs_bytes);
+    var w2_rs = try uploadFileSpan(gpa, io, w2.file, d, e2.byte_offset + sp2.q_bytes, sp2.rs_bytes, w2_idx);
     errdefer w2_rs.free();
 
     // Pre-initialize shared QTIP runtime & fixed-address scratch at layer 0 (outside any CUDA graph capture!).
     if (layer_idx == 0) {
-        _ = try ensureRuntime(d, w13.hdr.lut_hyb2048, @max(default_max_n, maxNFromEnv()));
-        std.log.info("thor_qtip: dual-resident Had-64 QTIP decode MoE active (variant={s}, dir={s}, max_n={d}, L0 w13={d}/2b w2={d}/2b)", .{
-            @tagName(variant), dir, maxNFromEnv(), e13.bits_x2, e2.bits_x2,
+        const rt = try ensureRuntime(d, w13.hdr.lut_hyb2048, @max(default_max_n, maxNFromEnv()));
+        if ((w13_idx or w2_idx) and rt.v27_k == null) return error.OptionNotBuilt;
+        std.log.info("thor_qtip: dual-resident Had-64 QTIP decode MoE active (variant={s}, dir={s}, max_n={d}, L0 w13={d}/2b[v{d}] w2={d}/2b[v{d}], v27={})", .{
+            @tagName(variant), dir, maxNFromEnv(), e13.bits_x2, w13.hdr.version, e2.bits_x2, w2.hdr.version, v27.qtipV27Enabled() or w13_idx or w2_idx,
         });
     }
 
@@ -290,6 +332,8 @@ pub fn loadLayerFromDir(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, di
         .w2_rs = w2_rs,
         .w13_bits_x2 = @intCast(e13.bits_x2),
         .w2_bits_x2 = @intCast(e2.bits_x2),
+        .w13_indexed = w13_idx,
+        .w2_indexed = w2_idx,
         .layer_idx = @intCast(layer_idx),
         .lut_hyb2048 = w13.hdr.lut_hyb2048,
     };
@@ -304,6 +348,7 @@ pub const ScratchLayout = struct {
     x_sc_off: usize,
     inter_off: usize,
     amax_off: usize,
+    inter_had_off: usize,
     total_bytes: usize,
 
     pub fn compute(max_n: usize) ScratchLayout {
@@ -313,12 +358,14 @@ pub const ScratchLayout = struct {
         const x_sc_off = align256(x_had_off + cap_n * 1024 * 4);
         const inter_off = align256(x_sc_off + cap_n * 4);
         const amax_off = align256(inter_off + max_pairs * moe_i * 4);
-        const total_bytes = align256(amax_off + max_pairs * 4);
+        const inter_had_off = align256(amax_off + max_pairs * 4);
+        const total_bytes = align256(inter_had_off + max_pairs * moe_i * 2); // __half2 [max_pairs, 256] == 512 KiB @ M=64
         return .{
             .x_had_off = x_had_off,
             .x_sc_off = x_sc_off,
             .inter_off = inter_off,
             .amax_off = amax_off,
+            .inter_had_off = inter_had_off,
             .total_bytes = total_bytes,
         };
     }
@@ -331,6 +378,7 @@ pub const Runtime = struct {
     had64_prerot: Function,
     w13: [4][3]Function,
     w2: [4][3]Function,
+    v27_k: ?v27.V27Kernels = null,
     lut256: DeviceBuffer,
     scratch: DeviceBuffer,
     layout: ScratchLayout,
@@ -372,6 +420,7 @@ pub const Runtime = struct {
             .had64_prerot = had64,
             .w13 = w13,
             .w2 = w2,
+            .v27_k = v27.V27Kernels.tryLoad(mod),
             .lut256 = lut256,
             .scratch = scratch,
             .layout = layout,
@@ -406,18 +455,82 @@ pub const Runtime = struct {
             return error.BadQtipHeader;
         }
 
-        const m_tile = selectMTile(n);
-        const mt_idx = mTileIndex(m_tile);
+        const use_v27 = v27.shouldUseV27(v27.qtipV27Enabled(), n, layer.w13_indexed, layer.w2_indexed);
         const pairs = n * slots;
-
-        // Route only routed experts 0..255 into TensorFold's grouped plan (shared slot id=256 is automatically skipped).
-        try router.route(stream, picks, pairs, num_routed, m_tile, plan);
-        const max_items = grouped.maxItems(pairs, num_routed, m_tile);
-
         const d_x_had = self.scratch.ptr + self.layout.x_had_off;
         const d_x_sc = self.scratch.ptr + self.layout.x_sc_off;
         const d_inter = self.scratch.ptr + self.layout.inter_off;
         const d_amax = self.scratch.ptr + self.layout.amax_off;
+
+        if (use_v27) {
+            const vk = self.v27_k orelse return error.OptionNotBuilt;
+            const m_tile = v27.selectMTileV27(n);
+            const mt_idx = v27.mTileIndexV27(m_tile);
+            const t13 = try v27.tagIndexV27(layer.w13_bits_x2, layer.w13_indexed);
+            const t2 = try v27.tagIndexV27(layer.w2_bits_x2, layer.w2_indexed);
+            try router.route(stream, picks, pairs, num_routed, m_tile, plan);
+            const max_items = grouped.maxItems(pairs, num_routed, m_tile);
+
+            // 1. Sylvester Had-64 pre-rotation of X [n, 2048] + free zeroing of inter_amax [n * routed_k].
+            {
+                var a: launch_.Args = .{};
+                a.add(x_bf16);
+                a.add(d_x_had);
+                a.add(d_x_sc);
+                a.add(d_amax);
+                a.add(@as(i32, @intCast(n)));
+                a.add(@as(i32, @intCast(routed_k)));
+                try launch_.launch(vk.had64_prerot, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = 1024 } }, stream, &a);
+            }
+            // 2. Stage 1: sm_110a V27 batched W13 (`w4_frag` direct reg MMA-A, M_TILE in {4,8,16,32}).
+            {
+                var a: launch_.Args = .{};
+                a.add(d_x_had);
+                a.add(d_x_sc);
+                a.add(layer.w13_q.ptr);
+                a.add(layer.w13_rs.ptr);
+                a.add(self.lut256.ptr);
+                a.add(plan.items);
+                a.add(plan.counts);
+                a.add(plan.members);
+                a.add(d_inter);
+                a.add(d_amax);
+                a.add(@as(i32, @intCast(slots)));
+                try launch_.launch(vk.w13[t13][mt_idx], .{ .grid = .{ .x = 32, .y = @intCast(max_items), .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+            }
+            // 3. Stage 2: single-pass inter_had64 + sm_110a V27 batched W2 (`w4_frag` + XOR s_I).
+            {
+                const d_inter_had = self.scratch.ptr + self.layout.inter_had_off;
+                const routed_pairs = n * routed_k;
+                {
+                    var ha: launch_.Args = .{};
+                    ha.add(d_inter);
+                    ha.add(d_amax);
+                    ha.add(d_inter_had);
+                    ha.add(@as(i32, @intCast(routed_pairs)));
+                    try launch_.launch(vk.inter_had64, .{ .grid = .{ .x = @intCast(routed_pairs), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, stream, &ha);
+                }
+                var a: launch_.Args = .{};
+                a.add(d_inter_had);
+                a.add(d_amax);
+                a.add(layer.w2_q.ptr);
+                a.add(layer.w2_rs.ptr);
+                a.add(self.lut256.ptr);
+                a.add(plan.items);
+                a.add(plan.counts);
+                a.add(plan.members);
+                a.add(y_f32);
+                try launch_.launch(vk.w2[t2][mt_idx], .{ .grid = .{ .x = 16, .y = @intCast(max_items), .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+            }
+            return;
+        }
+
+        const m_tile = selectMTile(n);
+        const mt_idx = mTileIndex(m_tile);
+
+        // Route only routed experts 0..255 into TensorFold's grouped plan (shared slot id=256 is automatically skipped).
+        try router.route(stream, picks, pairs, num_routed, m_tile, plan);
+        const max_items = grouped.maxItems(pairs, num_routed, m_tile);
 
         // 1. Sylvester Had-64 pre-rotation of X [n, 2048] + free zeroing of inter_amax [n * routed_k].
         {
@@ -587,4 +700,48 @@ test "V19 opt-in OSAQ10 QTIP variant selector preserves optA default and resolve
     const osaq_names = filenamesFor(.osaq10);
     try t.expectEqualStrings("q4_qtip_w13_w21_osaq10_tp1.bin", osaq_names.w13);
     try t.expectEqualStrings("q4_qtip_w2_w21_osaq10_tp1.bin", osaq_names.w2);
+}
+
+test "V27 D1: osaq295 variant resolution, v2 header parse, and thor_qtip_v27 tests" {
+    _ = v27;
+    const t = std.testing;
+    try t.expectEqual(Variant.optA, resolveVariantEx(null, null, null));
+    try t.expectEqual(Variant.osaq10, resolveVariantEx("0", "osaq10", null));
+    try t.expectEqual(Variant.osaq295, resolveVariantEx("1", null, null));
+    try t.expectEqual(Variant.osaq295, resolveVariantEx("1", "osaq10", null));
+    try t.expectEqual(Variant.osaq295, resolveVariantEx(null, "osaq295", null));
+    try t.expectEqual(Variant.osaq295, resolveVariantEx(null, null, "OSAQ295"));
+    const n295 = filenamesFor(.osaq295);
+    try t.expectEqualStrings("q4_qtip_w13_osaq295_tp1.bin", n295.w13);
+    try t.expectEqualStrings("q4_qtip_w2_osaq295_tp1.bin", n295.w2);
+
+    var hdr: QtipMoeFileHdr = .{
+        .magic = magic,
+        .version = v27.version_v2,
+        .kind = kind_w13,
+        .num_layers = num_layers,
+        .num_routed = num_routed,
+        .num_shared = num_shared,
+        .moe_I = moe_i,
+        .hidden_size = hidden_size,
+        .had_size = had_size,
+        .lut_mode = lut_mode_hyb2048,
+        .flags = 1,
+        .reserved = .{ 0, 0 },
+        .lut_hyb2048 = @splat(0x3c00_3c00),
+        .layers = undefined,
+    };
+    var off: u64 = @sizeOf(QtipMoeFileHdr);
+    const sz: u64 = v27.index_bytes + (256 * 8192 * 6 + 7 * 8192) * 16 + 257 * 2048;
+    for (0..num_layers) |l| {
+        hdr.layers[l] = .{ .byte_offset = off, .byte_size = sz, .bits_x2 = 7, .flags = 1 };
+        off += sz;
+    }
+    const parsed = try QtipMoeFileHdr.parse(std.mem.asBytes(&hdr), kind_w13, off);
+    try t.expectEqual(@as(u32, 2), parsed.version);
+    try t.expectError(error.BadQtipHeader, QtipMoeFileHdr.parse(std.mem.asBytes(&hdr), kind_w13, off - 1));
+    try t.expectError(error.BadQtipHeader, QtipMoeFileHdr.parse(std.mem.asBytes(&hdr), kind_w13, off + 1));
+    var bad = hdr;
+    bad.layers[0].bits_x2 = 6;
+    try t.expectError(error.BadQtipHeader, QtipMoeFileHdr.parse(std.mem.asBytes(&bad), kind_w13, off));
 }

@@ -34,10 +34,11 @@ pub fn c8PipeEnabled() bool {
     return c8PipeEnabledForEnv(v, m);
 }
 
-/// True iff `cuda_moe_native` should keep small-batch `M = 1..16` on `tile=16` zero-bank-conflict `nat16_v26`,
-/// leaving `M >= 32` (`C32`/`C64` and `b36_min_rows=32`) on the untouched V26 `b36_32` (`tile=32`) fast path.
-pub fn c8MoeUseTile16For(c8_pipe_on: bool, n: usize, has_nat16_v26: bool) bool {
-    return c8_pipe_on and has_nat16_v26 and n >= 1 and n <= 16;
+/// True iff `cuda_moe_native` should keep active small-batch `C8` multi-lane decode
+/// (`2 <= lanes <= max_b` AND `1 <= n <= 16`) on `tile=16` zero-bank-conflict `nat16_v26`,
+/// strictly leaving `C32`/`C64` (`lanes > max_b`), solo (`lanes <= 1`), and `n > 16` on untouched V26 `b36_32` (`tile=32`).
+pub fn c8MoeUseTile16For(c8_pipe_on: bool, n: usize, lanes: usize, has_nat16_v26: bool) bool {
+    return c8_pipe_on and has_nat16_v26 and lanes >= 2 and lanes <= max_b and n >= 1 and n <= 16;
 }
 
 /// Returns slim D2H byte count (`rows * 16 B`) for greedy-only `drawsManyEx` when `TF_THOR_V27_C8_PIPE=1`,

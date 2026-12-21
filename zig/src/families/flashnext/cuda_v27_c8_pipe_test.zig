@@ -17,14 +17,26 @@ test "V27 C1: TF_THOR_V27_C8_PIPE defaults OFF and policy helpers preserve V26 i
     try t.expect(c8.c8PipeEnabledFor(" true "));
     try t.expect(c8.c8PipeEnabledFor("ON"));
 
-    try t.expect(!c8.c8MoeUseTile16For(false, 8, true));
-    try t.expect(c8.c8MoeUseTile16For(true, 1, true));
-    try t.expect(c8.c8MoeUseTile16For(true, 16, true));
-    try t.expect(!c8.c8MoeUseTile16For(true, 17, true));
-    try t.expect(!c8.c8MoeUseTile16For(true, 32, true));
-    try t.expect(!c8.c8MoeUseTile16For(true, 40, true));
-    try t.expect(!c8.c8MoeUseTile16For(true, 64, true));
-    try t.expect(!c8.c8MoeUseTile16For(true, 8, false));
+    // Strictly requires BOTH guards: 1 <= n <= 16 AND 2 <= lanes <= max_b (8)
+    try t.expect(!c8.c8MoeUseTile16For(false, 8, 8, true));
+    try t.expect(c8.c8MoeUseTile16For(true, 1, 2, true));
+    try t.expect(c8.c8MoeUseTile16For(true, 8, 8, true));
+    try t.expect(c8.c8MoeUseTile16For(true, 16, 8, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 0, 8, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 17, 8, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 32, 8, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 40, 8, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 64, 8, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 8, 8, false));
+    // Strictly excludes C32/C64 (lanes > max_b) and solo (lanes <= 1)
+    try t.expect(!c8.c8MoeUseTile16For(true, 8, 0, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 8, 1, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 16, 1, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 16, 9, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 16, 32, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 16, 64, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 32, 32, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 64, 64, true));
 
     try t.expectEqual(@as(usize, 0), c8.c8DrawBatchSlimBytesFor(false, true, 0, 40));
     try t.expectEqual(@as(usize, 640), c8.c8DrawBatchSlimBytesFor(true, true, 0, 40));
