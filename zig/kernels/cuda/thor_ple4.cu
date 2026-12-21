@@ -402,3 +402,41 @@ tf_thor_ple4_pipe_step(
     d_pos[2] = 0;
     d_pos[3] = 0;
 }
+
+// V27 Track C1 (`TF_THOR_V27_C8_PIPE=1`): 1-warp GPU state advance between consecutive
+// pipelined B=2..8 greedy plain decode rounds (zero host sync, zero H2D upload).
+// Advances per-lane 3-gram PLE history (`d_lane_prev [B*2]`), copies greedy argmax winners
+// from `cand_f32 [B, 4]` into `d_ids [B]`, increments `d_pos [B*4]` (`d_pos[4*b] += 1`),
+// and increments attention lane-table `shift` & `pos` in-place (attn64 LaneMeta or legacy).
+extern "C" __global__ void __launch_bounds__(32)
+tf_thor_ple4_pipe_step_b8(
+    const float* __restrict__ cand_f32,    // [B, 4] direct_best_out ([2] = bitcast i32 tok)
+    int32_t* __restrict__ d_ids,           // [B] Scratch.ids
+    int32_t* __restrict__ d_pos,           // [B * 4] Scratch.pos (16B stride per lane)
+    int32_t* __restrict__ d_lane_prev,     // [B * 2] {p2, p1} per lane in s.lanes_dev
+    int32_t* __restrict__ d_attn_meta,     // nullable: attn64 LaneMeta* or legacy lanes_tab ints
+    int32_t attn_mode,                     // 0=none, 1=attn64 LaneMeta (40B/lane), 2=legacy (lanes_n=32)
+    int32_t B,                             // 1..8
+    int32_t vocab_limit
+) {
+    const int b = static_cast<int>(threadIdx.x);
+    if (blockIdx.x != 0 || b >= B) return;
+    const int32_t ran_tok = d_ids[b];
+    d_lane_prev[b * 2 + 0] = d_lane_prev[b * 2 + 1];
+    d_lane_prev[b * 2 + 1] = ran_tok;
+    int32_t best = __float_as_int(cand_f32[b * 4 + 2]);
+    if (best < 0 || best >= vocab_limit) best = 0;
+    d_ids[b] = best;
+    d_pos[b * 4 + 0] += 1;
+    if (d_attn_meta) {
+        if (attn_mode == 1) {
+            // cuda_thor_attn_lanes.LaneMeta: 40 B = 10 i32s; shift @ byte 20 (idx 5), pos @ byte 24 (idx 6)
+            d_attn_meta[b * 10 + 5] += 1;
+            d_attn_meta[b * 10 + 6] += 1;
+        } else if (attn_mode == 2) {
+            // cuda_batch_lanes.putLane: shift @ b, pos @ 32 + b (lanes_n = 32)
+            d_attn_meta[b] += 1;
+            d_attn_meta[32 + b] += 1;
+        }
+    }
+}

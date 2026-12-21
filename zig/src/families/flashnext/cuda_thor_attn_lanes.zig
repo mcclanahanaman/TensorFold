@@ -320,6 +320,7 @@ pub fn stageAttn64(pass: anytype) !void {
     const ptrs: []u64 = @alignCast(std.mem.bytesAsSlice(u64, tab[0..ptrs_bytes]));
     const metas: []LaneMeta = @alignCast(std.mem.bytesAsSlice(LaneMeta, tab[meta_off .. meta_off + meta_bytes]));
     const rlane: []i32 = @alignCast(std.mem.bytesAsSlice(i32, tab[rlane_off .. rlane_off + rlane_bytes]));
+    @memset(rlane, -1);
     var row0: usize = 0;
     for (pass.lanes, 0..) |l, i| {
         for (0..l.seq.kc.len) |ai| {
@@ -372,13 +373,18 @@ pub fn attn64(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
         for ([_]usize{ n, h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half }) |v| a.add(cint(v));
         try cuda.launch.launch(k64.prep, .{ .grid = .{ .x = @intCast(cdiv(n, 4)), .y = @intCast(h.q + h.kv + wt.index_heads + 1), .z = 1 }, .block = .{ .x = 128 } }, pass.stream, &a);
     }
+    const PassT = switch (@typeInfo(@TypeOf(pass))) {
+        .pointer => |ptr| ptr.child,
+        else => @TypeOf(pass),
+    };
+    const eff_max_rows: usize = @max(max_rows, if (comptime @hasField(PassT, "lanes_widest_cap")) pass.lanes_widest_cap else 0);
     // 2. QSA pool
     {
         var a: cuda.Args = .{};
         for ([_]u64{ lp, meta, lw.ik_scale.ptr, s.inv }) |p| a.add(p);
         a.add(wt.eps);
         for ([_]usize{ wt.index_dim, wt.half, wt.index_ratio }) |v| a.add(cint(v));
-        try cuda.launch.launch(k64.pool, .{ .grid = .{ .x = @intCast(max_rows / wt.index_ratio + 2), .y = @intCast(n_lanes), .z = 1 }, .block = .{ .x = 128 } }, pass.stream, &a);
+        try cuda.launch.launch(k64.pool, .{ .grid = .{ .x = @intCast(eff_max_rows / wt.index_ratio + 2), .y = @intCast(n_lanes), .z = 1 }, .block = .{ .x = 128 } }, pass.stream, &a);
     }
     // 3. QSA scores (grid rounded to 64-block score_grid buckets so SharedKey graphs never replay with a stale grid)
     if (max_blocks > 0) {
@@ -388,23 +394,40 @@ pub fn attn64(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
         for ([_]usize{ nb, wt.index_ratio, wt.index_top }) |v| a.add(cint(v));
         try cuda.launch.launch(k64.scores, .{ .grid = .{ .x = @intCast(grid_x), .y = 1, .z = @intCast(n_lanes) }, .block = .{ .x = 128 } }, pass.stream, &a);
     }
-    // 4. QSA radix select (V21 Strike 4D opt-in: 1-pass register-cached 16K/64K warp-aggregated Top-512)
+    // 4. QSA radix select (V27 Track A1 zero-MATCH.ANY Top-512 when enabled; else V21 Strike 4D / legacy)
     {
         var a: cuda.Args = .{};
         for ([_]u64{ scores, meta, rlane, s.qids, s.qnk, s.qspr }) |p| a.add(p);
         for ([_]usize{ nb, wt.index_idw, wt.index_top, wt.index_ratio }) |v| a.add(cint(v));
-        const tier = chooseSelectTier(v21QsaTop512Enabled(), max_blocks, k64.select_v21_16k != null, k64.select_v21_64k != null);
-        const sel_fn = switch (tier) {
-            .v21_64k_512 => k64.select_v21_64k.?,
-            .v21_16k_256 => k64.select_v21_16k.?,
-            .legacy_128 => k64.select,
+        var v27_done = false;
+        const KSel = switch (@typeInfo(@TypeOf(pass.k))) {
+            .pointer => |ptr| ptr.child,
+            else => @TypeOf(pass.k),
         };
-        const sel_blk: u32 = switch (tier) {
-            .v21_64k_512 => 512,
-            .v21_16k_256 => 256,
-            .legacy_128 => 128,
-        };
-        try cuda.launch.launch(sel_fn, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = sel_blk } }, pass.stream, &a);
+        if (comptime @hasField(KSel, "thor_select")) {
+            if (@import("cuda_thor_select.zig").v27QsaTop512Enabled()) {
+                if (pass.k.thor_select) |ts| {
+                    if (ts.hasV27LanesTop512()) {
+                        try ts.runV27LanesTop512(pass.stream, &a, n, max_blocks);
+                        v27_done = true;
+                    }
+                }
+            }
+        }
+        if (!v27_done) {
+            const tier = chooseSelectTier(v21QsaTop512Enabled(), max_blocks, k64.select_v21_16k != null, k64.select_v21_64k != null);
+            const sel_fn = switch (tier) {
+                .v21_64k_512 => k64.select_v21_64k.?,
+                .v21_16k_256 => k64.select_v21_16k.?,
+                .legacy_128 => k64.select,
+            };
+            const sel_blk: u32 = switch (tier) {
+                .v21_64k_512 => 512,
+                .v21_16k_256 => 256,
+                .legacy_128 => 128,
+            };
+            try cuda.launch.launch(sel_fn, .{ .grid = .{ .x = @intCast(n), .y = 1, .z = 1 }, .block = .{ .x = sel_blk } }, pass.stream, &a);
+        }
     }
     // 5. NVFP4 split-KV attention chunks
     {

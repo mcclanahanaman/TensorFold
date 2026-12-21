@@ -5034,3 +5034,5 @@ tf_dspark16_attn_splitk_ring_batch_sink(
 }
 
 } // extern "C"
+
+#include "thor_dspark16_v27_tree.cuh"

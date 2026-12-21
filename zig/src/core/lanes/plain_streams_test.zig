@@ -98,3 +98,126 @@ test "plain sharing: synchronous streams equal pipelined solo and keep the lone 
         };
     };
 }
+
+test "V27 C1: B=1 -> B=8 -> B=4 -> B=1 & mid-batch EOS queue_many exact token equivalence" {
+    const QmWatch = struct {
+        var inner_queue: *const fn (*anyopaque, *sm.Stream, be.Feed, u64) anyerror!u64 = undefined;
+        var qm_calls: usize = 0;
+        var max_qm_b: usize = 0;
+        var saw_b8: bool = false;
+        var saw_b4: bool = false;
+
+        fn queueMany(
+            ptr: *anyopaque,
+            ss: []const *sm.Stream,
+            feeds: []const be.Feed,
+            positions: []const u64,
+            out_handles: []u64,
+        ) !bool {
+            if (ss.len < 2 or ss.len > 8) return false;
+            // Mimic shouldSkipFinalBatchQueue: skip queuing a wasted step when any stream is on its final token
+            for (ss) |s| if (s.budgetLeft() <= 1) return false;
+            qm_calls += 1;
+            max_qm_b = @max(max_qm_b, ss.len);
+            if (ss.len == 8) saw_b8 = true;
+            if (ss.len == 4) saw_b4 = true;
+            for (ss, feeds, positions, out_handles) |s, fd, pos, *oh| {
+                oh.* = try inner_queue(ptr, s, fd, pos);
+            }
+            return true;
+        }
+    };
+
+    const RunOut = struct {
+        lens: [8]usize = @splat(0),
+        toks: [8][40]u32 = undefined,
+        qm_calls: usize = 0,
+        saw_b8: bool = false,
+        saw_b4: bool = false,
+    };
+
+    const runScenario = struct {
+        fn go(enable_qm: bool, sampled: bool) !RunOut {
+            var target: fake.Fake = .{ .gpa = a };
+            defer target.deinit();
+            var backend = target.backend();
+            var hooks = backend.vtable.*;
+            QmWatch.inner_queue = hooks.queue;
+            QmWatch.qm_calls = 0;
+            QmWatch.max_qm_b = 0;
+            QmWatch.saw_b8 = false;
+            QmWatch.saw_b4 = false;
+            if (enable_qm) hooks.queue_many = QmWatch.queueMany;
+            backend.vtable = &hooks;
+
+            var cfg = try setup.Config.init(a, .{
+                .plain_share = true,
+                .gpu_tokens = true,
+                .hidden_rows = true,
+                .batch_rows = 8,
+                .max_streams = 8,
+            }, 16, 15);
+            defer cfg.deinit(a);
+            var clock: fake.FixedClock = .{};
+            var engine = Engine.init(a, &cfg, backend, clock.clock());
+            defer engine.deinit();
+
+            const prompt = [_]u32{ 1, 5, 9, 2, 8, 3, 7, 4, 6, 10 };
+            // Budgets create exact transitions: B=1 (solo warmup) -> B=8 -> B=4 (4 finish early) -> B=1 (last survivor)
+            const budgets = [8]u32{ 36, 12, 12, 12, 12, 24, 24, 24 };
+            var streams: [8]sm.Stream = undefined;
+            for (&streams, 0..) |*s, i| {
+                // Stream 5 also carries an early stop token matching fake's deterministic sequence to exercise mid-batch EOS!
+                s.* = try sm.Stream.init(a, .{
+                    .id = "v27c8",
+                    .prompt = prompt[0 .. 3 + (i % 5)],
+                    .max_new = budgets[i],
+                    .drafts = false,
+                    .sampling = if (sampled) .{ .seed = 100 + i, .temperature = 0.7, .top_k = 16, .top_p = 0.95 } else null,
+                });
+            }
+            defer for (&streams) |*s| s.deinit(a);
+
+            // Start B=1 solo for 3 steps, then burst in streams 1..7 -> B=8!
+            try engine.addStream(&streams[0]);
+            for (0..3) |_| try engine.step();
+            var batch7: [7]*sm.Stream = undefined;
+            for (1..8) |i| batch7[i - 1] = &streams[i];
+            var errs: [7]?anyerror = @splat(null);
+            var done: [7]bool = @splat(false);
+            engine.addStreams(&batch7, &errs, &done);
+            for (errs) |err| if (err) |e| return e;
+
+            var steps: usize = 0;
+            while (engine.activeCount() > 0) : (steps += 1) {
+                if (steps > 256) return error.RoundLoopDidNotFinish;
+                try engine.step();
+            }
+
+            var out: RunOut = .{
+                .qm_calls = QmWatch.qm_calls,
+                .saw_b8 = QmWatch.saw_b8,
+                .saw_b4 = QmWatch.saw_b4,
+            };
+            for (&streams, 0..) |*s, i| {
+                out.lens[i] = s.emitted().len;
+                try std.testing.expectEqual(@as(usize, budgets[i]), out.lens[i]);
+                @memcpy(out.toks[i][0..out.lens[i]], s.emitted());
+            }
+            return out;
+        }
+    }.go;
+
+    for ([_]bool{ false, true }) |sampled| {
+        const base = try runScenario(false, sampled);
+        const v27_res = try runScenario(true, sampled);
+        try std.testing.expectEqual(@as(usize, 0), base.qm_calls);
+        try std.testing.expect(v27_res.qm_calls > 10);
+        try std.testing.expect(v27_res.saw_b8);
+        try std.testing.expect(v27_res.saw_b4);
+        for (0..8) |i| {
+            try std.testing.expectEqual(base.lens[i], v27_res.lens[i]);
+            try std.testing.expectEqualSlices(u32, base.toks[i][0..base.lens[i]], v27_res.toks[i][0..v27_res.lens[i]]);
+        }
+    }
+}

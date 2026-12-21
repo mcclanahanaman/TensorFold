@@ -153,8 +153,13 @@ pub fn once(self: anytype, lw: *const Layer, layer: usize, li: usize) !bool {
     if (rec != null and !any_state_out and (sfmt != .f32 or any_recover or !keeps or self.lanes.len > gdn_lanes_max or widest >= 64)) {
         const r = rec.?;
         if (has_dev and r.lanes_front_dev != null and r.lanes_chain_dev != null and r.lanes_keep_shift_dev != null) {
+            const SelfT = switch (@typeInfo(@TypeOf(self))) {
+                .pointer => |ptr| ptr.child,
+                else => @TypeOf(self),
+            };
+            const eff_widest: usize = @max(widest, if (comptime @hasField(SelfT, "lanes_widest_cap")) self.lanes_widest_cap else 0);
             const dev_base = s.lanes_dev;
-            try r.lanesFrontDev(self.stream, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb, widest, self.lanes.len, dev_base + parts.dev_front_off + li * parts.dev_front_stride);
+            try r.lanesFrontDev(self.stream, lw.cw.ptr, lw.a_log.ptr, lw.dt.ptr, s.gq, s.gk, s.gv, s.ggb, eff_widest, self.lanes.len, dev_base + parts.dev_front_off + li * parts.dev_front_stride);
             try r.lanesChainDevFmt(self.stream, s.gq, s.gk, s.gv, s.ggb, s.ys, self.lanes.len, dev_base + parts.dev_recover_off + li * parts.dev_recover_stride, sfmt);
             try r.lanesKeepShiftDev(self.stream, self.lanes.len, dev_base + parts.dev_keep_off + li * parts.dev_keep_stride);
             return true;

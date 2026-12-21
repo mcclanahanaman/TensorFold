@@ -477,14 +477,38 @@ pub fn Ops(comptime Tri: type) type {
             if (!mtp.rowsOk(n)) return error.WindowTooWide;
             if (seq.fed + n > seq.cap) return error.PromptTooLong;
             if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads; // its spares swap with the sequence's states
-            d.settle(seq);
-            const keeps = try o.lateBefore(seq, d, n);
+            if (d.open and d.padded_rows > d.rows) {
+                try o.rollback(seq, d, d.rows);
+            } else {
+                d.settle(seq);
+            }
+            const host_logits = @import("cuda_batch_state.zig").verifyHostLogits();
+            const pad_m = window_graph.v27SoloQsaShouldPad(
+                window_graph.v27QsaGraphBucketEnabled(),
+                seq.fed,
+                n,
+                seq.cap,
+                d.layout.rows,
+                d.log != null,
+                d.pending,
+                batch.late_rows,
+                host_logits,
+            );
+            const run_n = pad_m orelse n;
+            const keeps = try o.lateBefore(seq, d, run_n);
             d.fed0 = seq.fed;
             d.rows = n;
+            d.padded_rows = if (pad_m != null) run_n else 0;
             d.history = seq.history;
             @memcpy(d.ids[0..n], ids);
-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits(), .head_k = d.head_k };
-            try verifyTail(o, seq, d, ids, hooks, keeps);
+            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = host_logits, .head_k = d.head_k };
+            if (pad_m != null) {
+                var padded_ids: [mtp.max_rows]u32 = @splat(0);
+                @memcpy(padded_ids[0..n], ids);
+                try verifyTail(o, seq, d, padded_ids[0..run_n], hooks, keeps);
+            } else {
+                try verifyTail(o, seq, d, ids, hooks, keeps);
+            }
             d.open = keeps;
         }
 
@@ -581,7 +605,8 @@ pub fn Ops(comptime Tri: type) type {
             if (o.main) |m| return m.rollback(m.ptr, seq, d, keep);
             o.e.round_graph.clear();
             if (keep == 0 or keep > d.rows) return error.CannotRewind;
-            if (keep == d.rows) return d.settle(seq);
+            const ran_rows = @max(d.rows, d.padded_rows);
+            if (keep == ran_rows) return d.settle(seq);
             if (!d.open) return error.CannotRewind;
             const e = o.e;
             const s = if (e.batch_s) |*bs| bs else return error.CannotRewind;
@@ -605,11 +630,13 @@ pub fn Ops(comptime Tri: type) type {
                 }
                 d.keptLate(keep);
                 d.rows = keep;
+                d.padded_rows = 0;
                 d.open = false;
                 return;
             }
             try roll.replay(e, s, seq, d, keep);
             d.rows = keep;
+            d.padded_rows = 0;
             d.open = false;
         }
 

@@ -208,6 +208,7 @@ pub fn Snaps(comptime Cuda: type) type {
                 p.* = null;
                 return x;
             };
+            if (l.draft) |*d| if (d.open and d.padded_rows > d.rows) try self.ops().rollback(&l.seq, d, d.rows);
             if (l.seq.fed != at) return error.NotAtMark;
             // pending DeltaNet rows into the states first: a snapshot holds them as they stand
             if (l.draft) |*d| {

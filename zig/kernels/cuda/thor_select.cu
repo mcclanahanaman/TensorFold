@@ -2094,3 +2094,5 @@ __device__ __forceinline__ void select_row_v24_top512(const float* __restrict__ 
 TF_THOR_SELECT_V24_TOP512(256, 16, 4)
 TF_THOR_SELECT_V24_TOP512(512, 16, 2)
 TF_THOR_SELECT_V24_TOP512(1024, 16, 1)
+
+#include "thor_select_v27_stream.cuh"

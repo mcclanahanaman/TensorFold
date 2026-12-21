@@ -88,6 +88,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
                     if (dev_ok and rec.batch_copy_u4_dev != null) {
                         var widest: usize = 0;
                         for (self.lanes) |l| widest = @max(widest, l.rows);
+                        if (comptime @hasField(@TypeOf(self.*), "lanes_widest_cap")) widest = @max(widest, self.lanes_widest_cap);
                         try rec.batchCopyU4Dev(self.stream, s.lanes_dev + parts.dev_streams_off, widest * (wide * 2 / 16), self.lanes.len);
                     } else {
                         var copies: gdn_rec.CopyU4Batch = .{};

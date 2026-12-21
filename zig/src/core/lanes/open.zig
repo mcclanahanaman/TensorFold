@@ -292,6 +292,11 @@ fn openedMany(e: *Engine, ss: []const *Stream, errs: []?anyerror, hook: ?be.Comm
     var n_draft: usize = 0;
     var live_idx: [max_together_v15]usize = undefined;
     var n_live_ready: usize = 0;
+    var pipe_init_idx: [8]usize = undefined;
+    var pipe_init_ss: [8]*Stream = undefined;
+    var pipe_init_feeds: [8]Feed = undefined;
+    var pipe_init_pos: [8]u64 = undefined;
+    var pipe_init_n: usize = 0;
 
     for (ss, errs, 0..) |s, *x, i| {
         if (!active[i]) continue;
@@ -320,16 +325,54 @@ fn openedMany(e: *Engine, ss: []const *Stream, errs: []?anyerror, hook: ?be.Comm
             };
             n_draft += 1;
         } else if (e.cfg.pipelined and s.logprobs == null and s.grammar == null) {
-            e.queueNext(s, .{ .value = values[i] }) catch |err| {
-                x.* = err;
-                active[i] = false;
-                continue;
-            };
-            live_idx[n_live_ready] = i;
-            n_live_ready += 1;
+            if (e.backend.vtable.queue_many != null and pipe_init_n < 8) {
+                pipe_init_idx[pipe_init_n] = i;
+                pipe_init_ss[pipe_init_n] = s;
+                pipe_init_feeds[pipe_init_n] = .{ .value = values[i] };
+                pipe_init_pos[pipe_init_n] = s.cache_len + 1;
+                pipe_init_n += 1;
+            } else {
+                e.queueNext(s, .{ .value = values[i] }) catch |err| {
+                    x.* = err;
+                    active[i] = false;
+                    continue;
+                };
+                live_idx[n_live_ready] = i;
+                n_live_ready += 1;
+            }
         } else {
             live_idx[n_live_ready] = i;
             n_live_ready += 1;
+        }
+    }
+
+    if (pipe_init_n > 0) {
+        var batched_ok = false;
+        if (pipe_init_n >= 2) if (e.backend.vtable.queue_many) |qm| {
+            var out_h: [8]u64 = undefined;
+            if (qm(e.backend.ptr, pipe_init_ss[0..pipe_init_n], pipe_init_feeds[0..pipe_init_n], pipe_init_pos[0..pipe_init_n], out_h[0..pipe_init_n]) catch false) {
+                for (0..pipe_init_n) |k| {
+                    const s = pipe_init_ss[k];
+                    s.cache_len = pipe_init_pos[k];
+                    s.inflight = out_h[k];
+                    live_idx[n_live_ready] = pipe_init_idx[k];
+                    n_live_ready += 1;
+                }
+                batched_ok = true;
+            }
+        };
+        if (!batched_ok) {
+            for (0..pipe_init_n) |k| {
+                const idx_s = pipe_init_idx[k];
+                const s = pipe_init_ss[k];
+                e.queueNext(s, .{ .value = values[idx_s] }) catch |err| {
+                    errs[idx_s] = err;
+                    active[idx_s] = false;
+                    continue;
+                };
+                live_idx[n_live_ready] = idx_s;
+                n_live_ready += 1;
+            }
         }
     }
 

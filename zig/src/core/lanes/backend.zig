@@ -170,6 +170,8 @@ pub const Backend = struct {
         finals: ?*const fn (ptr: *anyopaque, streams: []const *Stream) anyerror!void = null,
         /// V20: optional post-first-token hook called right after Token 0 commits & flushes (before draft/release).
         post_first: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
+        /// V27-C1: optional batched 1-step-ahead async queue for B=2..8 greedy plain streams (returns false to fall back).
+        queue_many: ?*const fn (ptr: *anyopaque, ss: []const *Stream, feeds: []const Feed, positions: []const u64, out_handles: []u64) anyerror!bool = null,
     };
 
     /// One stream's prompt rows [start, end) of a round (`save`: the prompt's snapshot right after them).

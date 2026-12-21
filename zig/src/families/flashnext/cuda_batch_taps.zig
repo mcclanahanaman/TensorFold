@@ -145,7 +145,8 @@ pub fn stageDev(pass: anytype) !void {
     if (widest == 0) return;
     try pass.upload(s.lanes_dev + parts.dev_roll_off, slice);
     dev_staged_lanes_dev = s.lanes_dev;
-    dev_staged_widest = widest;
+    const widest_cap: usize = if (comptime @hasField(P, "lanes_widest_cap")) pass.lanes_widest_cap else 0;
+    dev_staged_widest = @max(widest, widest_cap);
 }
 
 /// The ring of the sequence numbered `gen` (never 0: the draft head's own views carry it).

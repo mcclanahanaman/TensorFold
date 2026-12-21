@@ -5,6 +5,7 @@ const mtp = @import("cuda_mtp.zig");
 const draw = @import("cuda_mtp_draw.zig");
 const vocab = @import("cuda_prompt_wt.zig").vocab;
 const environment = @import("sys").environment;
+const v27_c8_pipe = @import("cuda_v27_c8_pipe.zig");
 const full = @import("core").proposal_rows.Scores{ .vocab = vocab, .logical = vocab, .stride = vocab };
 pub const rows_max = mtp.round_rows;
 pub const vals_at = rows_max * 16;
@@ -23,14 +24,30 @@ pub const Batch = struct {
     scores: cuda.DeviceBuffer,
     host: []align(8) u8,
     on: bool,
+    slim_pin: ?cuda.HostBuffer = null,
+    slim_ev: ?cuda.Event = null,
     pub fn init(a: std.mem.Allocator, driver: *cuda.Driver, on: bool, columns: usize) !Batch {
         var b = try cuda.DeviceBuffer.alloc(driver, bytes);
         errdefer b.free();
         var scores = try cuda.DeviceBuffer.alloc(driver, @import("cuda_draft_draw.zig").scoreBytes(columns));
         errdefer scores.free();
-        return .{ .scores = scores, .device = b, .host = std.mem.sliceAsBytes(try a.alloc(u64, bytes / 8)), .on = on };
+        var slim_pin: ?cuda.HostBuffer = null;
+        var slim_ev: ?cuda.Event = null;
+        if (on and v27_c8_pipe.c8PipeEnabled()) {
+            slim_pin = cuda.HostBuffer.alloc(driver, vals_at) catch null;
+            if (slim_pin != null) {
+                slim_ev = cuda.Event.init(driver, false) catch blk: {
+                    slim_pin.?.free();
+                    slim_pin = null;
+                    break :blk null;
+                };
+            }
+        }
+        return .{ .scores = scores, .device = b, .host = std.mem.sliceAsBytes(try a.alloc(u64, bytes / 8)), .on = on, .slim_pin = slim_pin, .slim_ev = slim_ev };
     }
     pub fn deinit(b: *Batch, a: std.mem.Allocator) void {
+        if (b.slim_ev) |*ev| ev.deinit();
+        if (b.slim_pin) |*p| p.free();
         b.scores.free();
         b.device.free();
         a.free(std.mem.bytesAsSlice(u64, b.host));
@@ -72,9 +89,19 @@ pub fn drawsManyEx(h: *const mtp.Head, st: cuda.Stream, a: std.mem.Allocator, sc
     if (group and (greedy or k != 0)) {
         if (greedy and !pre_best) try h.best(st, scores, vocab, vocab, rows, b.device.ptr);
         if (k != 0) try h.topk(st, scores, vocab, vocab, rows, k, b.device.ptr + vals_at, b.device.ptr + cols_at);
-        try st.synchronize();
-        if (@import("cuda_head2.zig").current) |h2| h2.report(st);
-        try cuda.memory.download(st.d, b.device.ptr, b.host);
+        const slim_bytes = v27_c8_pipe.c8DrawBatchSlimBytesFor(v27_c8_pipe.c8PipeEnabled(), greedy, k, rows);
+        if (slim_bytes > 0 and slim_bytes <= vals_at and b.slim_pin != null and b.slim_ev != null) {
+            const dst = b.slim_pin.?.bytes[0..slim_bytes];
+            try st.d.check(st.d.api.cuMemcpyDtoHAsync_v2(dst.ptr, b.device.ptr, slim_bytes, st.handle), "cuMemcpyDtoHAsync_v2");
+            try b.slim_ev.?.record(st);
+            try b.slim_ev.?.synchronize();
+            @memcpy(b.host[0..slim_bytes], dst);
+            if (@import("cuda_head2.zig").current) |h2| h2.report(st);
+        } else {
+            try st.synchronize();
+            if (@import("cuda_head2.zig").current) |h2| h2.report(st);
+            try cuda.memory.download(st.d, b.device.ptr, b.host);
+        }
     }
     var row0: usize = 0;
     for (ds, sms, masks, outs) |d, sm, mask, out| {

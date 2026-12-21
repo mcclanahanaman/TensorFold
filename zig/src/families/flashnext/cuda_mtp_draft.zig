@@ -105,6 +105,8 @@ pub const Draft = struct {
     unused_history: [2]i64 = .{ 0, 0 },
     fed0: usize = 0,
     rows: usize = 0,
+    /// V27 Wave-3A 32K QSA graph bucketing: actual padded rows fed to GPU (`>= rows` when padded, `0` otherwise).
+    padded_rows: usize = 0,
     ids: [max_rows]u32 = undefined,
     /// The scores a sampled draw reads on the host (a window's rows, or the draft head's row).
     host: []u16,
@@ -390,6 +392,7 @@ pub const Draft = struct {
     /// An open window kept whole: under RecoverSSM advances the ring journal (no swap); else swaps spares in.
     pub fn settle(d: *Draft, seq: *prompt.Seq) void {
         if (!d.open) return;
+        d.padded_rows = 0;
         if (d.recover_ssm) {
             d.keptLate(d.rows);
             d.open = false;

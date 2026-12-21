@@ -339,8 +339,9 @@ pub fn lateRollMany(o: anytype, seqs: []const *prompt.Seq, ds: []const *Draft, k
         return;
     }
     for (seqs, ds, keeps) |seq, d, kp| {
+        const ran_rows = @max(d.rows, d.padded_rows);
         if (kp == 0 or kp > d.rows) return error.CannotRewind;
-        if (kp < d.rows and (!d.open or d.log == null)) return error.CannotRewind;
+        if (kp < ran_rows and (!d.open or d.log == null)) return error.CannotRewind;
         if (!d.layout.heads.eql(seq.heads)) return error.DraftHeads;
     }
     for (e.layers[0..e.n_layers]) |*lw| if (lw.linear) {
@@ -356,10 +357,12 @@ pub fn lateRollMany(o: anytype, seqs: []const *prompt.Seq, ds: []const *Draft, k
         var hist = d.history;
         for (d.ids[0..kp]) |t| hist = .{ hist[1], t };
         seq.history = hist;
-        if (kp == d.rows) {
+        const ran_rows = @max(d.rows, d.padded_rows);
+        if (kp == ran_rows) {
             d.settle(seq);
             continue;
         }
+        d.padded_rows = 0;
         var li: usize = 0;
         const proj_stride = if (d.recover_ssm) gdn.conv_dim else gdn.proj_width;
         for (e.layers[0..e.n_layers], 0..) |*lw, layer| {

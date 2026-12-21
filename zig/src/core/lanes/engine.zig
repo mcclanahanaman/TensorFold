@@ -131,8 +131,22 @@ pub const Engine = struct {
             if (!s.finished and !s.paused) try live.append(a, s);
         }
         if (live.items.len > 1 and e.cfg.family_streams) {
+            // V27-C1: B=2..8 1-step-ahead pipelined plain round when backend advertises queue_many
+            // and all live streams are eligible plain pipelined streams with inflight GPU tokens.
+            if (try e.tryPipelinedRoundMany(live.items)) {
+                try trail.resolve(e);
+                try e.sweep();
+                try trail.state(e);
+                return;
+            }
             // a shared round is synchronous: a stream that ran a step ahead lands its queued token first
-            for (live.items) |s| if (s.inflight != null) try e.landInflight(s);
+            var landed_any = false;
+            for (live.items) |s| {
+                if (s.inflight != null) {
+                    try e.landInflight(s);
+                    landed_any = true;
+                }
+            }
             var kept: usize = 0;
             for (live.items) |s| {
                 if (s.finished) continue;
@@ -140,6 +154,14 @@ pub const Engine = struct {
                 kept += 1;
             }
             live.shrinkRetainingCapacity(kept);
+            // V27-C1: If landInflight already advanced every surviving stream on this step (e.g. a sibling
+            // hit max_new and finished), immediately re-prime surviving B=2..8 plain streams into async pipe!
+            if (landed_any and live.items.len >= 2 and try e.tryReenterPipelinedMany(live.items)) {
+                try trail.resolve(e);
+                try e.sweep();
+                try trail.state(e);
+                return;
+            }
         }
         e.alone = live.items.len == 1;
         if (!e.alone) for (live.items) |s| {
@@ -485,6 +507,89 @@ pub const Engine = struct {
         result.got = try e.arena.allocator().dupe(u32, s.emitted()[s.emitted().len - landed ..]);
         try trail.pipe(e, s, before, result.got);
         return result;
+    }
+
+    /// V27-C1: Execute one 1-step-ahead pipelined plain round across `2..=8` eligible streams via `queue_many`.
+    /// Returns `true` if the round was executed & committed cleanly, or `false` (leaving all state untouched)
+    /// to fall back to the synchronous `landInflight` + `roundStreams` path.
+    fn tryPipelinedRoundMany(e: *Engine, live: []*Stream) !bool {
+        const qm = e.backend.vtable.queue_many orelse return false;
+        if (!e.cfg.pipelined or live.len < 2 or live.len > 8) return false;
+        if (live.len > e.cfg.batch_streams or live.len > e.cfg.batch_rows) return false;
+        for (live) |s| {
+            if ((e.cfg.family_mtp and s.drafts) or s.logprobs != null or s.grammar != null) return false;
+            if (s.inflight == null) return false;
+            if ((s.mode orelse .pipe) != .pipe) return false;
+            if (s.force.items.len != 0 or s.cutsNext()) return false;
+        }
+        var feeds: [8]Feed = undefined;
+        var next_pos: [8]u64 = undefined;
+        var out_handles: [8]u64 = undefined;
+        const n = live.len;
+        for (live, 0..) |s, i| {
+            feeds[i] = .{ .handle = s.inflight.? };
+            next_pos[i] = s.cache_len + 1;
+        }
+        if (!(try qm(e.backend.ptr, live, feeds[0..n], next_pos[0..n], out_handles[0..n]))) return false;
+        e.alone = false;
+        e.shared_rounds += 1;
+        for (live, 0..) |s, i| {
+            s.shared_round = true;
+            s.served = e.shared_rounds;
+            s.cache_len = next_pos[i];
+            s.inflight = out_handles[i];
+            if (e.log) |log| {
+                const ev_idx = try log.add(&.{ f("ev", str("queue")), f("stream", str(s.id)), f("position", int(s.cache_len)), f("token", .null) });
+                try e.unread.append(e.gpa, .{ .event = ev_idx, .handle = out_handles[i] });
+            }
+        }
+        for (live, 0..) |s, i| {
+            const before = s.mode;
+            const tok = try e.readFeed(feeds[i]);
+            s.rounds += 1;
+            const landed = try s.commit(e.gpa, &.{tok}, &.{});
+            s.pending = tok;
+            s.min_rows = if (s.min_rows == 0) 1 else @min(s.min_rows, 1);
+            if (s.recall) |r| r.noteHead(1);
+            if (e.cfg.root_copies) s.root_copy_miss = false;
+            const got = try e.arena.allocator().dupe(u32, s.emitted()[s.emitted().len - landed ..]);
+            try trail.pipe(e, s, before, got);
+        }
+        return true;
+    }
+
+    /// V27-C1: Re-prime surviving `2..=8` plain streams back into async `queue_many` immediately after
+    /// `landInflight` advanced them and evicted a finishing sibling (avoiding permanent fallback to sync rounds).
+    fn tryReenterPipelinedMany(e: *Engine, live: []*Stream) !bool {
+        const qm = e.backend.vtable.queue_many orelse return false;
+        if (!e.cfg.pipelined or live.len < 2 or live.len > 8) return false;
+        if (live.len > e.cfg.batch_streams or live.len > e.cfg.batch_rows) return false;
+        var feeds: [8]Feed = undefined;
+        var next_pos: [8]u64 = undefined;
+        var out_handles: [8]u64 = undefined;
+        const n = live.len;
+        for (live, 0..) |s, i| {
+            if ((e.cfg.family_mtp and s.drafts) or s.logprobs != null or s.grammar != null) return false;
+            if (s.inflight != null or s.pending == null) return false;
+            if (s.force.items.len != 0 or s.cutsNext()) return false;
+            feeds[i] = .{ .value = s.pending.? };
+            next_pos[i] = s.cache_len + 1;
+        }
+        if (!(try qm(e.backend.ptr, live, feeds[0..n], next_pos[0..n], out_handles[0..n]))) return false;
+        e.alone = false;
+        e.shared_rounds += 1;
+        for (live, 0..) |s, i| {
+            s.shared_round = true;
+            s.served = e.shared_rounds;
+            s.mode = .pipe;
+            s.cache_len = next_pos[i];
+            s.inflight = out_handles[i];
+            if (e.log) |log| {
+                const ev_idx = try log.add(&.{ f("ev", str("queue")), f("stream", str(s.id)), f("position", int(s.cache_len)), f("token", int(s.pending.?)) });
+                try e.unread.append(e.gpa, .{ .event = ev_idx, .handle = out_handles[i] });
+            }
+        }
+        return true;
     }
 
     /// Land the queued token without queuing another (a shared round is synchronous).

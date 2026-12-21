@@ -8,6 +8,7 @@ const zs = @import("cuda_zero_slice.zig");
 const shared = @import("cuda_batch_side.zig");
 const exchange = @import("cuda_moe_exchange.zig");
 const Kernels = @import("cuda_batch_kernels.zig").Kernels;
+const v27_c8_pipe = @import("cuda_v27_c8_pipe.zig");
 
 const dims = wt.dims;
 const experts_n = wt.experts_n;
@@ -130,7 +131,8 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
             const view = owned.view();
             const use_w4 = if (self.k.thor) |*th| th.takesW4A4(view, n, s.slots) else false;
             const use_exp = !use_w4 and (if (self.k.thor) |*th| th.takesExp(view, n) else false);
-            const use_b36 = !use_w4 and !use_exp and (if (self.k.thor) |*th| th.takesB36_32(view, n) else false);
+            const v27_c8_t16 = if (self.k.thor) |*th| v27_c8_pipe.c8MoeUseTile16For(v27_c8_pipe.c8PipeEnabled(), n, th.nat16_v26 != null) else false;
+            const use_b36 = !use_w4 and !use_exp and !v27_c8_t16 and (if (self.k.thor) |*th| th.takesB36_32(view, n) else false);
             if (use_w4 or use_exp) {
                 const pt = if (use_w4) self.k.thor.?.w4_tile else self.k.thor.?.exp_tile;
                 if (!planned) try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
@@ -512,7 +514,7 @@ pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, pl
                     if (y16) self.y16 = true;
                 }
             } else {
-                const pt: usize = if (use_b36) 32 else nvfp4_tile.size(self.k, n);
+                const pt: usize = if (use_b36) 32 else if (v27_c8_t16) 16 else nvfp4_tile.size(self.k, n);
                 try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
                 const items = cuda.grouped.maxItems(pairs, e, pt);
                 try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, view, plan, s.moe_act, items, skip);

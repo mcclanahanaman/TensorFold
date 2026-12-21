@@ -18,6 +18,9 @@ pub const v17_qsa_blk16_env = "TF_THOR_V17_QSA_BLK16";
 pub const v23_pf_topk_env = "TF_THOR_V23_PF_TOPK";
 /// Optional local causal recent window in tokens preserved under `TF_THOR_V23_PF_TOPK` (default 128 tokens = 32 blocks).
 pub const v23_pf_local_win_env = "TF_THOR_V23_PF_LOCAL_WIN";
+/// V27 Track A1 opt-in single-kernel zero-MATCH.ANY QSA Top-512 selector (4K..1M, single- & multi-lane; default OFF).
+pub const v27_lossless_env = "TF_THOR_V27_LOSSLESS";
+pub const v27_qsa_top512_env = "TF_THOR_V27_QSA_TOP512";
 pub const capability = 110;
 /// attnRows calls from this many rows: a prompt pass (shared decode rounds keep fn_qsa_select).
 pub const min_rows = 256;
@@ -88,6 +91,35 @@ pub fn v23LocalWinBlocks(raw: ?[]const u8, ratio: usize) usize {
     return v23LocalWinBlocksForToks(toks, ratio);
 }
 
+pub const V27Spec = struct { threads: u32, max_blocks: usize, symbol: [:0]const u8, lanes_symbol: [:0]const u8 };
+pub const v27_qsa_specs = [_]V27Spec{
+    .{ .threads = 256, .max_blocks = 1024, .symbol = "tf_thor_v27_select_top512_256_4", .lanes_symbol = "tf_thor_v27_select_lanes_top512_256_4" },
+    .{ .threads = 256, .max_blocks = 4096, .symbol = "tf_thor_v27_select_top512_256_16", .lanes_symbol = "tf_thor_v27_select_lanes_top512_256_16" },
+    .{ .threads = 256, .max_blocks = 8192, .symbol = "tf_thor_v27_select_top512_256_32", .lanes_symbol = "tf_thor_v27_select_lanes_top512_256_32" },
+    .{ .threads = 1024, .max_blocks = std.math.maxInt(usize), .symbol = "tf_thor_v27_select_top512_stream", .lanes_symbol = "tf_thor_v27_select_lanes_top512_stream" },
+};
+
+pub fn v27QsaTop512EnabledFor(raw: ?[]const u8) bool {
+    const s = std.mem.trim(u8, raw orelse return false, " \t\r\n");
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "true") or std.ascii.eqlIgnoreCase(s, "on");
+}
+
+pub fn v27QsaTop512EnabledForEnv(specific: ?[]const u8, master: ?[]const u8) bool {
+    if (specific != null) return v27QsaTop512EnabledFor(specific);
+    return v27QsaTop512EnabledFor(master);
+}
+
+pub fn v27QsaTop512Enabled() bool {
+    return v27QsaTop512EnabledForEnv(
+        if (std.c.getenv(v27_qsa_top512_env)) |v| std.mem.span(v) else null,
+        if (std.c.getenv(v27_lossless_env)) |v| std.mem.span(v) else null,
+    );
+}
+
+pub fn v27QsaTier(blocks: usize) usize {
+    return if (blocks <= 1024) 0 else if (blocks <= 4096) 1 else if (blocks <= 8192) 2 else 3;
+}
+
 pub const ThorSelect = struct {
     mod: cuda.Module,
     fns: [configs.len]cuda.Function,
@@ -96,6 +128,8 @@ pub const ThorSelect = struct {
     fns_bf16_blk16: ?[configs.len]cuda.Function = null,
     fns_bf16_blk16_hybrid: ?[configs.len]cuda.Function = null,
     fns_bf16_blk16_hybrid_v23: ?[configs.len]cuda.Function = null,
+    fns_v27: ?[v27_qsa_specs.len]cuda.Function = null,
+    fns_v27_lanes: ?[v27_qsa_specs.len]cuda.Function = null,
     v18_tail_exact: usize = 0,
     v23_pf_topk_keys: usize = 0,
     v23_pf_local_win_toks: usize = 128,
@@ -188,7 +222,30 @@ pub const ThorSelect = struct {
             }
             if (ok23) fns_bf16_blk16_hybrid_v23 = tmp23;
         }
-        return .{ .mod = mod, .fns = fns, .fns_bf16 = fns_bf16, .fns_bf16_v17 = fns_bf16_v17, .fns_bf16_blk16 = fns_bf16_blk16, .fns_bf16_blk16_hybrid = fns_bf16_blk16_hybrid, .fns_bf16_blk16_hybrid_v23 = fns_bf16_blk16_hybrid_v23, .v18_tail_exact = v18_tail_exact, .v23_pf_topk_keys = v23_pf_topk_keys, .v23_pf_local_win_toks = v23_pf_local_win_toks };
+        var fns_v27: ?[v27_qsa_specs.len]cuda.Function = null;
+        var fns_v27_lanes: ?[v27_qsa_specs.len]cuda.Function = null;
+        {
+            var tmp27: [v27_qsa_specs.len]cuda.Function = undefined;
+            var ok27 = true;
+            for (v27_qsa_specs, &tmp27) |sp, *f| {
+                f.* = mod.function(sp.symbol) catch {
+                    ok27 = false;
+                    break;
+                };
+            }
+            if (ok27) fns_v27 = tmp27;
+
+            var tmp27l: [v27_qsa_specs.len]cuda.Function = undefined;
+            var ok27l = true;
+            for (v27_qsa_specs, &tmp27l) |sp, *f| {
+                f.* = mod.function(sp.lanes_symbol) catch {
+                    ok27l = false;
+                    break;
+                };
+            }
+            if (ok27l) fns_v27_lanes = tmp27l;
+        }
+        return .{ .mod = mod, .fns = fns, .fns_bf16 = fns_bf16, .fns_bf16_v17 = fns_bf16_v17, .fns_bf16_blk16 = fns_bf16_blk16, .fns_bf16_blk16_hybrid = fns_bf16_blk16_hybrid, .fns_bf16_blk16_hybrid_v23 = fns_bf16_blk16_hybrid_v23, .fns_v27 = fns_v27, .fns_v27_lanes = fns_v27_lanes, .v18_tail_exact = v18_tail_exact, .v23_pf_topk_keys = v23_pf_topk_keys, .v23_pf_local_win_toks = v23_pf_local_win_toks };
     }
 
     pub fn unload(t: *ThorSelect) void {
@@ -197,6 +254,26 @@ pub const ThorSelect = struct {
 
     pub fn hasBf16(t: ThorSelect) bool {
         return t.fns_bf16 != null;
+    }
+
+    pub fn hasV27Top512(t: ThorSelect) bool {
+        return t.fns_v27 != null;
+    }
+
+    pub fn hasV27LanesTop512(t: ThorSelect) bool {
+        return t.fns_v27_lanes != null;
+    }
+
+    pub fn runV27Top512(t: ThorSelect, stream: cuda.Stream, a: *cuda.Args, rows: usize, blocks: usize) !void {
+        const fns = t.fns_v27 orelse return error.MissingThorSelectV27;
+        const i = v27QsaTier(blocks);
+        try cuda.launch.launch(fns[i], .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = v27_qsa_specs[i].threads } }, stream, a);
+    }
+
+    pub fn runV27LanesTop512(t: ThorSelect, stream: cuda.Stream, a: *cuda.Args, rows: usize, blocks: usize) !void {
+        const fns = t.fns_v27_lanes orelse return error.MissingThorSelectV27;
+        const i = v27QsaTier(blocks);
+        try cuda.launch.launch(fns[i], .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = v27_qsa_specs[i].threads } }, stream, a);
     }
 
     /// fn_qsa_select's launch with its arguments `a` for `rows` rows, the widest of them `blocks` complete blocks.
@@ -364,4 +441,32 @@ test "V23 Target 5B/D-D TF_THOR_V23_PF_TOPK default OFF and 16-block alignment (
     try std.testing.expectEqual(@as(usize, 32), v23LocalWinBlocks(null, 4));
     try std.testing.expectEqual(@as(usize, 64), v23LocalWinBlocks("256", 4));
     try std.testing.expectEqual(@as(usize, 0), v23LocalWinBlocks("0", 4));
+}
+
+test "V27 Track A1 TF_THOR_V27_QSA_TOP512 defaults OFF and selects 4K/16K/32K reg vs 64K..1M stream tiers" {
+    const t = std.testing;
+    try t.expectEqualStrings("TF_THOR_V27_QSA_TOP512", v27_qsa_top512_env);
+    try t.expect(!v27QsaTop512EnabledFor(null));
+    try t.expect(!v27QsaTop512EnabledFor("0"));
+    try t.expect(!v27QsaTop512EnabledFor("off"));
+    try t.expect(v27QsaTop512EnabledFor("1"));
+    try t.expect(v27QsaTop512EnabledFor("on"));
+    try t.expectEqual(@as(usize, 0), v27QsaTier(513));
+    try t.expectEqual(@as(usize, 0), v27QsaTier(1024));
+    try t.expectEqual(@as(usize, 1), v27QsaTier(4096));
+    try t.expectEqual(@as(usize, 2), v27QsaTier(8192));
+    try t.expectEqual(@as(usize, 3), v27QsaTier(8193));
+    try t.expectEqual(@as(usize, 3), v27QsaTier(32768));
+    try t.expectEqual(@as(usize, 3), v27QsaTier(250000));
+    try t.expectEqual(@as(u32, 256), v27_qsa_specs[0].threads);
+    try t.expectEqual(@as(u32, 256), v27_qsa_specs[2].threads);
+    try t.expectEqual(@as(u32, 1024), v27_qsa_specs[3].threads);
+}
+
+test "V27 Wave-3A master toggle TF_THOR_V27_LOSSLESS enables A1 QSA Top-512 with explicit override" {
+    const t = std.testing;
+    try t.expect(!v27QsaTop512EnabledForEnv(null, null));
+    try t.expect(v27QsaTop512EnabledForEnv(null, "1"));
+    try t.expect(!v27QsaTop512EnabledForEnv("0", "1"));
+    try t.expect(v27QsaTop512EnabledForEnv("1", "0"));
 }

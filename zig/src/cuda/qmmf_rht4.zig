@@ -110,6 +110,30 @@ fn flagOn(name: [*:0]const u8) bool {
     return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
 }
 
+pub const v27_lossless_env = "TF_THOR_V27_LOSSLESS";
+pub const v27_c8_pipe_env = "TF_THOR_V27_C8_PIPE";
+
+pub fn v27C8PipeEnabledFor(specific: ?[]const u8, master: ?[]const u8) bool {
+    const raw = specific orelse (master orelse return false);
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+fn v27C8PipeOn() bool {
+    const sp = if (std.c.getenv(v27_c8_pipe_env)) |p_v| std.mem.span(p_v) else null;
+    const ms = if (std.c.getenv(v27_lossless_env)) |p_v| std.mem.span(p_v) else null;
+    return v27C8PipeEnabledFor(sp, ms);
+}
+
+/// V27 Track C1 (`TF_THOR_V27_C8_PIPE=1`, default OFF): for C8 M=17..64 small-N split-K projections
+/// (e.g. hc_down N=260, sk=8: 5 cols -> 5*8=40 CTAs = 2.0 waves on 20 SMs instead of 5 CTAs = 25% SM fill),
+/// prefer parallel grid.z=sk + reduce over serial intra-CTA fuse.
+pub fn c8UseReduceFor(c8_pipe_on: bool, m: usize, w_n: usize, sk: u32, part: u64) bool {
+    if (!c8_pipe_on or sk <= 1 or part == 0) return false;
+    if (m < 17 or m > 64) return false;
+    return ((w_n + 63) / 64) < 20;
+}
+
 pub fn requested() bool {
     return flagOn("TF_THOR_DENSE_RHT4") or flagOn("TF_THOR_HC_RHT4") or flagOn("TF_THOR_DENSE_ALL_NVFP4") or flagOn("TF_THOR_V12_DENSE");
 }
@@ -299,7 +323,7 @@ fn matmulOutChunkMode(l: q.Lane, set: Set, s: Stream, x: u64, ldx: usize, m: usi
     const use_2cta = m > 64 and set.bm128x32 != null;
     const bm = if (use_2cta) @as(u32, 128) else bucketFor(m, set.bm128 != null);
     const rows_t = (m + bm - 1) / bm;
-    const use_reduce = sk > 1 and !l.clusters and part != 0;
+    const use_reduce = (sk > 1 and !l.clusters and part != 0) or c8UseReduceFor(v27C8PipeOn(), m, w.n, sk, part);
     const use_fuse = sk > 1 and !use_reduce;
     const half = use_fuse and bm == 16 and w.n <= 2048;
     const cols: usize = if (use_2cta or half) 32 else 64;
@@ -787,4 +811,20 @@ test "V24 Strike 4A inline RHT4 BM=16 skips tf_rht4_xform_x on all 4 decode path
     try matmulOut(lane, s, 0x1000, out_proj.k, 17, out_proj, 0x2000, .bf16, 0);
     try t.expectEqual(@as(usize, 2), Trace.calls);
     try t.expectEqual(@as(usize, 108), Trace.last_id);
+}
+
+test "V27 C1: C8 narrow-N split-K reduce lifts SM occupancy only for 17<=M<=64 and ceil(N/64)<20" {
+    const t = std.testing;
+    // Default OFF: never changes V26 split-K decision
+    try t.expect(!c8UseReduceFor(false, 40, 260, 8, 0x1000));
+    // Opt-in ON: hc_down (N=260 -> 5 CTAs < 20, sk=8 -> 40 CTAs = 2.0 waves on 20 SMs!)
+    try t.expect(c8UseReduceFor(true, 32, 260, 8, 0x1000));
+    try t.expect(c8UseReduceFor(true, 40, 260, 8, 0x1000));
+    try t.expect(c8UseReduceFor(true, 64, 512, 4, 0x1000));
+    // Guardrails: part==0, M<=16, M>64, sk<=1, or wide N>=1280 stay unchanged
+    try t.expect(!c8UseReduceFor(true, 40, 260, 8, 0));
+    try t.expect(!c8UseReduceFor(true, 16, 260, 8, 0x1000));
+    try t.expect(!c8UseReduceFor(true, 65, 260, 8, 0x1000));
+    try t.expect(!c8UseReduceFor(true, 40, 260, 1, 0x1000));
+    try t.expect(!c8UseReduceFor(true, 40, 2048, 8, 0x1000));
 }

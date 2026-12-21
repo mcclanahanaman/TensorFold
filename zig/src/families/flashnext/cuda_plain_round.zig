@@ -11,6 +11,7 @@ const draw = @import("cuda_mtp_draw.zig");
 const head2 = @import("cuda_head2.zig");
 const window_graph = @import("cuda_window_graph.zig");
 const v26_pipe = @import("cuda_v26_m1_pipe.zig");
+const v27_c8_pipe = @import("cuda_v27_c8_pipe.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const be = lanes.backend;
 
@@ -49,12 +50,16 @@ fn cint(v: usize) c_int {
 
 /// True iff `Head2.projectBest` will execute directly in solo M=1 (`cuda_batch_head.fast` + `head_k == 1` + no check)
 /// and write `[1, 4] f32` directly into `hooks.head2_best`, skipping `fill_ninf_k` and `fn_row_best` (-104 us/tok).
-fn canDirectBest(p: anytype, h2: *const head2.Head2, head_k: u8) bool {
-    if (head_k != 1 or h2.check != null) return false;
+fn canDirectBestN(p: anytype, h2: *const head2.Head2, head_k: u8, n: usize) bool {
+    if (head_k != 1 or h2.check != null or n == 0) return false;
     if (p.m.head2 == null) return false;
     const w = p.m.head.native orelse return false;
-    if (!head2.fastHeadEligible(head_k, p.m.collective != null, p.m.head.n, 1)) return false;
-    return w.mode == .bf16 and w.scale == 1.0 and cuda.qmmf.slices(w) == 1 and 1 < cuda.qmmf.prompt_rows;
+    if (!head2.fastHeadEligible(head_k, p.m.collective != null, p.m.head.n, n)) return false;
+    return w.mode == .bf16 and w.scale == 1.0 and cuda.qmmf.slices(w) == 1 and n < cuda.qmmf.prompt_rows;
+}
+
+fn canDirectBest(p: anytype, h2: *const head2.Head2, head_k: u8) bool {
+    return canDirectBestN(p, h2, head_k, 1);
 }
 
 /// Stage solo M=1 (`lanes.len == 0`) inputs (`s.ids`, `s.pos`, and `d_prev_toks[0..2]` inside `s.lanes_dev`),
@@ -170,6 +175,84 @@ fn PlainSoloChunk(comptime P: type) type {
                 self.r.p.split = .post_ple;
                 defer self.r.p.split = .full;
                 try self.r.p.chunk(self.r.ids, self.r.pos0, null);
+                try self.r.launchPostHead();
+            }
+        };
+    };
+}
+
+/// V27 Track C1: Multi-lane B=2..8 graph pass with in-graph GPU PLE4 gather (`gatherGpuLanes`),
+/// direct `Head2` argmax into fixed `d_best_out [B, 4] f32`, and optional `pre_ple`/`post_ple` split-graph overlap.
+fn PlainBatchChunk(comptime P: type) type {
+    return struct {
+        const Self = @This();
+        p: *P,
+        ids: []const u32,
+        h2: *const head2.Head2,
+        out: u64,
+        d_lane_of_row: u64,
+        d_row_in_lane: u64,
+        d_lane_prev: u64,
+        d_best_out: u64,
+        n: usize,
+        need_best_fallback: bool,
+        split_enabled: bool,
+
+        fn launchPle(r: Self) !void {
+            const sc = r.p.s;
+            try r.p.m.ngram.gatherGpuLanes(
+                r.p.stream,
+                sc.ids,
+                r.d_lane_of_row,
+                r.d_row_in_lane,
+                r.d_lane_prev,
+                sc.ple_emb,
+                sc.ple_xs,
+                r.n,
+            );
+        }
+
+        fn launchPostHead(r: Self) !void {
+            if (r.need_best_fallback) {
+                var a: cuda.Args = .{};
+                a.add(r.out);
+                a.add(cint(vocab));
+                a.add(@as(c_longlong, vocab));
+                a.add(r.d_best_out);
+                try cuda.launch.launch(r.h2.best_fn, .{ .grid = .{ .x = @intCast(r.n) }, .block = .{ .x = 1024 } }, r.p.stream, &a);
+            }
+        }
+
+        pub fn run(r: Self) !void {
+            r.p.split = .full;
+            try r.launchPle();
+            try r.p.chunk(r.ids, 0, null);
+            try r.launchPostHead();
+        }
+
+        pub fn wantsSplit(r: Self) bool {
+            return r.split_enabled and r.p.m.layers.len > wt.ple_layer;
+        }
+
+        pub fn prePass(r: Self) Pre { return .{ .r = r }; }
+        pub fn postPass(r: Self) Post { return .{ .r = r }; }
+
+        pub const Pre = struct {
+            r: Self,
+            pub fn run(self: @This()) !void {
+                self.r.p.split = .pre_ple;
+                defer self.r.p.split = .full;
+                try self.r.launchPle();
+                try self.r.p.chunk(self.r.ids, 0, null);
+            }
+        };
+
+        pub const Post = struct {
+            r: Self,
+            pub fn run(self: @This()) !void {
+                self.r.p.split = .post_ple;
+                defer self.r.p.split = .full;
+                try self.r.p.chunk(self.r.ids, 0, null);
                 try self.r.launchPostHead();
             }
         };
@@ -424,6 +507,148 @@ pub fn launchPipelinedM1(
     try e.graphs.plain_solo.runCaptureAfter(e.gpa, e.stream.*, key, solo_runner, 1);
     try self.pipe.recordAsync(out_handle, e.stream.*, d_best_out, @intFromPtr(s), seq.gen);
     seq.fed += 1;
+}
+
+/// True iff this `B = 2..8` batch of streams is eligible for V27 Track C1 async GPU-pipelined plain decode.
+pub fn canPipelineB8(self: anytype, ss: []const *lanes.Stream, seqs: []const *prompt.Seq) bool {
+    if (ss.len < 2 or ss.len > v27_c8_pipe.max_b or ss.len != seqs.len) return false;
+    const e = self.engine;
+    const h2 = e.head2 orelse return false;
+    if (self.ranks != null or h2.show or !enabled(e.driver)) return false;
+    if (@import("cuda_batch_state.zig").verifyHostLogits()) return false;
+    if (!window_graph.enabled()) return false;
+    const first_untaught = seqs[0].untaught;
+    const m = if (first_untaught) e.shipped() else e.model();
+    if (m.pocket != null) return false;
+    if (!window_graph.hasGpuPle(m.ngram) or !m.ngram.hasPipeStepB8()) return false;
+    for (ss, seqs) |s, q| {
+        if (mtp.isSampled(s.sampling) or s.logprobs != null or s.grammar != null) return false;
+        if (q.media != null or q.untaught != first_untaught) return false;
+        if (q.fed + 1 > q.cap) return false;
+    }
+    return true;
+}
+
+/// V27 Track C1: Launch one `B = 2..8` greedy plain decode step asynchronously on `e.stream.*` using
+/// `e.graphs.plain_batch` and record its `B * 16` byte async D2H + non-timing event into `self.pipe_b8`.
+/// When `chained == true`, invokes 1-warp GPU `tf_thor_ple4_pipe_step_b8` with ZERO host sync and ZERO H2D upload.
+pub fn launchPipelinedB8(
+    self: anytype,
+    comptime Tri: type,
+    ss: []const *lanes.Stream,
+    seqs: []const *prompt.Seq,
+    chained: bool,
+    feed_toks: []const u32,
+    out_handles: []const u64,
+) !void {
+    const n = ss.len;
+    if (n < 2 or n > v27_c8_pipe.max_b or seqs.len != n or out_handles.len != n) return error.UnexpectedTensor;
+    const e = self.engine;
+    const h2 = e.head2.?;
+    var cap: usize = 0;
+    for (seqs) |q| {
+        if (q.fed + 1 > q.cap) return error.UnexpectedTensor;
+        cap = @max(cap, q.cap);
+    }
+    const sc = try e.reserve(n);
+    if (sc.lanes_dev == 0) return error.UnexpectedTensor;
+    const scores = try e.reserveScores(cap, 1);
+    const m = if (seqs[0].untaught) e.shipped() else e.model();
+    try self.pipe_b8.initLazy(e.driver);
+    const d_best_out = self.pipe_b8.devBestPtr();
+    const lay = window_graph.PleLanesMetaLayout.compute(n, n) orelse return error.UnexpectedTensor;
+
+    var lane_buf: [v27_c8_pipe.max_b]batch.Lane = undefined;
+    var stream_keys: [v27_c8_pipe.max_b]usize = undefined;
+    var seq_gens: [v27_c8_pipe.max_b]u64 = undefined;
+    for (ss, seqs, 0..) |s, q, i| {
+        lane_buf[i] = .{ .seq = q.view(scores), .pos = q.fed, .rows = 1 };
+        stream_keys[i] = @intFromPtr(s);
+        seq_gens[i] = q.gen;
+    }
+
+    var p: batch.Pass(Tri) = .{
+        .gpa = e.gpa,
+        .io = e.io,
+        .stream = e.stream.*,
+        .tri = self.tri(),
+        .k = &e.batch_k,
+        .s = sc,
+        .m = m,
+        .seq = lane_buf[0].seq,
+        .lanes = lane_buf[0..n],
+        .hooks = .{ .logits = .all, .logits_out = self.logits.ptr, .head_k = 1, .head2_best = 0 },
+    };
+    const direct_best = canDirectBestN(&p, h2, 1, n);
+    p.hooks.head2_best = if (direct_best) d_best_out else 0;
+
+    const batch_lanes = @import("cuda_batch_lanes.zig");
+    const thor_attn64 = @import("cuda_thor_attn_lanes.zig");
+    const parts_st = @import("cuda_batch_state.zig");
+    const attn = batch_lanes.useAttn(&p, n);
+    const attn64 = thor_attn64.useAttn64(&p, n);
+    const attn_mode: u8 = if (attn64) 1 else if (attn) 2 else 0;
+    const d_attn_meta: u64 = if (attn_mode == 1)
+        sc.lanes_tab + thor_attn64.meta_off
+    else if (attn_mode == 2)
+        sc.lanes_tab + parts_st.lanes_ptrs
+    else
+        0;
+
+    const ple_ok = if (comptime @hasDecl(Tri, "hasPleLanes")) self.tri().hasPleLanes() else false;
+    const gdn_ok = @import("cuda_batch_gdn_lanes.zig").devTablesReady(&p);
+    const dev_ok = attn64 and ple_ok and gdn_ok and n <= parts_st.dev_max_lanes;
+    const key = window_graph.SharedKey.initPooledTaps(lane_buf[0..n], sc, scores, @intFromPtr(m.layers.ptr), self.logits.ptr, attn, dev_ok, 1, d_best_out, 0);
+
+    var dummy_ids: [v27_c8_pipe.max_b]u32 = @splat(0);
+    const ids_slice: []const u32 = if (chained) dummy_ids[0..n] else feed_toks[0..n];
+    if (chained) {
+        p.lanes_attn = attn;
+        p.staged = true;
+        try p.m.ngram.pipeStepB8(
+            p.stream,
+            d_best_out,
+            sc.ids,
+            sc.pos,
+            sc.lanes_dev + lay.lane_prev_off,
+            d_attn_meta,
+            @intCast(attn_mode),
+            @intCast(n),
+            @intCast(vocab),
+        );
+    } else {
+        try sc.ready();
+        const was = p.prepared;
+        p.prepared = true;
+        defer p.prepared = was;
+        try p.stage(ids_slice);
+        const dev = sc.hostLanesDev();
+        _ = window_graph.packPleLanesMeta(dev, p.lanes, n) orelse return error.UnexpectedTensor;
+        try p.upload(sc.lanes_dev + lay.lane_of_row_off, dev[lay.lane_of_row_off..lay.end_off]);
+        try sc.uploaded();
+        for (seqs, 0..) |q, i| {
+            @import("cuda_ple.zig").Ngram.advanceHistory(q.history[0..], ids_slice[i..][0..1]);
+        }
+        p.staged = true;
+    }
+
+    const batch_runner: PlainBatchChunk(batch.Pass(Tri)) = .{
+        .p = &p,
+        .ids = ids_slice,
+        .h2 = h2,
+        .out = self.logits.ptr,
+        .d_lane_of_row = sc.lanes_dev + lay.lane_of_row_off,
+        .d_row_in_lane = sc.lanes_dev + lay.row_in_lane_off,
+        .d_lane_prev = sc.lanes_dev + lay.lane_prev_off,
+        .d_best_out = d_best_out,
+        .n = n,
+        .need_best_fallback = !direct_best,
+        .split_enabled = v26_pipe.m1GraphSplitEnabled(),
+    };
+    defer @import("cuda_batch_taps.zig").clearDevStaged();
+    try e.graphs.plain_batch.runCaptureAfter(e.gpa, e.stream.*, key, batch_runner, 1);
+    try self.pipe_b8.recordAsyncBatch(out_handles, e.stream.*, stream_keys[0..n], seq_gens[0..n], attn_mode);
+    for (seqs) |q| q.fed += 1;
 }
 
 test "chooseHeadK: greedy, matching top_k, mixed and masked"  {

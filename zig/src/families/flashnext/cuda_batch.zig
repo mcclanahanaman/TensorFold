@@ -804,6 +804,9 @@ pub fn Pass(comptime Tri: type) type {
         staged: bool = false,
         lanes_attn: bool = false,
         lanes_attn_grouped: bool = false,
+        /// V27 Wave-3A C8 verify row/widest bucketing: allows `ids.len > sum(l.rows)` with `-1` RLANE sentinel masking.
+        lanes_padded: bool = false,
+        lanes_widest_cap: usize = 0,
         attn_groups: Attn64GroupPlan = .{},
         attn_rlane_off: usize = 0,
         shared_direct: bool = false,
@@ -1007,6 +1010,7 @@ pub fn Pass(comptime Tri: type) type {
             if (self.lanes.len >= 2 and self.lanes.len <= parts.dev_max_lanes and self.m.layers.len > 1 and self.tri.hasPleLanes()) {
                 var widest: usize = 0;
                 for (self.lanes) |l| widest = @max(widest, l.rows);
+                widest = @max(widest, self.lanes_widest_cap);
                 const jobs = s.lanes_dev + parts.dev_ple_off;
                 try self.tri.pleConvLanes(s.ple_gated, s.ple_pss, lw.nc.ptr, lw.ple_cw.ptr, s.h, s.ple_nrow, jobs, eps, widest, self.lanes.len, dims, streams, 4, 3);
                 try self.tri.pleShiftLanes(s.ple_nrow, jobs, self.lanes.len, ple_tail_n, wide);
@@ -1999,7 +2003,15 @@ pub fn Pass(comptime Tri: type) type {
                         a.add(cint(ratio));
                         const sel_blocks = @min(nb, ends / ratio);
                         var v21_sel_done = false;
-                        if (v24_dec_eligible and !scores_bf16 and sel_blocks > top and thor_scores_mod.v24QsaSelectEnabled()) {
+                        if (!scores_bf16 and sel_blocks > top and @import("cuda_thor_select.zig").v27QsaTop512Enabled()) {
+                            if (self.k.thor_select) |ts| {
+                                if (ts.hasV27Top512()) {
+                                    try ts.runV27Top512(self.stream, &a, m, sel_blocks);
+                                    v21_sel_done = true;
+                                }
+                            }
+                        }
+                        if (!v21_sel_done and v24_dec_eligible and !scores_bf16 and sel_blocks > top and thor_scores_mod.v24QsaSelectEnabled()) {
                             if (self.k.thor_select) |ts| {
                                 const tier = v24QsaSelectTier(sel_blocks);
                                 if (resolveV24QsaSelect(ts.mod, tier)) |fn_v24| {
@@ -2390,18 +2402,29 @@ pub fn Pass(comptime Tri: type) type {
                     var a: cuda.Args = .{};
                     for ([_]u64{ scores, meta, rlane, s.qids, s.qnk, s.qspr }) |p| a.add(p);
                     for ([_]usize{ nb, idw, top, ratio }) |v| a.add(cint(v));
-                    const tier = thor_attn64.chooseSelectTier(thor_attn64.v21QsaTop512Enabled(), max_blocks, k64.select_v21_16k != null, k64.select_v21_64k != null);
-                    const sel_fn = switch (tier) {
-                        .v21_64k_512 => k64.select_v21_64k.?,
-                        .v21_16k_256 => k64.select_v21_16k.?,
-                        .legacy_128 => k64.select,
-                    };
-                    const sel_blk: u32 = switch (tier) {
-                        .v21_64k_512 => 512,
-                        .v21_16k_256 => 256,
-                        .legacy_128 => 128,
-                    };
-                    try cuda.launch.launch(sel_fn, .{ .grid = .{ .x = @intCast(g_rows), .y = 1, .z = 1 }, .block = .{ .x = sel_blk } }, self.stream, &a);
+                    var v27_lanes_done = false;
+                    if (@import("cuda_thor_select.zig").v27QsaTop512Enabled()) {
+                        if (self.k.thor_select) |ts| {
+                            if (ts.hasV27LanesTop512()) {
+                                try ts.runV27LanesTop512(self.stream, &a, g_rows, max_blocks);
+                                v27_lanes_done = true;
+                            }
+                        }
+                    }
+                    if (!v27_lanes_done) {
+                        const tier = thor_attn64.chooseSelectTier(thor_attn64.v21QsaTop512Enabled(), max_blocks, k64.select_v21_16k != null, k64.select_v21_64k != null);
+                        const sel_fn = switch (tier) {
+                            .v21_64k_512 => k64.select_v21_64k.?,
+                            .v21_16k_256 => k64.select_v21_16k.?,
+                            .legacy_128 => k64.select,
+                        };
+                        const sel_blk: u32 = switch (tier) {
+                            .v21_64k_512 => 512,
+                            .v21_16k_256 => 256,
+                            .legacy_128 => 128,
+                        };
+                        try cuda.launch.launch(sel_fn, .{ .grid = .{ .x = @intCast(g_rows), .y = 1, .z = 1 }, .block = .{ .x = sel_blk } }, self.stream, &a);
+                    }
                 }
                 // 5. NVFP4 split-KV attention chunks
                 {
@@ -2530,7 +2553,7 @@ pub fn Pass(comptime Tri: type) type {
                 else
                     (self.hooks.logits == .all);
                 if (!ok_logits or self.hooks.keep != null or self.hooks.streams != 0 or self.hooks.moe_add != null) return error.UnexpectedTensor;
-                try batch_lanes.checkLanes(self.lanes, n);
+                try batch_lanes.checkLanesPadded(self.lanes, n, self.lanes_padded);
             } else if (pos0 + n > self.seq.cap) return error.UnexpectedTensor;
             self.rows = n;
             self.pos0 = pos0;

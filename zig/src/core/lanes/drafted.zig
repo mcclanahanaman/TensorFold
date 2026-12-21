@@ -103,6 +103,7 @@ pub const Drafted = struct {
             vt.prefill_many = prefillMany;
             vt.many_rows = x.target.vtable.many_rows;
         }
+        if (x.target.vtable.queue_many != null) vt.queue_many = queueMany;
         vt.post_first = postFirst;
         x.vtable = vt;
         return .{ .proposal_head = x.drafter.proposal_head, .ptr = x, .round_observer = x.target.round_observer, .first_before_draft = x.target.first_before_draft, .keep_full_lone = x.target.keep_full_lone, .penalties = x.target.penalties, .chunk_invariant = x.target.chunk_invariant, .warm_images = x.target.warm_images, .vtable = &x.vtable };
@@ -359,6 +360,11 @@ pub const Drafted = struct {
 
     fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
         return self(ptr).target.queue(s, feed, position);
+    }
+    fn queueMany(ptr: *anyopaque, ss: []const *Stream, feeds: []const be.Feed, positions: []const u64, out_handles: []u64) anyerror!bool {
+        const t = self(ptr).target;
+        const f = t.vtable.queue_many orelse return false;
+        return f(t.ptr, ss, feeds, positions, out_handles);
     }
 
     fn read(ptr: *anyopaque, handle: u64) anyerror!u32 {

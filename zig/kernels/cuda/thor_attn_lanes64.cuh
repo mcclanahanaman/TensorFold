@@ -96,7 +96,7 @@ __device__ __forceinline__ void qsa_bin_cut(const int* hist, int need, uint32_t 
 }  // namespace thor_attn64
 
 // 1. 64-lane mixed contiguous + paged NVFP4 attn_prep (128 threads = 4 warps = 4 rows/CTA).
-extern "C" __global__ void __launch_bounds__(128)
+extern "C" __global__ void __launch_bounds__(128, 12)
     tf_thor_kv4_prep_lanes64(const __nv_bfloat16* __restrict__ P, const unsigned long long* __restrict__ LP,
                              const thor_attn64::LaneMeta* __restrict__ META, const int* __restrict__ RLANE,
                              const float* __restrict__ QW, const float* __restrict__ KW, const float* __restrict__ IW,
@@ -110,6 +110,7 @@ extern "C" __global__ void __launch_bounds__(128)
     if (r >= R) return;
     const int head = blockIdx.y;
     const int l = __ldg(RLANE + r);
+    if (l < 0) return;
     const thor_attn64::LaneMeta m = META[l];
     const Pg pg = thor_attn64::pg_of(m);
     const int pos = m.shift + r;
@@ -471,6 +472,7 @@ extern "C" __global__ void __launch_bounds__(128)
 
     const int r = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     const int l = __ldg(RLANE + r);
+    if (l < 0) return;
     const int end = META[l].shift + r + 1;
     const int complete = end / ratio;
     if (complete <= top) {
@@ -716,6 +718,7 @@ __device__ __forceinline__ void select_lanes64_v21_impl(const float* __restrict_
     const int r = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x) & 31,
               w = static_cast<int>(threadIdx.x) >> 5;
     const int l = __ldg(RLANE + r);
+    if (l < 0) return;
     const int end = META[l].shift + r + 1;
     const int complete = end / ratio;
     if (complete <= top) {
@@ -1001,6 +1004,7 @@ extern "C" __global__ void __launch_bounds__(128)
                                const int* __restrict__ IDS, const int* __restrict__ NKR, const int* __restrict__ SPR,
                                int H, int HK, int G, int CH, int NCH, float SCALE, int IDW, int QSA) {
     const int l = __ldg(RLANE + blockIdx.x);
+    if (l < 0) return;
     thor_kv4::kv4_chunks_body<false, true, true, false>(
         Q, thor_attn64::at_u8(LP, l, 0), thor_attn64::at_u8(LP, l, 1), nullptr, PO, PM, PL, IDS, NKR, SPR, H, HK, G,
         CH, NCH, SCALE, IDW, QSA, thor_kv4::Pg{}, META + l);
@@ -1015,6 +1019,7 @@ extern "C" __global__ void __launch_bounds__(128)
                                   const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE,
                                   int IDW, int QSA) {
     const int l = __ldg(RLANE + blockIdx.z);
+    if (l < 0) return;
     thor_kv4::kv4_chunks_body<false, true, true, true, 1>(
         Q, thor_attn64::at_u8(LP, l, 0), thor_attn64::at_u8(LP, l, 1), nullptr, PO, PM, PL, IDS, NKR, SPR, H, HK, G,
         CH, NCH, SCALE, IDW, QSA, thor_kv4::Pg{}, META + l);
@@ -1028,6 +1033,10 @@ extern "C" __global__ void __launch_bounds__(64)
                                const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, int QSA) {
     const int r = blockIdx.x, head = blockIdx.y, d0 = threadIdx.x * 4;
     const int l = __ldg(RLANE + r);
+    if (l < 0) {
+        *reinterpret_cast<uint2*>(OUT + (static_cast<long long>(r) * H + head) * thor_kv4::HD + d0) = make_uint2(0u, 0u);
+        return;
+    }
     int n = META[l].shift + r + 1;
     if (QSA && SPR[r] != 0) n = NKR[r];
     const int chunks = (n + CH - 1) / CH;

@@ -11,6 +11,7 @@ const parts = @import("cuda_batch_state.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const lanes = @import("lanes");
 const Pg = @import("cuda_glue.zig").Pg;
+const v27_tree = @import("cuda_v27_tree.zig");
 pub const GdnStateFmt = @import("cuda_seq_bytes.zig").GdnStateFmt;
 
 pub const env = "TF_THOR_GDN_RECOVER_SSM";
@@ -517,6 +518,8 @@ pub const RecoverSsm = struct {
     attn_tree_qsa_build: ?cuda.Function = null,
     attn_tree_qsa_build_paged: ?cuda.Function = null,
     attn_tree_compact_kv_10l: ?cuda.Function = null,
+    // V27 Track B2 solo B=1 M<=24 bit-exact tree verify & winning-path commit kernels (in thor_lane.fatbin).
+    tree24: v27_tree.Tree24Kernels = .{},
     store_above: u32,
 
     pub fn load(d: *const cuda.Driver) !?RecoverSsm {
@@ -598,6 +601,7 @@ pub const RecoverSsm = struct {
             .attn_tree_qsa_build = mod.function("tf_thor_attn_tree_qsa_build") catch null,
             .attn_tree_qsa_build_paged = mod.function("tf_thor_attn_tree_qsa_build_paged") catch null,
             .attn_tree_compact_kv_10l = mod.function("tf_thor_attn_tree_compact_kv_10l") catch null,
+            .tree24 = v27_tree.Tree24Kernels.load(&mod),
             .store_above = commitFromEnvV16(envSlice(v15_store_above_env), envSlice(commit_env), v16_opt or v161_64reg or v163_smem or v164_fast),
         };
     }
@@ -1166,6 +1170,41 @@ pub const RecoverSsm = struct {
         a.add(path);
         try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(batch.n_layers), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
     }
+
+    /// V27 Track B2: True iff all `M <= 24` tree verify + winning-path commit kernels exist in `thor_lane.fatbin`.
+    pub fn supportsTree24(r: RecoverSsm, fmt: GdnStateFmt, kv_nvfp4: bool, paged: bool, has_log: bool) bool {
+        return r.tree24.supports(fmt, kv_nvfp4, paged, has_log);
+    }
+
+    /// V27 Track B2: Batched 30L `M <= 24` winning-path journal append (1 launch for all GDN layers).
+    pub fn tree24CommitLog30L(r: RecoverSsm, stream: cuda.Stream, batch: TreeCommitBatch, path: v27_tree.TreePathPlan24) !void {
+        if (batch.n_layers <= 0 or path.kept <= 0) return;
+        const f = r.tree24.gdn_commit_log_30l orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        a.add(batch);
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(path.kept), .y = gdn.nk + gdn.nv, .z = @intCast(batch.n_layers) }, .block = .{ .x = 128 } }, stream, &a);
+    }
+
+    /// V27 Track B2: Batched 30L `M <= 24` winning-path 3-tap conv_state shift (1 launch for all GDN layers).
+    pub fn tree24Shift30L(r: RecoverSsm, stream: cuda.Stream, batch: TreeShiftBatch, path: v27_tree.TreePathPlan24) !void {
+        if (batch.n_layers <= 0 or path.kept <= 0) return;
+        const f = r.tree24.gdn_shift_30l orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        a.add(batch);
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(cdiv(gdn.conv_dim, 256)), .y = @intCast(batch.n_layers), .z = 1 }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    /// V27 Track B2: In-place ascending `M <= 24` compaction of winning-path `KC/VC/IKC` across all 10 DSA layers.
+    pub fn attnTree24CompactKv10L(r: RecoverSsm, stream: cuda.Stream, batch: TreeKvCompactBatch, path: v27_tree.TreePathPlan24) !void {
+        if (batch.n_layers <= 0 or path.kept <= 0) return;
+        const f = r.tree24.attn_compact_kv_10l orelse return error.OptionNotBuilt;
+        var a: cuda.Args = .{};
+        a.add(batch);
+        a.add(path);
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(batch.n_layers), .y = 1, .z = 1 }, .block = .{ .x = 128 } }, stream, &a);
+    }
 };
 
 /// Batched pre-window setup for verifyMany: settle, flush if full, then emit ctl words & tail saves in <= 2 launches.
@@ -1178,7 +1217,7 @@ pub fn prepareVerifyMany(o: anytype, seqs: anytype, ds: anytype, idss: []const [
     const tail_bytes = wt.ple_tail_n * wt.wide * 2;
     for (seqs, ds, idss, wins) |seq, d, ids, *w| {
         const n = ids.len;
-        d.settle(seq);
+        if (d.open and d.padded_rows > d.rows) try o.rollback(seq, d, d.rows) else d.settle(seq);
         var keeps = false;
         if (d.log == null) {
             keeps = n > 1;
@@ -1246,6 +1285,10 @@ pub fn finishVerifyMany(o: anytype, ds: anytype, idss: []const []const u32, wins
     if (rec) |r| {
         if (nrows.n > 0) try r.batchCopyU4(st, nrows);
     }
+}
+
+test {
+    _ = v27_tree;
 }
 
 test "TF_THOR_GDN_RECOVER_SSM policy and commit threshold clamping" {

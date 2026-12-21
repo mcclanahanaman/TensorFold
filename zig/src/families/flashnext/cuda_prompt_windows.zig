@@ -6,6 +6,7 @@ const batch = prompt.batch;
 const pocket = @import("cuda_pocket.zig");
 const vocab = @import("cuda_prompt_wt.zig").vocab;
 const window_graph = @import("cuda_window_graph.zig");
+const c8_pipe = @import("cuda_v27_c8_pipe.zig");
 const Engine = prompt.Engine;
 const Seq = prompt.Seq;
 
@@ -58,7 +59,7 @@ pub fn canGraphVerifyWindow(
 pub fn forwardGraph(e: *Engine, comptime Tri: type, p: *batch.Pass(Tri), seq: *Seq, ids: []const u32, hooks: batch.Hooks) !bool {
     if (!window_graph.enabled()) return false;
     if (!canGraphVerifyWindow(ids.len, p.s.cap, hooks.logits, hooks.host_logits, hooks.moe_add != null, e.collective != null, seq.media != null, p.m.pocket != null)) return false;
-    const retain_parity = window_graph.retainSettleGraphsDefault(e.batch_k.thor != null or window_graph.zeroBubbleOn());
+    const retain_parity = window_graph.retainSettleGraphsDefault(e.batch_k.thor != null or window_graph.zeroBubbleOn() or window_graph.v27QsaGraphBucketEnabled());
     const key = window_graph.Key.initParity(seq, seq.fed, ids.len, p.s, p.seq.scores, @intFromPtr(p.m.layers.ptr), hooks, retain_parity);
     if (window_graph.pleOverlapOn(p)) {
         try window_graph.runOverlap(e, key, p, ids, seq.fed, false);
@@ -83,29 +84,38 @@ pub fn windows(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, o
 pub fn windowsBest(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, head2_best: u64) !void {
     if (wins.len == 0) return error.UnexpectedTensor;
     var total: usize = 0;
+    var widest: usize = 0;
     var cap: usize = 0;
     var head_k: u8 = wins[0].head_k;
     for (wins) |w| head_k = if (head_k == 0 or w.head_k == 0) 0 else @max(head_k, w.head_k);
     for (wins) |w| {
         if (w.ids.len == 0 or w.seq.fed + w.ids.len > w.seq.cap) return error.UnexpectedTensor;
         total += w.ids.len;
+        widest = @max(widest, w.ids.len);
         cap = @max(cap, w.seq.cap);
     }
     if (total > e.chunk) return error.UnexpectedTensor;
+    const host = @import("cuda_batch_state.zig").verifyHostLogits();
+    const c8_row_bkt_on = c8_pipe.c8RowBucketEnabled();
+    const cand_bucket: usize = if (c8_row_bkt_on and !host and wins.len >= 2 and wins.len <= c8_pipe.max_b and total > wins.len and total <= 64)
+        c8_pipe.c8VerifyRowBucket(total)
+    else
+        total;
+    const reserve_rows: usize = if (cand_bucket > total and cand_bucket <= e.chunk) cand_bucket else total;
     var lanes_stk: [128]batch.Lane = undefined;
     var ids_stk: [512]u32 = undefined;
     var untaught_stk: [512]bool = undefined;
     var scales_stk: [512]f32 = undefined;
     const lanes = if (wins.len <= lanes_stk.len) lanes_stk[0..wins.len] else try e.gpa.alloc(batch.Lane, wins.len);
     defer if (wins.len > lanes_stk.len) e.gpa.free(lanes);
-    const ids = if (total <= ids_stk.len) ids_stk[0..total] else try e.gpa.alloc(u32, total);
-    defer if (total > ids_stk.len) e.gpa.free(ids);
+    const ids = if (reserve_rows <= ids_stk.len) ids_stk[0..reserve_rows] else try e.gpa.alloc(u32, reserve_rows);
+    defer if (reserve_rows > ids_stk.len) e.gpa.free(ids);
     // an untaught stream's rows read no pocket, as in a round
     const untaught = if (total <= untaught_stk.len) untaught_stk[0..total] else try e.gpa.alloc(bool, total);
     defer if (total > untaught_stk.len) e.gpa.free(untaught);
     const scales = if (total <= scales_stk.len) scales_stk[0..total] else try e.gpa.alloc(f32, total);
     defer if (total > scales_stk.len) e.gpa.free(scales);
-    const s = try e.reserve(total);
+    const s = try e.reserve(reserve_rows);
     const scores = try e.reserveScores(cap, s.cap);
     var at: usize = 0;
     for (wins, lanes) |w, *l| {
@@ -114,6 +124,7 @@ pub fn windowsBest(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
         @memset(untaught[at..][0..w.ids.len], w.seq.untaught);
         at += w.ids.len;
     }
+    if (reserve_rows > total) @memset(ids[total..reserve_rows], 0);
     const reads = pocket.reads(untaught, scales);
     defer e.taught_rows = 0;
     if (reads == .some and e.pockets.mask() != 0) e.taught_rows = try e.pockets.rowScales(e.driver, e.stream, scales);
@@ -134,10 +145,10 @@ pub fn windowsBest(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
     } else false;
     const taps = @import("cuda_batch_taps.zig");
     defer taps.clearDevStaged();
-    if (canUseSharedGraph(window_graph.enabled(), total, window_graph.sharedGraphMaxM(), p.m.pocket != null, e.collective != null, media)) {
+    const shared_max_m = window_graph.sharedGraphMaxM();
+    if (canUseSharedGraph(window_graph.enabled(), total, shared_max_m, p.m.pocket != null, e.collective != null, media)) {
         // on one GPU: staged, then the pass as a graph (shape-invariant SharedKey when device lane tables active)
-        const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
-        const attn64 = @import("cuda_thor_attn_lanes.zig").useAttn64(&p, ids.len);
+        const attn64 = @import("cuda_thor_attn_lanes.zig").useAttn64(&p, total);
         const ple_ok = if (comptime @hasDecl(Tri, "hasPleLanes")) tri.hasPleLanes() else false;
         const gdn_ok = @import("cuda_batch_gdn_lanes.zig").devTablesReady(&p);
         const taps_active = taps.activeForLanes(wins.len);
@@ -147,26 +158,38 @@ pub fn windowsBest(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
         } else true;
         const dev_ok = canPoolSharedWindows(taps_active, taps_dev_ready, streams_ok, wins.len, @import("cuda_batch_state.zig").dev_max_lanes, attn64, ple_ok, gdn_ok);
         const taps_tag: u8 = if (!taps_active) 0 else if (taps_dev_ready) 1 else 2;
-        const key = window_graph.SharedKey.initPooledTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, dev_ok, head_k, head2_best, taps_tag);
+        const use_c8_bucket = c8_pipe.c8CanBucketVerify(c8_row_bkt_on, wins.len, total, s.cap, dev_ok, window_graph.hasGpuPle(p.m.ngram)) and
+            !host and reserve_rows == cand_bucket and window_graph.sharedGraphAllowedFor(cand_bucket, shared_max_m);
+        const run_ids = if (use_c8_bucket) ids[0..cand_bucket] else ids[0..total];
+        const b_widest: usize = if (use_c8_bucket) c8_pipe.c8VerifyWidestBucket(widest) else 0;
+        if (use_c8_bucket) {
+            p.lanes_padded = true;
+            p.lanes_widest_cap = b_widest;
+        }
+        const attn = @import("cuda_batch_lanes.zig").useAttn(&p, run_ids.len);
+        const key = if (use_c8_bucket)
+            window_graph.SharedKey.initPooledTapsBucketed(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, dev_ok, head_k, head2_best, taps_tag, window_graph.v16DrainBucketsEnabled(), run_ids.len, b_widest, true)
+        else
+            window_graph.SharedKey.initPooledTaps(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, dev_ok, head_k, head2_best, taps_tag);
         if (wins.len >= 2 and window_graph.v18DrainSoloCapture() > 0) {
             for (wins) |w| e.graphs.noteSharedGen(w.seq.gen);
         }
         if (window_graph.pleOverlapOn(&p)) {
-            try window_graph.runOverlap(e, key, &p, ids, 0, true);
+            try window_graph.runOverlap(e, key, &p, run_ids, 0, true);
         } else if (window_graph.v18SharedGraphSplitEnabled() and wins.len >= 2 and p.m.layers.len > @import("cuda_prompt_wt.zig").ple_layer) {
-            try window_graph.stageWindow(&p, ids, 0);
-            try e.graphs.shared_pre.run(e.gpa, e.stream.*, key, window_graph.SplitChunk(batch.Pass(Tri), true){ .p = &p, .ids = ids, .pos0 = 0 });
-            try e.graphs.shared_post.run(e.gpa, e.stream.*, key, window_graph.SplitChunk(batch.Pass(Tri), false){ .p = &p, .ids = ids, .pos0 = 0 });
+            try window_graph.stageWindow(&p, run_ids, 0);
+            try e.graphs.shared_pre.run(e.gpa, e.stream.*, key, window_graph.SplitChunk(batch.Pass(Tri), true){ .p = &p, .ids = run_ids, .pos0 = 0 });
+            try e.graphs.shared_post.run(e.gpa, e.stream.*, key, window_graph.SplitChunk(batch.Pass(Tri), false){ .p = &p, .ids = run_ids, .pos0 = 0 });
         } else {
-            try window_graph.stageWindow(&p, ids, 0);
-            try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });
+            try window_graph.stageWindow(&p, run_ids, 0);
+            try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = run_ids, .pos0 = 0 });
         }
     } else {
-        if (window_graph.hasGpuPle(p.m.ngram)) try window_graph.stageWindow(&p, ids, 0);
-        try p.chunk(ids, 0, null);
+        const run_ids = ids[0..total];
+        if (window_graph.hasGpuPle(p.m.ngram)) try window_graph.stageWindow(&p, run_ids, 0);
+        try p.chunk(run_ids, 0, null);
     }
     // each stream's last row in its host scores only when asked: the drafted windows' draws read `out` on stream
-    const host = @import("cuda_batch_state.zig").verifyHostLogits();
     if (host) {
         try e.complete();
         const d = e.stream.d;
