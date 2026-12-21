@@ -2,7 +2,7 @@
 //! - Extends V26's 1-step-ahead async GPU `PipeRing` cleanly to `B = 2..8` concurrent streams (`PipeRingB8`),
 //!   eliminating per-step host blocking syncs with seamless `B=1 <-> B=2..8` and mid-batch EOS transitions.
 //! - Slim pinned async D2H (`rows * 16 B` vs `200 KiB`) for greedy `C8` verification draws.
-//! - Routes `C8` grouped verification (`M = 24..64`) onto zero-bank-conflict 2-CTA/SM `nat16_v26` and 20-SM wave-filled `qmmf_rht4`.
+//! - Routes small-batch `M = 1..16` onto zero-bank-conflict `nat16_v26`, leaving `M >= 32` (`C32`/`C64`) on untouched V26 `b36_32` (`tile=32`).
 const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
@@ -13,14 +13,7 @@ const full = @import("core").proposal_rows.Scores{ .vocab = vocab, .logical = vo
 
 pub const v27_lossless_env = "TF_THOR_V27_LOSSLESS";
 pub const c8_pipe_env = "TF_THOR_V27_C8_PIPE";
-pub const c8_row_bucket_env = "TF_THOR_V27_C8_ROW_BUCKET";
 pub const max_b: usize = 8;
-/// Wave-3A C8 speculative verify row buckets (8-row aligned to M_TILE=16 / MoE nat16_v26):
-/// collapses fluctuating C8 verify batches M=31..43 (13 shapes) into 3 steady graph shapes {32, 40, 48}.
-pub const c8_verify_row_buckets = [_]usize{ 16, 24, 32, 40, 48, 56, 64 };
-/// Wave-3A C8 per-lane widest buckets: collapses heterogeneous per-lane widths (e.g. 4..8) into 1 shape (8).
-pub const c8_verify_widest_buckets = [_]usize{ 8, 16, 24, 32, 64 };
-pub const c8_bucket_capture_after: u8 = 2;
 
 pub fn parseFlagWithMaster(specific: ?[]const u8, master: ?[]const u8) bool {
     if (specific != null) return v26_pipe.parseOptInFlag(specific);
@@ -41,49 +34,10 @@ pub fn c8PipeEnabled() bool {
     return c8PipeEnabledForEnv(v, m);
 }
 
-pub fn c8RowBucketEnabledFor(specific: ?[]const u8, master: ?[]const u8) bool {
-    return parseFlagWithMaster(specific, master);
-}
-
-pub fn c8RowBucketEnabled() bool {
-    const v = if (std.c.getenv(c8_row_bucket_env)) |p| std.mem.span(p) else null;
-    const m = if (std.c.getenv(v27_lossless_env)) |p| std.mem.span(p) else null;
-    return c8RowBucketEnabledFor(v, m);
-}
-
-pub fn c8VerifyRowBucket(active_rows: usize) usize {
-    if (active_rows == 0) return 0;
-    for (c8_verify_row_buckets) |b| if (active_rows <= b) return b;
-    return active_rows;
-}
-
-pub fn c8VerifyWidestBucket(widest: usize) usize {
-    if (widest == 0) return 0;
-    for (c8_verify_widest_buckets) |b| if (widest <= b) return b;
-    return widest;
-}
-
-/// True iff this multi-lane speculative verify pass should pad `[active_rows .. bucket_rows)` with `-1` sentinel
-/// `RLANE` masking so `B = 2..8` verify rounds replay ~95%+ CUDA graphs with ZERO KV/GDN/PLE/logit pollution.
-pub fn c8CanBucketVerify(
-    row_bucket_on: bool,
-    n_lanes: usize,
-    active_rows: usize,
-    max_cap_rows: usize,
-    dev_ok: bool,
-    has_gpu_ple: bool,
-) bool {
-    if (!row_bucket_on or !dev_ok or !has_gpu_ple) return false;
-    if (n_lanes < 2 or n_lanes > max_b) return false;
-    if (active_rows <= n_lanes or active_rows > 64) return false;
-    const b = c8VerifyRowBucket(active_rows);
-    return b <= max_cap_rows;
-}
-
-/// True iff `cuda_moe_native` should keep `M = 1..64` (`C8` verify) on `tile=16` zero-bank-conflict `nat16_v26`
-/// instead of switching to 1-CTA/SM bank-conflicting `tile=32` (`b36_min_rows=32`) at `n = 32..64`.
+/// True iff `cuda_moe_native` should keep small-batch `M = 1..16` on `tile=16` zero-bank-conflict `nat16_v26`,
+/// leaving `M >= 32` (`C32`/`C64` and `b36_min_rows=32`) on the untouched V26 `b36_32` (`tile=32`) fast path.
 pub fn c8MoeUseTile16For(c8_pipe_on: bool, n: usize, has_nat16_v26: bool) bool {
-    return c8_pipe_on and has_nat16_v26 and n >= 1 and n <= 64;
+    return c8_pipe_on and has_nat16_v26 and n >= 1 and n <= 16;
 }
 
 /// Returns slim D2H byte count (`rows * 16 B`) for greedy-only `drawsManyEx` when `TF_THOR_V27_C8_PIPE=1`,
@@ -95,13 +49,8 @@ pub fn c8MoeUseTile16For(c8_pipe_on: bool, n: usize, has_nat16_v26: bool) bool {
 pub const c8_spec_capture_after: u8 = 12;
 
 pub fn c8SharedCaptureAfterFor(rows: u32, lanes: u32, base: u8, c8_pipe_on: bool) u8 {
-    return c8SharedCaptureAfterEx(rows, lanes, base, c8_pipe_on, false);
-}
-
-pub fn c8SharedCaptureAfterEx(rows: u32, lanes: u32, base: u8, c8_pipe_on: bool, c8_row_bucket_on: bool) u8 {
-    if (lanes >= 2 and lanes <= max_b and rows > lanes) {
-        if (c8_row_bucket_on and rows <= 64) return @min(base, c8_bucket_capture_after);
-        if (c8_pipe_on) return @max(base, c8_spec_capture_after);
+    if (c8_pipe_on and lanes >= 2 and lanes <= max_b and rows > lanes) {
+        return @max(base, c8_spec_capture_after);
     }
     return base;
 }

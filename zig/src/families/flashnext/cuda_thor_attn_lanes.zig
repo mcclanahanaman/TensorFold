@@ -373,18 +373,13 @@ pub fn attn64(pass: anytype, lw: anytype, ai: usize, pa: u64) !void {
         for ([_]usize{ n, h.projN(), h.q, h.kv, wt.index_heads, wt.index_dim, wt.half }) |v| a.add(cint(v));
         try cuda.launch.launch(k64.prep, .{ .grid = .{ .x = @intCast(cdiv(n, 4)), .y = @intCast(h.q + h.kv + wt.index_heads + 1), .z = 1 }, .block = .{ .x = 128 } }, pass.stream, &a);
     }
-    const PassT = switch (@typeInfo(@TypeOf(pass))) {
-        .pointer => |ptr| ptr.child,
-        else => @TypeOf(pass),
-    };
-    const eff_max_rows: usize = @max(max_rows, if (comptime @hasField(PassT, "lanes_widest_cap")) pass.lanes_widest_cap else 0);
     // 2. QSA pool
     {
         var a: cuda.Args = .{};
         for ([_]u64{ lp, meta, lw.ik_scale.ptr, s.inv }) |p| a.add(p);
         a.add(wt.eps);
         for ([_]usize{ wt.index_dim, wt.half, wt.index_ratio }) |v| a.add(cint(v));
-        try cuda.launch.launch(k64.pool, .{ .grid = .{ .x = @intCast(eff_max_rows / wt.index_ratio + 2), .y = @intCast(n_lanes), .z = 1 }, .block = .{ .x = 128 } }, pass.stream, &a);
+        try cuda.launch.launch(k64.pool, .{ .grid = .{ .x = @intCast(max_rows / wt.index_ratio + 2), .y = @intCast(n_lanes), .z = 1 }, .block = .{ .x = 128 } }, pass.stream, &a);
     }
     // 3. QSA scores (grid rounded to 64-block score_grid buckets so SharedKey graphs never replay with a stale grid)
     if (max_blocks > 0) {

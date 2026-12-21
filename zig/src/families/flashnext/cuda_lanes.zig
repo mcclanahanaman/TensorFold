@@ -383,6 +383,7 @@ pub const TreeGraphCache = struct {
         spec: TreeGraphPlanSpec,
         plan_ptr: ?*anyopaque,
     ) !void {
+        if (!cuda.graph.isKernelNode(d, node)) return error.Invalid;
         var kp: cuda.abi.KernelNodeParams = undefined;
         try d.check(d.api.cuGraphKernelNodeGetParams_v2(node, &kp), "cuGraphKernelNodeGetParams");
         const orig = kp.params orelse return error.Invalid;
@@ -434,6 +435,7 @@ pub const TreeGraphCache = struct {
         var n_prep: usize = 0;
         var n_qsa: usize = 0;
         for (all) |node| {
+            if (!cuda.graph.isKernelNode(d, node)) continue;
             var kp: cuda.abi.KernelNodeParams = undefined;
             if (d.api.cuGraphKernelNodeGetParams_v2(node, &kp) != cuda.abi.success) continue;
             if (ple_fn != null and kp.func == ple_fn.?) {
@@ -504,6 +506,7 @@ pub const TreeGraphCache = struct {
         var n_prep: usize = 0;
         var n_qsa: usize = 0;
         for (all) |node| {
+            if (!cuda.graph.isKernelNode(d, node)) continue;
             var kp: cuda.abi.KernelNodeParams = undefined;
             if (d.api.cuGraphKernelNodeGetParams_v2(node, &kp) != cuda.abi.success) continue;
             if (ple_fn != null and kp.func == ple_fn.?) {
@@ -3678,4 +3681,126 @@ test "V27 Track B2: M<=24 TreePlan24 PLE history (0 sibling bleed), TreeGraph de
 test {
     _ = @import("cuda_lanes_snap.zig");
     _ = v27_tree;
+}
+
+test "V27 Wave-4A: TreeGraphCache.indexNodes & indexNodes24 filter by cuGraphNodeGetType and never call cuGraphKernelNodeGetParams_v2 on non-kernel nodes" {
+    const t = std.testing;
+    const abi = cuda.abi;
+    const Fake = struct {
+        const NodeSpec = struct {
+            handle: abi.GraphNode,
+            ntype: abi.GraphNodeType,
+            func: abi.Function = null,
+        };
+        var dummy_param_slot: ?*anyopaque = null;
+        var dummy_params: [1]?*anyopaque = .{@ptrCast(&dummy_param_slot)};
+        var specs: [9]NodeSpec = undefined;
+        var non_kernel_param_calls: usize = 0;
+        var kernel_param_calls: usize = 0;
+
+        fn getNodes(_: abi.Graph, out: ?[*]abi.GraphNode, count: *usize) callconv(.c) abi.Result {
+            if (out == null) {
+                count.* = specs.len;
+                return abi.success;
+            }
+            const n = @min(count.*, specs.len);
+            for (0..n) |i| out.?[i] = specs[i].handle;
+            count.* = n;
+            return abi.success;
+        }
+
+        fn nodeGetType(node: abi.GraphNode, out: *abi.GraphNodeType) callconv(.c) abi.Result {
+            for (specs) |sp| {
+                if (sp.handle == node) {
+                    out.* = sp.ntype;
+                    return abi.success;
+                }
+            }
+            return 1;
+        }
+
+        fn kernelGetParams(node: abi.GraphNode, out: *abi.KernelNodeParams) callconv(.c) abi.Result {
+            for (specs) |sp| {
+                if (sp.handle == node) {
+                    if (sp.ntype != .kernel) {
+                        non_kernel_param_calls += 1;
+                        return 1; // CUDA_ERROR_INVALID_VALUE
+                    }
+                    kernel_param_calls += 1;
+                    out.* = .{
+                        .func = sp.func,
+                        .grid_x = 1,
+                        .grid_y = 1,
+                        .grid_z = 1,
+                        .block_x = 1,
+                        .block_y = 1,
+                        .block_z = 1,
+                        .shared_bytes = 0,
+                        .params = &dummy_params,
+                        .extra = null,
+                    };
+                    return abi.success;
+                }
+            }
+            return 1;
+        }
+    };
+
+    const f_ple: abi.Function = @ptrFromInt(0x1001);
+    const f_front: abi.Function = @ptrFromInt(0x1002);
+    const f_verify: abi.Function = @ptrFromInt(0x1003);
+    const f_prep: abi.Function = @ptrFromInt(0x1004);
+    const f_qsa: abi.Function = @ptrFromInt(0x1005);
+    Fake.specs = .{
+        .{ .handle = @ptrFromInt(0x2001), .ntype = .memcpy },
+        .{ .handle = @ptrFromInt(0x2002), .ntype = .kernel, .func = f_ple },
+        .{ .handle = @ptrFromInt(0x2003), .ntype = .memset },
+        .{ .handle = @ptrFromInt(0x2004), .ntype = .kernel, .func = f_front },
+        .{ .handle = @ptrFromInt(0x2005), .ntype = .event_record },
+        .{ .handle = @ptrFromInt(0x2006), .ntype = .kernel, .func = f_verify },
+        .{ .handle = @ptrFromInt(0x2007), .ntype = .wait_event },
+        .{ .handle = @ptrFromInt(0x2008), .ntype = .kernel, .func = f_prep },
+        .{ .handle = @ptrFromInt(0x2009), .ntype = .kernel, .func = f_qsa },
+    };
+
+    var drv: cuda.Driver = undefined;
+    drv.api.cuGraphGetNodes = Fake.getNodes;
+    drv.api.cuGraphNodeGetType = Fake.nodeGetType;
+    drv.api.cuGraphKernelNodeGetParams_v2 = Fake.kernelGetParams;
+    const src: cuda.graph.Graph = .{ .d = &drv, .handle = @ptrFromInt(0x3000) };
+
+    var rec: @import("cuda_gdn_recover.zig").RecoverSsm = undefined;
+    rec.ple_tree_conv = .{ .d = &drv, .handle = f_ple };
+    rec.tree_front = .{ .d = &drv, .handle = f_front };
+    rec.tree_verify_f16 = .{ .d = &drv, .handle = f_verify };
+    rec.attn_tree_prep_kv4 = .{ .d = &drv, .handle = f_prep };
+    rec.attn_tree_qsa_build = .{ .d = &drv, .handle = f_qsa };
+    rec.tree24 = .{
+        .ple_conv = .{ .d = &drv, .handle = f_ple },
+        .gdn_front = .{ .d = &drv, .handle = f_front },
+        .gdn_verify_f16 = .{ .d = &drv, .handle = f_verify },
+        .attn_prep_kv4 = .{ .d = &drv, .handle = f_prep },
+        .attn_qsa_build = .{ .d = &drv, .handle = f_qsa },
+    };
+
+    Fake.non_kernel_param_calls = 0;
+    Fake.kernel_param_calls = 0;
+    var sl24: TreeGraphCache.Slot = .{};
+    try TreeGraphCache.indexNodes24(&sl24, t.allocator, &drv, src, rec, .f16, false, 1, 1, 1);
+    try t.expectEqual(@as(usize, 0), Fake.non_kernel_param_calls);
+    try t.expectEqual(@as(usize, 5), Fake.kernel_param_calls);
+    try t.expectEqual(@as(?cuda.graph.Node, @as(cuda.graph.Node, @ptrFromInt(0x2002))), sl24.ple_node);
+    try t.expectEqual(@as(u8, 1), sl24.n_front);
+    try t.expectEqual(@as(u8, 1), sl24.n_verify);
+    try t.expectEqual(@as(u8, 1), sl24.n_prep);
+    try t.expectEqual(@as(u8, 1), sl24.n_qsa);
+    try t.expect(sl24.is_24);
+
+    Fake.non_kernel_param_calls = 0;
+    Fake.kernel_param_calls = 0;
+    var sl16: TreeGraphCache.Slot = .{};
+    try TreeGraphCache.indexNodes(&sl16, t.allocator, &drv, src, rec, .f16, true, false, 1, 1, 1);
+    try t.expectEqual(@as(usize, 0), Fake.non_kernel_param_calls);
+    try t.expectEqual(@as(usize, 5), Fake.kernel_param_calls);
+    try t.expect(!sl16.is_24);
 }

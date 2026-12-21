@@ -17,11 +17,14 @@ test "V27 C1: TF_THOR_V27_C8_PIPE defaults OFF and policy helpers preserve V26 i
     try t.expect(c8.c8PipeEnabledFor(" true "));
     try t.expect(c8.c8PipeEnabledFor("ON"));
 
-    try t.expect(!c8.c8MoeUseTile16For(false, 40, true));
-    try t.expect(c8.c8MoeUseTile16For(true, 40, true));
-    try t.expect(c8.c8MoeUseTile16For(true, 64, true));
-    try t.expect(!c8.c8MoeUseTile16For(true, 65, true));
-    try t.expect(!c8.c8MoeUseTile16For(true, 40, false));
+    try t.expect(!c8.c8MoeUseTile16For(false, 8, true));
+    try t.expect(c8.c8MoeUseTile16For(true, 1, true));
+    try t.expect(c8.c8MoeUseTile16For(true, 16, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 17, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 32, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 40, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 64, true));
+    try t.expect(!c8.c8MoeUseTile16For(true, 8, false));
 
     try t.expectEqual(@as(usize, 0), c8.c8DrawBatchSlimBytesFor(false, true, 0, 40));
     try t.expectEqual(@as(usize, 640), c8.c8DrawBatchSlimBytesFor(true, true, 0, 40));
@@ -210,247 +213,15 @@ test "V27 C1: c8SharedCaptureAfterFor eliminates variable-width C8 speculative c
     try t.expectEqual(@as(u8, 2), c8.c8SharedCaptureAfterFor(64, 16, 2, true));
 }
 
-test "V27 Wave-3A: C8 verify row/widest bucketing policy, master toggle precedence, and 95%+ replay collapse" {
+test "V27 Wave-4A: master toggle TF_THOR_V27_LOSSLESS precedence for C8_PIPE" {
     const t = std.testing;
-    // Master toggle precedence
     try t.expect(!c8.c8PipeEnabledForEnv(null, null));
     try t.expect(c8.c8PipeEnabledForEnv(null, "1"));
     try t.expect(!c8.c8PipeEnabledForEnv("0", "1"));
     try t.expect(c8.c8PipeEnabledForEnv("1", "0"));
-    try t.expect(!c8.c8RowBucketEnabledFor(null, null));
-    try t.expect(c8.c8RowBucketEnabledFor(null, "1"));
-    try t.expect(!c8.c8RowBucketEnabledFor("0", "1"));
-    try t.expect(c8.c8RowBucketEnabledFor("1", "0"));
-
-    // Row bucket table {16, 24, 32, 40, 48, 56, 64}
-    try t.expectEqual(@as(usize, 16), c8.c8VerifyRowBucket(12));
-    try t.expectEqual(@as(usize, 24), c8.c8VerifyRowBucket(24));
-    try t.expectEqual(@as(usize, 32), c8.c8VerifyRowBucket(31));
-    try t.expectEqual(@as(usize, 32), c8.c8VerifyRowBucket(32));
-    try t.expectEqual(@as(usize, 40), c8.c8VerifyRowBucket(33));
-    try t.expectEqual(@as(usize, 40), c8.c8VerifyRowBucket(40));
-    try t.expectEqual(@as(usize, 48), c8.c8VerifyRowBucket(41));
-    try t.expectEqual(@as(usize, 48), c8.c8VerifyRowBucket(43));
-    try t.expectEqual(@as(usize, 56), c8.c8VerifyRowBucket(55));
-    try t.expectEqual(@as(usize, 64), c8.c8VerifyRowBucket(64));
-    try t.expectEqual(@as(usize, 65), c8.c8VerifyRowBucket(65));
-
-    // Widest bucket table {8, 16, 24, 32, 64}
-    try t.expectEqual(@as(usize, 8), c8.c8VerifyWidestBucket(4));
-    try t.expectEqual(@as(usize, 8), c8.c8VerifyWidestBucket(8));
-    try t.expectEqual(@as(usize, 16), c8.c8VerifyWidestBucket(9));
-    try t.expectEqual(@as(usize, 24), c8.c8VerifyWidestBucket(20));
-
-    // Eligibility guardrails
-    try t.expect(c8.c8CanBucketVerify(true, 8, 37, 512, true, true));
-    try t.expect(!c8.c8CanBucketVerify(false, 8, 37, 512, true, true));
-    try t.expect(!c8.c8CanBucketVerify(true, 1, 5, 512, true, true));
-    try t.expect(!c8.c8CanBucketVerify(true, 9, 37, 512, true, true));
-    try t.expect(!c8.c8CanBucketVerify(true, 8, 8, 512, true, true)); // plain B=8 (not speculative)
-    try t.expect(!c8.c8CanBucketVerify(true, 8, 65, 512, true, true));
-    try t.expect(!c8.c8CanBucketVerify(true, 8, 37, 39, true, true)); // bucket 40 > cap 39
-    try t.expect(!c8.c8CanBucketVerify(true, 8, 37, 512, false, true)); // !dev_ok
-    try t.expect(!c8.c8CanBucketVerify(true, 8, 37, 512, true, false)); // !has_gpu_ple
-
-    // Capture threshold: 2 when row-bucketed (fast capture -> 95%+ replay), 12 when unbucketed C8 pipe
-    try t.expectEqual(@as(u8, 2), c8.c8SharedCaptureAfterEx(40, 8, 2, true, true));
-    try t.expectEqual(@as(u8, 2), c8.c8SharedCaptureAfterEx(40, 8, 8, true, true));
-    try t.expectEqual(@as(u8, 12), c8.c8SharedCaptureAfterEx(40, 8, 2, true, false));
-}
-
-test "V27 Wave-3A: bit-exact equivalence proof for padded C8 verify vs unbucketed eager across M=31..43" {
-    const t = std.testing;
-    const LaneState = struct {
-        kv: [128]u32 = @splat(0xDEAD_BEEF),
-        gdn_s: u64 = 0x1234_5678_9ABC_DEF0,
-        ple_tail: [3]u32 = .{ 11, 22, 33 },
-        tap_ring: [128]u32 = @splat(0xCAFE_BABE),
-        history: [2]u32 = .{ 5, 9 },
-        fed: usize = 10,
-    };
-    const RunOut = struct {
-        lanes: [8]LaneState,
-        active_logits: [64]u32,
-        active_draws: [64]u32,
-        active_n: usize,
-    };
-
-    const runSim = struct {
-        fn exec(lane_rows: [8]usize, tok_ids: []const u32, padded: bool) RunOut {
-            var st: [8]LaneState = undefined;
-            for (&st, 0..) |*s, i| {
-                s.* = .{};
-                s.fed = 10 + i * 3;
-                s.gdn_s ^= @as(u64, i + 1) *% 0x9E37_79B9_7F4A_7C15;
-                s.history = .{ @intCast(100 + i), @intCast(200 + i) };
-                for (0..s.fed) |p| s.kv[p] = @intCast(1000 + i * 100 + p);
-            }
-            var total: usize = 0;
-            var widest: usize = 0;
-            for (lane_rows) |r| {
-                total += r;
-                widest = @max(widest, r);
-            }
-            const run_n: usize = if (padded) c8.c8VerifyRowBucket(total) else total;
-            const run_widest: usize = if (padded) c8.c8VerifyWidestBucket(widest) else widest;
-
-            // Build ids[0..run_n], RLANE[0..run_n] initialized to -1 (matching stageAttn64), and per-lane metadata.
-            var ids: [64]u32 = @splat(0);
-            @memcpy(ids[0..total], tok_ids[0..total]);
-            var rlane: [64]i32 = @splat(-1);
-            var row0_tab: [8]usize = undefined;
-            var shift_tab: [8]i32 = undefined;
-            var r0: usize = 0;
-            for (0..8) |li| {
-                row0_tab[li] = r0;
-                shift_tab[li] = @as(i32, @intCast(st[li].fed)) - @as(i32, @intCast(r0));
-                for (0..lane_rows[li]) |rl| rlane[r0 + rl] = @intCast(li);
-                r0 += lane_rows[li];
-            }
-
-            // 1. PLE gather + history advance (only real rows advance history; padded rows read lane 0 safely)
-            var h: [64]u32 = @splat(0);
-            for (0..run_n) |r| h[r] = ids[r] *% 2654435761 +% 17;
-            for (0..8) |li| {
-                const base = row0_tab[li];
-                for (0..lane_rows[li]) |rl| {
-                    st[li].history = .{ st[li].history[1], ids[base + rl] };
-                }
-            }
-
-            // 2. PLE conv + shift over grid [run_widest, 8] with per-lane `r >= lane_rows[li]` guard
-            for (0..8) |li| {
-                for (0..run_widest) |rl| {
-                    if (rl >= lane_rows[li]) continue;
-                    const rr = row0_tab[li] + rl;
-                    h[rr] ^= st[li].ple_tail[rl % 3] +% @as(u32, @intCast(rl));
-                }
-                const last_r = row0_tab[li] + lane_rows[li] - 1;
-                st[li].ple_tail = .{ st[li].ple_tail[1], st[li].ple_tail[2], h[last_r] };
-            }
-
-            // 3. GDN front/chain over grid [run_widest, 8] with per-lane `r >= lane_rows[li]` guard
-            for (0..8) |li| {
-                for (0..run_widest) |rl| {
-                    if (rl >= lane_rows[li]) continue;
-                    const rr = row0_tab[li] + rl;
-                    st[li].gdn_s = (st[li].gdn_s *% 0x5851_F42D_4C95_7F2D) +% h[rr];
-                    h[rr] ^= @truncate(st[li].gdn_s);
-                }
-            }
-
-            // 4. Attn64 prep / chunks / merge over grid [run_n] with `if (l < 0) return;` sentinel guard!
-            var attn_out: [64]u32 = @splat(0xBAD0_0BAD);
-            for (0..run_n) |r| {
-                const l = rlane[r];
-                if (l < 0) continue; // prep guard: ZERO KV mutation!
-                const li: usize = @intCast(l);
-                const pos: usize = @intCast(shift_tab[li] + @as(i32, @intCast(r)));
-                st[li].kv[pos] = h[r];
-            }
-            for (0..run_n) |r| {
-                const l = rlane[r];
-                if (l < 0) {
-                    attn_out[r] = 0; // merge guard: clean 0.0 BF16 output
-                    continue;
-                }
-                const li: usize = @intCast(l);
-                const end_pos: usize = @intCast(shift_tab[li] + @as(i32, @intCast(r)) + 1);
-                var acc: u32 = 0;
-                for (0..end_pos) |k| acc = (acc *% 31) +% st[li].kv[k];
-                attn_out[r] = acc;
-            }
-
-            // 5. Device-table taps over [run_widest, 8] with `rl >= lane_rows[li]` guard
-            for (0..8) |li| {
-                for (0..run_widest) |rl| {
-                    if (rl >= lane_rows[li]) continue;
-                    const pos = st[li].fed + rl;
-                    st[li].tap_ring[pos % st[li].tap_ring.len] = attn_out[row0_tab[li] + rl];
-                }
-            }
-
-            // 6. Head projection over [0..run_n), draws over strictly real [0..total), fed += lane_rows[li]
-            var logits: [64]u32 = @splat(0);
-            for (0..run_n) |r| logits[r] = (h[r] ^ attn_out[r]) *% 1664525 +% 1013904223;
-            var out: RunOut = .{
-                .lanes = st,
-                .active_logits = @splat(0),
-                .active_draws = @splat(0),
-                .active_n = total,
-            };
-            for (0..total) |r| {
-                out.active_logits[r] = logits[r];
-                out.active_draws[r] = logits[r] % 248320;
-            }
-            for (0..8) |li| out.lanes[li].fed += lane_rows[li];
-            return out;
-        }
-    }.exec;
-
-    // Sweep 30 heterogeneous C8 verify rounds spanning M=31..43 (buckets 32, 40, 48) and widest 4..8!
-    var prng = std.Random.DefaultPrng.init(0x27C8_3A01);
-    const rng = prng.random();
-    var unique_unbucketed: usize = 0;
-    var seen_unb: [1024]bool = @splat(false);
-    var seen_bkt: [1024]bool = @splat(false);
-    var unique_bucketed: usize = 0;
-    for (0..30) |_| {
-        var rows: [8]usize = undefined;
-        var total: usize = 0;
-        var widest: usize = 0;
-        for (&rows) |*r| {
-            r.* = rng.intRangeAtMost(usize, 2, 7);
-            total += r.*;
-            widest = @max(widest, r.*);
-        }
-        // Clamp total into realistic C8 window [31..43]
-        while (total < 31) : (total += 1) {
-            rows[total % 8] += 1;
-            widest = @max(widest, rows[total % 8]);
-        }
-        while (total > 43) : (total -= 1) {
-            for (&rows) |*r| if (r.* > 2) {
-                r.* -= 1;
-                break;
-            };
-        }
-        widest = 0;
-        for (rows) |r| widest = @max(widest, r);
-
-        var toks: [64]u32 = undefined;
-        for (0..total) |i| toks[i] = rng.intRangeAtMost(u32, 1, 248319);
-
-        const ref = runSim(rows, toks[0..total], false);
-        const pad = runSim(rows, toks[0..total], true);
-
-        // Bit-exact verification across ALL active logits, draws, and EVERY byte of ALL 8 lanes' states!
-        try t.expectEqual(ref.active_n, pad.active_n);
-        try t.expectEqualSlices(u32, ref.active_logits[0..total], pad.active_logits[0..total]);
-        try t.expectEqualSlices(u32, ref.active_draws[0..total], pad.active_draws[0..total]);
-        for (0..8) |li| {
-            try t.expectEqual(ref.lanes[li].fed, pad.lanes[li].fed);
-            try t.expectEqual(ref.lanes[li].gdn_s, pad.lanes[li].gdn_s);
-            try t.expectEqual(ref.lanes[li].ple_tail, pad.lanes[li].ple_tail);
-            try t.expectEqual(ref.lanes[li].history, pad.lanes[li].history);
-            try t.expectEqualSlices(u32, &ref.lanes[li].kv, &pad.lanes[li].kv);
-            try t.expectEqualSlices(u32, &ref.lanes[li].tap_ring, &pad.lanes[li].tap_ring);
-            // Sentinel check: KV positions strictly past `fed` remain untouched 0xDEAD_BEEF!
-            try t.expectEqual(@as(u32, 0xDEAD_BEEF), pad.lanes[li].kv[pad.lanes[li].fed]);
-        }
-
-        const key_u = total * 16 + widest;
-        if (!seen_unb[key_u]) {
-            seen_unb[key_u] = true;
-            unique_unbucketed += 1;
-        }
-        const key_b = c8.c8VerifyRowBucket(total) * 16 + c8.c8VerifyWidestBucket(widest);
-        if (!seen_bkt[key_b]) {
-            seen_bkt[key_b] = true;
-            unique_bucketed += 1;
-        }
-    }
-    // Proves massive shape collapse: <= 3 bucketed shapes ({32,40,48} x widest=8) vs 15+ unbucketed!
-    try t.expect(unique_bucketed <= 3);
-    try t.expect(unique_unbucketed >= 10);
+    // Unbucketed speculative C8 keeps 12-hit capture gate; plain B=8 and C32/C64 stay unchanged
+    try t.expectEqual(@as(u8, 12), c8.c8SharedCaptureAfterFor(40, 8, 2, true));
+    try t.expectEqual(@as(u8, 2), c8.c8SharedCaptureAfterFor(8, 8, 2, true));
+    try t.expectEqual(@as(u8, 2), c8.c8SharedCaptureAfterFor(128, 32, 2, true));
+    try t.expectEqual(@as(u8, 2), c8.c8SharedCaptureAfterFor(192, 64, 2, true));
 }

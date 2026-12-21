@@ -187,7 +187,7 @@ pub const Thor = struct {
     nat16_v25: ?B36 = null,
     /// V26 Track-3 opt-in zero-bank-conflict native W4A16 decode (`TF_THOR_V26_MOE_NOBANK=1|2|3|4`, default OFF).
     v26_moe_nobank: u8 = 0,
-    /// V27 Track C1 opt-in C8 M=24..64 2-CTA/SM zero-bank-conflict up16 routing (`TF_THOR_V27_C8_PIPE=1`, default OFF).
+    /// V27 Track C1 opt-in small-batch M=3..16 2-CTA/SM zero-bank-conflict up16 routing (`TF_THOR_V27_C8_PIPE=1`, default OFF).
     v27_c8_pipe: bool = false,
     nat16_v26: ?B36 = null,
     nat16_v26_alt: ?B36 = null,
@@ -557,6 +557,7 @@ pub const Thor = struct {
     pub const nat16_v26_3cta_smem: u32 = 3 * 18432 + 4 * 4096; // 71,680 B (70 KiB -> 3 CTAs/SM <= 227 KiB)
     pub const nat16_v26_dn2_smem: u32 = 4 * 18432 + 3 * 8192; // 98,304 B (96 KiB -> 2 CTAs/SM <= 227 KiB)
     pub const v25_up16_max_items: usize = 17; // M <= 2 for 35B top_k=8 (M=1->8, M=2->17, M=3->25)
+    pub const v27_c8_up16_max_items: usize = 136; // M <= 16 for 35B top_k=8, tile=16 (maxItems(128, 256, 16) = 136)
     pub const v26_dn16_m1_max_items: usize = 9; // M <= 1 for 35B top_k=8 (M=1->8, M=2->14..17)
     pub const v25_dn16_min_items: usize = 34; // M >= 4 for 35B top_k=8 (M=3->25, M=4->34, M=6->51)
     pub const nat32_up_smem: u32 = 6 * 18432 + 4 * 16384; // 176,128 B (172 KiB <= 227 KiB)
@@ -1549,7 +1550,7 @@ pub const Thor = struct {
 
     pub fn v26MoeChoiceEx(mode: u8, tile: usize, gate: bool, items: usize, has_v26: bool, has_alt: bool, c8_pipe_on: bool) V26Choice {
         if (!has_v26 or tile != 16 or mode == 0) return .none;
-        if (c8_pipe_on and gate and items > v25_up16_max_items and (mode == 4 or mode == 5)) return .up2;
+        if (c8_pipe_on and gate and items > v25_up16_max_items and items <= v27_c8_up16_max_items and (mode == 4 or mode == 5)) return .up2;
         return switch (mode) {
             1 => if (gate) .up2 else .dn2,
             2 => if (gate) (if (items <= v25_up16_max_items) .up2 else .none) else if (items >= v25_dn16_min_items) .dn2 else if (has_alt) .dn1 else .none,
@@ -5824,17 +5825,19 @@ test "v25 2-CTA/SM nat16 decode: env parsing, up/down M-gating, and 2-CTA SMEM/w
     try std.testing.expect(Thor.nat16_v26_dn2_smem * 2 + 2 * 3072 <= 232448);
 }
 
-test "V27 C1: C8 up16 2-CTA routing keeps M<=2 on up3 and switches M>=3 to up2" {
+test "V27 C1: small-batch up16 2-CTA routing keeps M<=2 on up3, M=3..16 on up2, and M>=17 on untouched V26" {
     const t = std.testing;
     // Default OFF (c8_up2=false) preserves V26 mode=5 bit-identically
     try t.expectEqual(Thor.V26Choice.up3, Thor.v26MoeChoiceEx(5, 16, true, 8, true, true, false));
     try t.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoiceEx(5, 16, true, 25, true, true, false));
     try t.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoiceEx(5, 16, true, 320, true, true, false));
-    // Opt-in C8 (c8_up2=true): M<=2 stays up3, M>=3 (items > 17) unlocks 2-CTA zero-conflict up2!
+    // Opt-in C1: M<=2 stays up3, M=3..16 (items 18..136) unlocks 2-CTA up2, M>=17 (items > 136) stays untouched V26!
     try t.expectEqual(Thor.V26Choice.up3, Thor.v26MoeChoiceEx(5, 16, true, 8, true, true, true));
     try t.expectEqual(Thor.V26Choice.up3, Thor.v26MoeChoiceEx(5, 16, true, 16, true, true, true));
     try t.expectEqual(Thor.V26Choice.up2, Thor.v26MoeChoiceEx(5, 16, true, 25, true, true, true));
-    try t.expectEqual(Thor.V26Choice.up2, Thor.v26MoeChoiceEx(5, 16, true, 320, true, true, true));
+    try t.expectEqual(Thor.V26Choice.up2, Thor.v26MoeChoiceEx(5, 16, true, 136, true, true, true));
+    try t.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoiceEx(5, 16, true, 144, true, true, true));
+    try t.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoiceEx(5, 16, true, 320, true, true, true));
     // Down16 and tile!=16 unaffected
     try t.expectEqual(Thor.V26Choice.dn2, Thor.v26MoeChoiceEx(5, 16, false, 320, true, true, true));
     try t.expectEqual(Thor.V26Choice.none, Thor.v26MoeChoiceEx(5, 32, true, 320, true, true, true));

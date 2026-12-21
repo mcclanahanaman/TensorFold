@@ -1659,6 +1659,13 @@ pub fn canUseSoloHoldGraph(
     return (solo_hold_graph or solo_shortlist_graph) and specialist_idx == 0;
 }
 
+/// V27 Track B1 (`TF_THOR_V27_FUSED_SHORTLIST=1`): restrict fused Q3 unary shortlist to solo (`b_cnt == 1`, `m_pred <= 24`),
+/// where 1-pass `lm_head_unary_sl_m8/m16/m24` wins every SMB/cal_100/long-ctx prompt. Multi-lane `b_cnt >= 2` (`C8`/`C32`/`C64`)
+/// executes the exact untouched V26 `tryGemmMx8Batch` (MXFP8 tcgen05) + `v165_mma_topk` fast path with zero weight-read amplification.
+pub fn canUseV27FusedShortlistBatch(v27_fused_on: bool, use_v27_tree: bool, has_fused_kernels: bool, b_cnt: usize) bool {
+    return (v27_fused_on or use_v27_tree) and has_fused_kernels and b_cnt == 1;
+}
+
 pub fn canUseSoloShortlistGraph(enabled: bool, b_cnt: usize, temp: f32, shortlist_k: u32, has_kernels: bool) bool {
     return enabled and b_cnt == 1 and temp == 0.0 and shortlist_k > 0 and has_kernels;
 }
@@ -5765,7 +5772,7 @@ pub const DSpark16 = struct {
         const w_solo = self.weightsFor(spec_idx);
         const use_sink: bool = b_cnt == 1 and w_solo.photon_sink_pins > 0 and bk.attn_splitk_ring_batch_sink != null and (!self.v191_fix_sink or states[0].sink_pins_valid);
         const use_v27_tree = self.v27_spancast_tree and self.v27_k.hasSpancastTree() and b_cnt == 1 and temps[0] == 0.0;
-        const use_v27_fused = (self.v27_fused_shortlist or use_v27_tree) and self.v27_k.hasFusedShortlist();
+        const use_v27_fused = canUseV27FusedShortlistBatch(self.v27_fused_shortlist, use_v27_tree, self.v27_k.hasFusedShortlist(), b_cnt);
         if (use_v27_fused or use_v27_tree) {
             const vs = try self.ensureV27Scratch(m_pred);
             if (use_v27_tree) try self.uploadV27Graft(vs, items[0]);
@@ -8863,6 +8870,12 @@ test "V27 Track B1/B2: HoldGraphKey isolation, default-OFF invariance, and Spanc
     const empty_k: v27_tree.DsparkV27Kernels = .{};
     try t.expect(!empty_k.hasFusedShortlist());
     try t.expect(!empty_k.hasSpancastTree());
+    // Wave-4A: B1 fused shortlist is strictly solo (b_cnt == 1); C8/C32/C64 stay on untouched V26 MXFP8 tcgen05!
+    try t.expect(canUseV27FusedShortlistBatch(true, false, true, 1));
+    try t.expect(canUseV27FusedShortlistBatch(false, true, true, 1));
+    try t.expect(!canUseV27FusedShortlistBatch(false, false, true, 1));
+    try t.expect(!canUseV27FusedShortlistBatch(true, false, false, 1));
+    for ([_]usize{ 0, 2, 8, 16, 32, 64 }) |b| try t.expect(!canUseV27FusedShortlistBatch(true, false, true, b));
 }
 
 test "V25 P0: parseConfigJson extracts v20_domain cleanly across all 4 specialists" {

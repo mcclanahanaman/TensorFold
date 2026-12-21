@@ -27,6 +27,24 @@ pub const host_register_iomemory: c_uint = 4; // the range is device or I/O memo
 
 pub const CaptureMode = enum(c_int) { global = 0, thread_local = 1, relaxed = 2 };
 pub const CaptureStatus = enum(c_int) { none = 0, active = 1, invalidated = 2, _ };
+/// CUgraphNodeType (CUDA 10.0+ ABI).
+pub const GraphNodeType = enum(c_int) {
+    kernel = 0,
+    memcpy = 1,
+    memset = 2,
+    host = 3,
+    graph = 4,
+    empty = 5,
+    wait_event = 6,
+    event_record = 7,
+    ext_semas_signal = 8,
+    ext_semas_wait = 9,
+    mem_alloc = 10,
+    mem_free = 11,
+    batch_mem_op = 12,
+    conditional = 13,
+    _,
+};
 
 pub const DeviceAttribute = enum(c_int) {
     max_threads_per_block = 1,
@@ -240,6 +258,7 @@ pub const Api = struct {
     cuGraphKernelNodeSetParams_v2: *const fn (GraphNode, *const KernelNodeParams) callconv(.c) R,
     cuGraphAddDependencies: *const fn (Graph, [*]const GraphNode, [*]const GraphNode, usize) callconv(.c) R,
     cuGraphGetNodes: *const fn (Graph, ?[*]GraphNode, *usize) callconv(.c) R,
+    cuGraphNodeGetType: *const fn (GraphNode, *GraphNodeType) callconv(.c) R,
     cuGraphInstantiateWithFlags: *const fn (*GraphExec, Graph, u64) callconv(.c) R,
     cuGraphUpload: *const fn (GraphExec, Stream) callconv(.c) R,
     cuGraphLaunch: *const fn (GraphExec, Stream) callconv(.c) R,

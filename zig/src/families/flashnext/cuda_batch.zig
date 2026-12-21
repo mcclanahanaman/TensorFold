@@ -804,9 +804,6 @@ pub fn Pass(comptime Tri: type) type {
         staged: bool = false,
         lanes_attn: bool = false,
         lanes_attn_grouped: bool = false,
-        /// V27 Wave-3A C8 verify row/widest bucketing: allows `ids.len > sum(l.rows)` with `-1` RLANE sentinel masking.
-        lanes_padded: bool = false,
-        lanes_widest_cap: usize = 0,
         attn_groups: Attn64GroupPlan = .{},
         attn_rlane_off: usize = 0,
         shared_direct: bool = false,
@@ -1010,7 +1007,6 @@ pub fn Pass(comptime Tri: type) type {
             if (self.lanes.len >= 2 and self.lanes.len <= parts.dev_max_lanes and self.m.layers.len > 1 and self.tri.hasPleLanes()) {
                 var widest: usize = 0;
                 for (self.lanes) |l| widest = @max(widest, l.rows);
-                widest = @max(widest, self.lanes_widest_cap);
                 const jobs = s.lanes_dev + parts.dev_ple_off;
                 try self.tri.pleConvLanes(s.ple_gated, s.ple_pss, lw.nc.ptr, lw.ple_cw.ptr, s.h, s.ple_nrow, jobs, eps, widest, self.lanes.len, dims, streams, 4, 3);
                 try self.tri.pleShiftLanes(s.ple_nrow, jobs, self.lanes.len, ple_tail_n, wide);
@@ -2553,7 +2549,7 @@ pub fn Pass(comptime Tri: type) type {
                 else
                     (self.hooks.logits == .all);
                 if (!ok_logits or self.hooks.keep != null or self.hooks.streams != 0 or self.hooks.moe_add != null) return error.UnexpectedTensor;
-                try batch_lanes.checkLanesPadded(self.lanes, n, self.lanes_padded);
+                try batch_lanes.checkLanes(self.lanes, n);
             } else if (pos0 + n > self.seq.cap) return error.UnexpectedTensor;
             self.rows = n;
             self.pos0 = pos0;

@@ -10,6 +10,20 @@ const launch = @import("launch.zig");
 
 pub const Node = abi.GraphNode;
 
+/// Query a graph node's type (`CU_GRAPH_NODE_TYPE_*`) before calling type-specific driver APIs.
+pub fn nodeType(d: *const Driver, node: Node) Error!abi.GraphNodeType {
+    var ntype: abi.GraphNodeType = .empty;
+    try d.check(d.api.cuGraphNodeGetType(node, &ntype), "cuGraphNodeGetType");
+    return ntype;
+}
+
+/// True iff `node` is a `CU_GRAPH_NODE_TYPE_KERNEL` node; guards `cuGraphKernelNodeGetParams_v2`
+/// so memcpy/memset/event nodes never raise `CUDA_ERROR_INVALID_VALUE` under compute-sanitizer.
+pub fn isKernelNode(d: *const Driver, node: Node) bool {
+    var ntype: abi.GraphNodeType = .empty;
+    return d.api.cuGraphNodeGetType(node, &ntype) == abi.success and ntype == .kernel;
+}
+
 /// Starts capturing `stream`; every launch on it is recorded until `endCapture`, nothing runs.
 pub fn beginCapture(stream: Stream, mode: abi.CaptureMode) Error!void {
     const source = @import("copy_source.zig");
@@ -144,3 +158,23 @@ pub const Exec = struct {
         unreachable;
     }
 };
+
+test "graph.isKernelNode filters non-kernel node types and errors without false positives" {
+    const Fake = struct {
+        fn getType(node: abi.GraphNode, out: *abi.GraphNodeType) callconv(.c) abi.Result {
+            const tag = @intFromPtr(node);
+            if (tag == 0xFF) return 1;
+            out.* = @enumFromInt(@as(c_int, @intCast(tag)));
+            return abi.success;
+        }
+    };
+    var d: Driver = undefined;
+    d.api.cuGraphNodeGetType = Fake.getType;
+    try std.testing.expect(isKernelNode(&d, @ptrFromInt(0))); // kernel
+    try std.testing.expect(!isKernelNode(&d, @ptrFromInt(1))); // memcpy
+    try std.testing.expect(!isKernelNode(&d, @ptrFromInt(2))); // memset
+    try std.testing.expect(!isKernelNode(&d, @ptrFromInt(5))); // empty
+    try std.testing.expect(!isKernelNode(&d, @ptrFromInt(6))); // wait_event
+    try std.testing.expect(!isKernelNode(&d, @ptrFromInt(7))); // event_record
+    try std.testing.expect(!isKernelNode(&d, @ptrFromInt(0xFF))); // driver error
+}

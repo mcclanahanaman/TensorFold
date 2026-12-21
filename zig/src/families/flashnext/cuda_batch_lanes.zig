@@ -15,19 +15,13 @@ const lanes_n = state.attn_lanes;
 
 /// Lanes whose rows add up to `n`, each window within its cache and the attention block, keeping a rollback at most.
 pub fn checkLanes(lanes: []const Lane, n: usize) error{UnexpectedTensor}!void {
-    return checkLanesPadded(lanes, n, false);
-}
-
-pub fn checkLanesPadded(lanes: []const Lane, n: usize, allow_pad: bool) error{UnexpectedTensor}!void {
     var total: usize = 0;
     for (lanes) |l| {
         if (l.rows == 0 or l.rows > att_rows or l.pos + l.rows > l.seq.cap) return error.UnexpectedTensor;
         if (l.keep) |kp| if (!rollbackOnly(kp)) return error.UnexpectedTensor;
         total += l.rows;
     }
-    if (allow_pad) {
-        if (total == 0 or total > n or n > att_rows) return error.UnexpectedTensor;
-    } else if (total != n) return error.UnexpectedTensor;
+    if (total != n) return error.UnexpectedTensor;
 }
 
 /// A drafted window's rollback (the DeltaNet rows, history and end states alone), not a training pass's tensors.

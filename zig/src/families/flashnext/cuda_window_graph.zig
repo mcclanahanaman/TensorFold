@@ -265,25 +265,21 @@ pub fn v27SharedQsaTierFor(max_blocks: usize, v27_qsa: bool, v21_qsa: bool) u8 {
 }
 
 /// Bit-packed V27 graph cache fingerprint: returns 0 when ALL V27 flags are OFF (100% V26 Key/SharedKey invariance);
-/// when any V27 flag is active, encodes exact feature flags + QSA kernel tier + V24 Union-KV + C8 padded sentinel
+/// when any V27 flag is active, encodes exact feature flags + QSA kernel tier + V24 Union-KV
 /// so mixed flag combinations and QSA tier crossings (e.g. 8192 -> 8193 blocks) NEVER alias CUDA graphs.
 pub fn v27GraphFingerprint(
     qsa_top512: bool,
     qsa_graph_bucket: bool,
     c8_pipe: bool,
-    c8_row_bucket: bool,
     qsa_tier: u8,
     v24_union_active: bool,
-    c8_padded: bool,
 ) u64 {
-    if (!qsa_top512 and !qsa_graph_bucket and !c8_pipe and !c8_row_bucket) return 0;
+    if (!qsa_top512 and !qsa_graph_bucket and !c8_pipe) return 0;
     var bits: u64 = 0x5632_3700_0000_0000;
     if (qsa_top512) bits |= 1 << 0;
     if (qsa_graph_bucket) bits |= 1 << 1;
     if (c8_pipe) bits |= 1 << 2;
-    if (c8_row_bucket) bits |= 1 << 3;
     if (v24_union_active) bits |= 1 << 4;
-    if (c8_padded) bits |= 1 << 5;
     bits |= (@as(u64, qsa_tier & 0xF)) << 8;
     return bits;
 }
@@ -429,13 +425,12 @@ pub const Key = struct {
         const v27_qsa = thor_select.v27QsaTop512Enabled();
         const v27_qsa_bkt = v27QsaGraphBucketEnabled();
         const v27_c8 = v27_c8_pipe.c8PipeEnabled();
-        const v27_c8_bkt = v27_c8_pipe.c8RowBucketEnabled();
-        if (v27_qsa or v27_qsa_bkt or v27_c8 or v27_c8_bkt) {
+        if (v27_qsa or v27_qsa_bkt or v27_c8) {
             const g = Geometry.at(pos0 + rows, seq.cap);
             const qsa_tier = v27SoloQsaTierFor(pos0 + rows, seq.cap, v27_qsa, thor_scores.v24QsaSelectEnabled());
             const v24_union = thor_scores.v24QsaKv4Enabled() and rows >= 2 and rows <= thor_attn64.v24_union_max_m and
                 g.score_grid >= thor_attn64.v24_union_min_score_grid and g.score_grid <= thor_attn64.v24_union_max_score_grid;
-            h.fixed(v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, v27_c8_bkt, qsa_tier, v24_union, false));
+            h.fixed(v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, qsa_tier, v24_union));
         }
         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
     }
@@ -508,14 +503,9 @@ pub const SharedKey = struct {
     }
 
     pub fn initPooledTapsEx(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool, dev_ok: bool, head_k: u8, head2_best: u64, taps_tag: u8, v16_drain_on: bool) SharedKey {
-        return initPooledTapsBucketed(lanes, s, scores, model, out, attn, dev_ok, head_k, head2_best, taps_tag, v16_drain_on, 0, 0, false);
-    }
-
-    pub fn initPooledTapsBucketed(lanes: []const parts.Lane, s: *const parts.Scratch, scores: u64, model: u64, out: u64, attn: bool, dev_ok: bool, head_k: u8, head2_best: u64, taps_tag: u8, v16_drain_on: bool, bucket_rows: usize, widest_cap: usize, c8_padded: bool) SharedKey {
         const v27_qsa = thor_select.v27QsaTop512Enabled();
         const v27_qsa_bkt = v27QsaGraphBucketEnabled();
         const v27_c8 = v27_c8_pipe.c8PipeEnabled();
-        const v27_c8_bkt = v27_c8_pipe.c8RowBucketEnabled();
         if (!dev_ok) {
             var key = initEx(lanes, s, scores, model, out, attn, head_k, head2_best);
             var max_blocks_np: usize = 0;
@@ -526,7 +516,7 @@ pub const SharedKey = struct {
                     max_blocks_np = @max(max_blocks_np, @min(nb, (ends + wt.index_ratio - 1) / wt.index_ratio));
                 }
             }
-            const fp_np = v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, v27_c8_bkt, v27SharedQsaTierFor(max_blocks_np, v27_qsa, thor_attn64.v21QsaTop512Enabled()), false, false);
+            const fp_np = v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, v27SharedQsaTierFor(max_blocks_np, v27_qsa, thor_attn64.v21QsaTop512Enabled()), false);
             if (taps_tag == 0 and fp_np == 0) return key;
             var extra: std.hash.Wyhash = .init(key.shape);
             if (taps_tag != 0) {
@@ -560,11 +550,9 @@ pub const SharedKey = struct {
             max_chunks = @max(max_chunks, (@min(ends, wt.dense_keys) + 511) / 512);
             max_cap = @max(max_cap, l.seq.cap);
         }
-        const eff_rows: usize = if (bucket_rows > rows) bucket_rows else rows;
-        const eff_widest: usize = if (widest_cap > widest) widest_cap else widest;
         const sg_bucket: usize = if (max_blocks > 0) (max_blocks + 63) / 64 else 0;
         const nb_max: usize = parts.scoreStride(max_cap);
-        h.fixed(eff_widest);
+        h.fixed(widest);
         if (v16_drain_on) {
             // V16-C3: `sg_bucket != 0` toggles whether `scores` launches (topology), while `max_chunks` and
             // nonzero `sg_bucket` only change grid dimensions -> <0.3 ms in-place cuGraphExecUpdate instead of 14 ms capture!
@@ -592,12 +580,12 @@ pub const SharedKey = struct {
             for (taps.plan.layers[0..taps.plan.n]) |ly| h.fixed(ly);
         }
         const qsa_tier = v27SharedQsaTierFor(max_blocks, v27_qsa, thor_attn64.v21QsaTop512Enabled());
-        const fp = v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, v27_c8_bkt, qsa_tier, false, c8_padded);
+        const fp = v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, qsa_tier, false);
         if (fp != 0) h.fixed(fp);
         if (any_logits) {
             for (lanes) |l| h.values(&[_]u64{ l.rows, l.logits });
         }
-        return .{ .lanes = @intCast(lanes.len), .rows = @intCast(eff_rows), .attn = attn, .shape = h.shape.final(), .moving = h.moving.final() };
+        return .{ .lanes = @intCast(lanes.len), .rows = @intCast(rows), .attn = attn, .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
 
@@ -851,7 +839,7 @@ pub fn Cache(comptime K: type) type {
             const limit: usize = if (K == HeadManyKey or K == SharedKey) 512 else if (K == Key and v24_mode > 0) v24_solo_max_graphs else max_graphs;
             if (c.map.count() >= limit) c.clear(gpa) else if (c.seen.count() >= 4 * limit) c.seen.clearRetainingCapacity();
             const capture_after: u8 = capture_after_override orelse if (K == SharedKey)
-                v27_c8_pipe.c8SharedCaptureAfterEx(key.rows, key.lanes, sharedCaptureAfterV24(key.rows, key.lanes, v16DrainBucketsEnabled(), v24_mode > 0), v27_c8_pipe.c8PipeEnabled(), v27_c8_pipe.c8RowBucketEnabled())
+                v27_c8_pipe.c8SharedCaptureAfterFor(key.rows, key.lanes, sharedCaptureAfterV24(key.rows, key.lanes, v16DrainBucketsEnabled(), v24_mode > 0), v27_c8_pipe.c8PipeEnabled())
             else if (K == LateRollKey or K == FlushLateKey)
                 0
             else if (K == Key and is_solo_m32)
@@ -1042,10 +1030,6 @@ pub const PleLanesMetaLayout = struct {
 /// Pack `lane_of_row [n_rows]i32`, `row_in_lane [n_rows]i32`, and `lane_prev [n_lanes * 2]i32`
 /// into pinned `dev` buffer for `tf_thor_ple4_gather_lanes` / `tf_thor_ple4_exl3_gather_lanes`.
 pub fn packPleLanesMeta(dev: []u8, lanes: anytype, n_rows: usize) ?PleLanesMetaLayout {
-    return packPleLanesMetaEx(dev, lanes, n_rows, false);
-}
-
-pub fn packPleLanesMetaEx(dev: []u8, lanes: anytype, n_rows: usize, allow_pad: bool) ?PleLanesMetaLayout {
     const lay = PleLanesMetaLayout.compute(n_rows, lanes.len) orelse return null;
     if (dev.len < lay.end_off) return null;
     const lane_of_row: []i32 = @alignCast(std.mem.bytesAsSlice(i32, dev[lay.lane_of_row_off .. lay.lane_of_row_off + n_rows * @sizeOf(i32)]));
@@ -1062,13 +1046,7 @@ pub fn packPleLanesMetaEx(dev: []u8, lanes: anytype, n_rows: usize, allow_pad: b
         }
         row0 += l.rows;
     }
-    if (allow_pad) {
-        if (row0 == 0 or row0 > n_rows) return null;
-        for (row0..n_rows) |r| {
-            lane_of_row[r] = 0;
-            row_in_lane[r] = 0;
-        }
-    } else if (row0 != n_rows) return null;
+    if (row0 != n_rows) return null;
     return lay;
 }
 
@@ -1087,13 +1065,8 @@ pub fn stageGpuPleLanes(p: anytype, ids: []const u32) !bool {
         return false;
     }
     if (p.lanes.len == 0 or s.lanes_dev == 0) return false;
-    const P = switch (@typeInfo(@TypeOf(p))) {
-        .pointer => |ptr| ptr.child,
-        else => @TypeOf(p),
-    };
-    const allow_pad = if (comptime @hasField(P, "lanes_padded")) p.lanes_padded else false;
     const dev = s.hostLanesDev();
-    const lay = packPleLanesMetaEx(dev, p.lanes, n, allow_pad) orelse return false;
+    const lay = packPleLanesMeta(dev, p.lanes, n) orelse return false;
     try p.upload(s.lanes_dev + lay.lane_of_row_off, dev[lay.lane_of_row_off..lay.end_off]);
     try s.uploaded();
     try p.m.ngram.gatherGpuLanes(
@@ -2117,7 +2090,7 @@ test "window graph: V26-P1 plain_solo custom split capture/replay/update + share
 }
 
 
-test "V27 Wave-3A: 32K QSA graph bucketing, bit-packed fingerprint non-aliasing, and C8 SharedKey replay collapse" {
+test "V27 Wave-4A: 32K QSA graph bucketing and bit-packed fingerprint non-aliasing (C1b deleted)" {
     const t = std.testing;
     const a = t.allocator;
     const env = struct {
@@ -2157,16 +2130,14 @@ test "V27 Wave-3A: 32K QSA graph bucketing, bit-packed fingerprint non-aliasing,
     try t.expectEqual(@as(?usize, 6), v27SoloQsaShouldPad(true, 32768, 5, 65536, 24, true, 60, 64, false)); // already flushing (60+5>64)
 
     // 4. Bit-packed v27GraphFingerprint: strictly 0 when all V27 flags OFF, unique across every flag & QSA tier crossing
-    try t.expectEqual(@as(u64, 0), v27GraphFingerprint(false, false, false, false, 3, true, true));
-    const fp_t2 = v27GraphFingerprint(true, true, false, false, 3, false, false);
-    const fp_t3 = v27GraphFingerprint(true, true, false, false, 4, false, false);
+    try t.expectEqual(@as(u64, 0), v27GraphFingerprint(false, false, false, 3, true));
+    const fp_t2 = v27GraphFingerprint(true, true, false, 3, false);
+    const fp_t3 = v27GraphFingerprint(true, true, false, 4, false);
     try t.expect(fp_t2 != 0);
     try t.expect(fp_t2 != fp_t3);
-    try t.expect(fp_t2 != v27GraphFingerprint(true, false, false, false, 3, false, false));
-    try t.expect(fp_t2 != v27GraphFingerprint(true, true, true, false, 3, false, false));
-    try t.expect(fp_t2 != v27GraphFingerprint(true, true, false, true, 3, false, false));
-    try t.expect(fp_t2 != v27GraphFingerprint(true, true, false, false, 3, true, false));
-    try t.expect(fp_t2 != v27GraphFingerprint(true, true, false, false, 3, false, true));
+    try t.expect(fp_t2 != v27GraphFingerprint(true, false, false, 3, false));
+    try t.expect(fp_t2 != v27GraphFingerprint(true, true, true, 3, false));
+    try t.expect(fp_t2 != v27GraphFingerprint(true, true, false, 3, true));
 
     // Exact 32K QSA tier boundary: 8192 blocks (ends=32768) -> tier 3 vs 8193 blocks (ends=32772) -> tier 4!
     try t.expectEqual(@as(u8, 0), v27SoloQsaTierFor(2048, 65536, true, false));
@@ -2176,7 +2147,7 @@ test "V27 Wave-3A: 32K QSA graph bucketing, bit-packed fingerprint non-aliasing,
     try t.expectEqual(@as(u8, 4), v27SoloQsaTierFor(32772, 65536, true, false));
 
     // 5. Key.initParity isolates 8192 -> 8193 block QSA tier transition when V27 flags ON
-    const env_names = [_][*:0]const u8{ v27_lossless_env, v27_qsa_graph_bucket_env, thor_select.v27_qsa_top512_env, v27_c8_pipe.c8_pipe_env, v27_c8_pipe.c8_row_bucket_env };
+    const env_names = [_][*:0]const u8{ v27_lossless_env, v27_qsa_graph_bucket_env, thor_select.v27_qsa_top512_env, v27_c8_pipe.c8_pipe_env };
     var saved_envs: [env_names.len]?[:0]u8 = @splat(null);
     for (env_names, 0..) |nm, i| {
         if (std.c.getenv(nm)) |p| saved_envs[i] = try a.dupeSentinel(u8, std.mem.span(p), 0);
@@ -2230,21 +2201,7 @@ test "V27 Wave-3A: 32K QSA graph bucketing, bit-packed fingerprint non-aliasing,
     try t.expect(!std.meta.eql(slotOf(k_on_8192), slotOf(k_on_8193)));
     try t.expect(!std.meta.eql(slotOf(k_off_8192), slotOf(k_on_8192)));
 
-    // 6. C8 SharedKey.initPooledTapsBucketed collapses fluctuating M=31..43 (13 shapes) into 3 steady graph slots {32,40,48}!
-    var l_a: [8]parts.Lane = undefined;
-    var l_b: [8]parts.Lane = undefined;
-    const r_a = [_]usize{ 4, 4, 4, 4, 4, 4, 4, 3 }; // total=31, widest=4 -> bucket (32, 8)
-    const r_b = [_]usize{ 6, 5, 4, 4, 4, 3, 3, 3 }; // total=32, widest=6 -> bucket (32, 8)
-    for (0..8) |i| {
-        l_a[i] = .{ .seq = seq, .pos = 128 + i * 8, .rows = r_a[i], .streams = 0x4000_0000 + i * 0x1000 };
-        l_b[i] = .{ .seq = seq, .pos = 140 + i * 8, .rows = r_b[i], .streams = 0x5000_0000 + i * 0x1000 };
-    }
-    const sk_a = SharedKey.initPooledTapsBucketed(&l_a, &sc, 0x5000, 0x4000, 0x6000, true, true, 1, 0x7000, 1, false, 32, 8, true);
-    const sk_b = SharedKey.initPooledTapsBucketed(&l_b, &sc, 0x5000, 0x4000, 0x6000, true, true, 1, 0x7000, 1, false, 32, 8, true);
-    try t.expectEqual(sk_a, sk_b); // IDENTICAL SharedKey -> instant 100% CUDA graph replay!
-    try t.expectEqual(@as(u32, 32), sk_a.rows);
-
-    // 7. packPleLanesMetaEx pads trailing rows cleanly to (0, 0) when allow_pad=true and rejects when false
+    // 6. packPleLanesMeta enforces exact unpadded row count (row0 == n_rows)
     const FakeSeq = struct { history: *[2]i64 };
     const FakeLane = struct { seq: FakeSeq, rows: usize };
     var h0: [2]i64 = .{ 7, 8 };
@@ -2255,12 +2212,12 @@ test "V27 Wave-3A: 32K QSA graph bucketing, bit-packed fingerprint non-aliasing,
     };
     const dev_buf = try a.alignedAlloc(u8, .@"16", parts.lanes_dev_bytes);
     defer a.free(dev_buf);
-    try t.expectEqual(@as(?PleLanesMetaLayout, null), packPleLanesMetaEx(dev_buf, &pl, 8, false));
-    const lay = packPleLanesMetaEx(dev_buf, &pl, 8, true) orelse return error.TestUnexpectedResult;
-    const lor: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, dev_buf[lay.lane_of_row_off .. lay.lane_of_row_off + 8 * 4]));
-    const ril: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, dev_buf[lay.row_in_lane_off .. lay.row_in_lane_off + 8 * 4]));
-    try t.expectEqualSlices(i32, &.{ 0, 0, 0, 1, 1, 0, 0, 0 }, lor);
-    try t.expectEqualSlices(i32, &.{ 0, 1, 2, 0, 1, 0, 0, 0 }, ril);
+    try t.expectEqual(@as(?PleLanesMetaLayout, null), packPleLanesMeta(dev_buf, &pl, 8));
+    const lay = packPleLanesMeta(dev_buf, &pl, 5) orelse return error.TestUnexpectedResult;
+    const lor: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, dev_buf[lay.lane_of_row_off .. lay.lane_of_row_off + 5 * 4]));
+    const ril: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, dev_buf[lay.row_in_lane_off .. lay.row_in_lane_off + 5 * 4]));
+    try t.expectEqualSlices(i32, &.{ 0, 0, 0, 1, 1 }, lor);
+    try t.expectEqualSlices(i32, &.{ 0, 1, 2, 0, 1 }, ril);
 }
 
 test {
