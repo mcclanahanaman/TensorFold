@@ -57,7 +57,36 @@ pub const Plan = struct {
 pub const Copy = struct { tokens: []const u32 = &.{}, recalled: bool = false };
 
 /// Forced tokens first, then a copied continuation, then the head's drafts (Python `_plan_window`).
+pub fn v28C8GraphEnabledFor(raw: ?[]const u8) bool {
+    const s = raw orelse return false;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    return std.mem.eql(u8, t, "1") or std.ascii.eqlIgnoreCase(t, "true") or std.ascii.eqlIgnoreCase(t, "on");
+}
+
+pub fn v28C8GraphEnabled() bool {
+    const raw = if (std.c.getenv("TF_THOR_V28_C8_GRAPH")) |p| std.mem.span(p) else null;
+    return v28C8GraphEnabledFor(raw);
+}
+
+pub fn v28C8DepthOverrideFor(raw: ?[]const u8, live: usize) ?u32 {
+    if (live < 2 or live > 8) return null;
+    const s = raw orelse return null;
+    const t = std.mem.trim(u8, s, " \t\r\n");
+    const v = std.fmt.parseInt(u32, t, 10) catch return null;
+    if (v == 0 or v > 15) return null;
+    return v;
+}
+
+pub fn v28C8DepthOverride(live: usize) ?u32 {
+    const raw = if (std.c.getenv("TF_THOR_V28_C8_DEPTH")) |p| std.mem.span(p) else null;
+    return v28C8DepthOverrideFor(raw, live);
+}
+
 pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
+    return planWithMinCopy(e, s, copied, 0);
+}
+
+pub fn planWithMinCopy(e: *Engine, s: *Stream, copied: ?Copy, min_uniform_copy: usize) !Plan {
     const a = e.arena.allocator();
     var p: Plan = .{ .stream = s, .position = s.cache_len, .kind = .none };
     if (e.backend.proposals() and s.proposal_depth == 0) s.dropHeld(e.gpa);
@@ -78,6 +107,9 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
     } else {
         var copy: Copy = .{};
         if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
+        if (min_uniform_copy > 0 and queued != null and queued.?.count > 0 and copy.tokens.len < min_uniform_copy) {
+            copy = .{};
+        }
         const extend = !e.cfg.root_copies and e.alone and e.cfg.context_copies and !copy.recalled and queued != null and queued.?.count > 0;
         if (!extend and lone_copy.enabled(e, s)) {
             const keep = try lone_copy.rows(e, s, copy, true);
@@ -346,6 +378,7 @@ pub const AdaptiveDepthPolicy = struct {
     }
 
     pub fn depthCapForWith(self: AdaptiveDepthPolicy, cfg: *const @import("config.zig").Config, live: usize, c32_override: ?u32) u32 {
+        if (v28C8DepthOverride(live)) |ov| return @min(ov, cfg.most_drafts);
         if (live >= depth.v162_c32_min_live and live <= depth.v162_c32_max_live) {
             if (c32_override) |ov| if (ov > 0) return @min(ov, cfg.most_drafts);
         }

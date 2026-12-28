@@ -4409,7 +4409,7 @@ pub const ThorHc = struct {
                     try t.launchUpmixRinvQuant(stream, wu, h, 0, rinv0, scale, mixed, xsm, qout, act_base, 0, rows, 0);
                     return;
                 }
-                if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
+                if (t.graph2 and (!@import("cuda_v28_opt.zig").c8GraphEnabled() or rows > 64) and (cuda.graph.captureStatus(stream) catch .active) == .none) {
                     const v18_tag = graphV18Tag(t.v18_hc_bm64_moe, t.v18_hc_down_ee, t.v18_hc_upmix_opt);
                     const v19_tag = graphV19Tag(true, t.v19_hc_fast_sigmoid, t.v19_hc_bar_ticks);
                     const key = GraphKey.makeWithV19(stream, wb, t.lean, qout, false, false, 0, v18_tag, v19_tag, h, scale, wd_bf16, wu, n_down, inj_out, mixed, xsm, act_base, rows, step);
@@ -4482,7 +4482,7 @@ pub const ThorHc = struct {
                 try t.launchUpmix512ActV21(stream, wu, h, rinv0, scale, mixed, xsm, qout, act_base, 0, rows, 0);
                 return;
             }
-            if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
+            if (t.graph2 and (!@import("cuda_v28_opt.zig").c8GraphEnabled() or rows > 64) and (cuda.graph.captureStatus(stream) catch .active) == .none) {
                 const v19_tag = graphV19Tag(false, t.v19_hc_fast_sigmoid, false);
                 const v21_tag = graphV21Tag(false, false, t.v21_hc_cross_stage, t.v21_hc_skip_dead_bf16);
                 const key = GraphKey.makeWithV21(stream, wb, t.lean, qout, false, false, 0, 0, v19_tag, v21_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, c_step);
@@ -4547,7 +4547,7 @@ pub const ThorHc = struct {
                 }
                 return;
             }
-            if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
+            if (t.graph2 and (!@import("cuda_v28_opt.zig").c8GraphEnabled() or rows > 64) and (cuda.graph.captureStatus(stream) catch .active) == .none) {
                 const v21_tag = graphV21Tag(true, false, 0, t.v21_hc_skip_dead_bf16);
                 const v22_tag = graphV22Tag(0, 0, true);
                 const key = GraphKey.makeWithV22(stream, wb, t.lean, qout, false, false, 64, 0, 0, v21_tag, v22_tag, h, scale, wd, wu, n_down, inj_out, mixed, xsm, act_base, rows, v_step);
@@ -4613,7 +4613,7 @@ pub const ThorHc = struct {
                 }
                 return;
             }
-            if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
+            if (t.graph2 and (!@import("cuda_v28_opt.zig").c8GraphEnabled() or rows > 64) and (cuda.graph.captureStatus(stream) catch .active) == .none) {
                 const v19_tag = graphV19Tag(false, t.v19_hc_fast_sigmoid, false);
                 const v21_tag = graphV21Tag(true, t.v21_hc_l2fit, 0, t.v21_hc_skip_dead_bf16);
                 const v22_tag = graphV22Tag(t.v22_hc_upmix_2cta, t.v22_hc_down_v22, false);
@@ -4684,7 +4684,7 @@ pub const ThorHc = struct {
             return;
         }
 
-        if (t.graph2 and (cuda.graph.captureStatus(stream) catch .active) == .none) {
+        if (t.graph2 and (!@import("cuda_v28_opt.zig").c8GraphEnabled() or rows > 64) and (cuda.graph.captureStatus(stream) catch .active) == .none) {
             const down_tag = graphDownTagV17(t.v162_hc_down_fast, t.v163_down_bm64, t.v163_wb_reg48, t.v17_hc_discard_l2, use_1read, use_i8);
             const v18_tag = graphV18Tag(v18_bm64_here, t.v18_hc_down_ee, t.v18_hc_upmix_opt);
             const v19_tag = graphV19Tag(false, t.v19_hc_fast_sigmoid, t.v19_hc_bar_ticks);

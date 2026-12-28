@@ -32,7 +32,12 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
     if (measured) e.clock.start();
     const a = e.arena.allocator();
     const plans = try a.alloc(Plan, entries.len);
-    for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
+    const v28_policy = win.AdaptiveDepthPolicy.fromEnv();
+    const min_uniform_copy: usize = if (win.v28C8GraphEnabled() and entries.len >= 2 and entries.len <= 8 and v28_policy.isUniform(e.cfg.uniform_shared_min_b, entries.len))
+        v28_policy.depthCapFor(e.cfg, entries.len)
+    else
+        0;
+    for (entries, plans) |s, *p| p.* = try win.planWithMinCopy(e, s, null, min_uniform_copy);
     const sampled = win.anySampled(plans);
     const calibration = independent and try @import("shared_price.zig").calibrate(e, plans);
     if (calibration) {
@@ -52,6 +57,9 @@ fn runPriced(e: *Engine, entries: []*Stream, comptime independent: bool, comptim
     const paths = try a.alloc([]const u32, plans.len);
     for (plans, windows, out, outcomes, paths) |p, w, o, *oc, *path| {
         const tokens = try win.tokens(e, w, o);
+        if (o.vl1_cap) |cap_k| if (cap_k + 1 < tokens.len) {
+            tokens[cap_k + 1] = std.math.maxInt(u32);
+        };
         oc.* = try e.conclude(p.stream, p, o.sampled, o.rows, tokens, try win.rowParents(e, w), w.positions);
         path.* = oc.path;
         const rows: u32 = @intCast(w.rows());

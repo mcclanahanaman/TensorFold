@@ -5,6 +5,7 @@ const parts = @import("cuda_batch_state.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const v26_pipe = @import("cuda_v26_m1_pipe.zig");
 const v27_c8_pipe = @import("cuda_v27_c8_pipe.zig");
+const v28_opt = @import("cuda_v28_opt.zig");
 const thor_select = @import("cuda_thor_select.zig");
 const thor_scores = @import("cuda_thor_scores.zig");
 const thor_attn64 = @import("cuda_thor_attn_lanes.zig");
@@ -432,6 +433,8 @@ pub const Key = struct {
                 g.score_grid >= thor_attn64.v24_union_min_score_grid and g.score_grid <= thor_attn64.v24_union_max_score_grid;
             h.fixed(v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, qsa_tier, v24_union));
         }
+        const v28_fp = v28_opt.v28GraphFingerprint(v28_opt.specOverlapMode(), v28_opt.c8GraphEnabled(), false);
+        if (v28_fp != 0) h.fixed(v28_fp);
         return .{ .rows = @intCast(rows), .shape = h.shape.final(), .moving = h.moving.final() };
     }
 };
@@ -517,13 +520,15 @@ pub const SharedKey = struct {
                 }
             }
             const fp_np = v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, v27SharedQsaTierFor(max_blocks_np, v27_qsa, thor_attn64.v21QsaTop512Enabled()), false);
-            if (taps_tag == 0 and fp_np == 0) return key;
+            const v28_fp_np = v28_opt.v28GraphFingerprint(0, v28_opt.c8GraphEnabled(), v28_opt.activeVl1Slice(key.rows) != null);
+            if (taps_tag == 0 and fp_np == 0 and v28_fp_np == 0) return key;
             var extra: std.hash.Wyhash = .init(key.shape);
             if (taps_tag != 0) {
                 const tag64: u64 = taps_tag;
                 extra.update(std.mem.asBytes(&tag64));
             }
             if (fp_np != 0) extra.update(std.mem.asBytes(&fp_np));
+            if (v28_fp_np != 0) extra.update(std.mem.asBytes(&v28_fp_np));
             key.shape = extra.final();
             return key;
         }
@@ -582,6 +587,8 @@ pub const SharedKey = struct {
         const qsa_tier = v27SharedQsaTierFor(max_blocks, v27_qsa, thor_attn64.v21QsaTop512Enabled());
         const fp = v27GraphFingerprint(v27_qsa, v27_qsa_bkt, v27_c8, qsa_tier, false);
         if (fp != 0) h.fixed(fp);
+        const v28_fp = v28_opt.v28GraphFingerprint(0, v28_opt.c8GraphEnabled(), v28_opt.activeVl1Slice(rows) != null);
+        if (v28_fp != 0) h.fixed(v28_fp);
         if (any_logits) {
             for (lanes) |l| h.values(&[_]u64{ l.rows, l.logits });
         }
@@ -771,10 +778,16 @@ pub fn Cache(comptime K: type) type {
                 false);
             const custom_split_t = comptime hasCustomSplit(@TypeOf(pass));
             const can_split_t = comptime (!custom_split_t and canSplitPassType(@TypeOf(pass)));
+            const v28_spec_ov: u8 = if (comptime K == Key) v28_opt.specOverlapMode() else 0;
+            const want_v28_split = if (comptime K == Key and can_split_t)
+                (v28_spec_ov > 0 and key.rows >= 1 and key.rows <= @import("cuda_mtp.zig").max_rows and pass.p.m.layers.len > 4)
+            else
+                false;
+            const use_l4_split = want_v28_split and v28_spec_ov == 2;
             const want_split = if (custom_split_t)
                 pass.wantsSplit()
             else if (can_split_t)
-                ((v24_mode == 1) and is_solo_m32 and pass.p.m.layers.len > wt.ple_layer)
+                (want_v28_split or ((v24_mode == 1) and is_solo_m32 and pass.p.m.layers.len > wt.ple_layer))
             else
                 false;
             const slot = slotOf(key);
@@ -805,8 +818,8 @@ pub fn Cache(comptime K: type) type {
                 } else if (comptime can_split_t) {
                     if (want_split) {
                         const P = @typeInfo(@FieldType(@TypeOf(pass), "p")).pointer.child;
-                        const pre_pass: SplitChunk(P, true) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0 };
-                        const post_pass: SplitChunk(P, false) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0 };
+                        const pre_pass: SplitChunkAt(P, true) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0, .at_l4 = use_l4_split };
+                        const post_pass: SplitChunkAt(P, false) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0, .at_l4 = use_l4_split };
                         if (h.post_exec) |*pe| {
                             refresh(stream, pre_pass, &h.exec) catch |err| return c.fail(err, pass);
                             refresh(stream, post_pass, pe) catch |err| return c.fail(err, pass);
@@ -875,8 +888,8 @@ pub fn Cache(comptime K: type) type {
             } else if (comptime can_split_t) {
                 if (want_split) {
                     const P = @typeInfo(@FieldType(@TypeOf(pass), "p")).pointer.child;
-                    const pre_pass: SplitChunk(P, true) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0 };
-                    const post_pass: SplitChunk(P, false) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0 };
+                    const pre_pass: SplitChunkAt(P, true) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0, .at_l4 = use_l4_split };
+                    const post_pass: SplitChunkAt(P, false) = .{ .p = pass.p, .ids = pass.ids, .pos0 = pass.pos0, .at_l4 = use_l4_split };
                     var pre_exec = capture(stream, pre_pass) catch |err| return c.fail(err, pass);
                     errdefer pre_exec.deinit();
                     var post_exec = capture(stream, post_pass) catch |err| return c.fail(err, pass);
@@ -1103,6 +1116,21 @@ pub fn stageWindow(p: anytype, ids: []const u32, pos0: usize) !void {
     defer p.prepared = was;
     try p.stage(ids);
     try @import("cuda_batch_taps.zig").stageDev(p);
+    const ScratchT = switch (@typeInfo(@TypeOf(s))) {
+        .pointer => |ptr| ptr.child,
+        else => @TypeOf(s),
+    };
+    if (comptime @hasField(ScratchT, "vl1_active") and @hasField(ScratchT, "lanes_dev") and @hasDecl(ScratchT, "hostLanesDev")) {
+        s.vl1_active = false;
+        if (p.lanes.len >= 2 and s.lanes_dev != 0) {
+            if (v28_opt.activeVl1Slice(n)) |alive| {
+                const dst = s.hostLanesDev()[v28_opt.dev_vl1_alive_off..][0..n];
+                @memcpy(dst, alive);
+                try p.upload(s.lanes_dev + v28_opt.dev_vl1_alive_off, dst);
+                s.vl1_active = true;
+            }
+        }
+    }
     const NgramT = @typeInfo(@TypeOf(p.m.ngram)).pointer.child;
     if (hasGpuPle(p.m.ngram)) {
         if (comptime @hasDecl(NgramT, "gatherGpuTokens") and @TypeOf(s.ids) == u64) {
@@ -1229,6 +1257,30 @@ pub fn SplitChunk(comptime P: type, comptime pre: bool) type {
     };
 }
 
+pub fn SplitChunkAt(comptime P: type, comptime pre: bool) type {
+    return struct {
+        p: *P,
+        ids: []const u32,
+        pos0: usize,
+        at_l4: bool = false,
+
+        pub fn run(r: @This()) !void {
+            const tail = r.p.hooks.tail;
+            if (pre) {
+                if (tail) |t| try t.first(r.p.stream);
+                r.p.split = if (r.at_l4) .pre_l4 else .pre_ple;
+                defer r.p.split = .full;
+                try r.p.chunk(r.ids, r.pos0, null);
+            } else {
+                r.p.split = if (r.at_l4) .post_l4 else .post_ple;
+                defer r.p.split = .full;
+                try r.p.chunk(r.ids, r.pos0, null);
+                if (tail) |t| try t.last(r.p.stream, r.p.s.ple_nrow);
+            }
+        }
+    };
+}
+
 /// Run graphed pass split at ple_layer so O_DIRECT Linux AIO PLE gather overlaps behind BOTH stagePre AND GPU Embed + Layer 0.
 pub fn runOverlap(e: anytype, key: anytype, p: anytype, ids: []const u32, pos0: usize, comptime is_shared: bool) !void {
     const P = @typeInfo(@TypeOf(p)).pointer.child;
@@ -1281,6 +1333,10 @@ pub fn runOverlap(e: anytype, key: anytype, p: anytype, ids: []const u32, pos0: 
     try s.uploaded();
     fenced = true;
     try post_cache.run(e.gpa, e.stream.*, key, SplitChunk(P, false){ .p = p, .ids = ids, .pos0 = pos0 });
+}
+
+test {
+    _ = v28_opt;
 }
 
 test "LateRollKey is keep-invariant and isolates jobs/kept/ctl buffer changes" {

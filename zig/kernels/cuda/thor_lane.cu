@@ -785,3 +785,25 @@ extern "C" __global__ void __launch_bounds__(256)
 #include "thor_attn_lanes64.cuh"
 #include "thor_gdn_recover.cuh"
 
+
+// ---- V28 Track 3B: 0-TV lossless in-graph Batched VL1 MoE dead-row masking ----
+extern "C" __global__ __launch_bounds__(256)
+void tf_thor_vl1_mask_picks(
+    int* __restrict__ picks,
+    float* __restrict__ wts,
+    const unsigned char* __restrict__ alive,
+    int rows,
+    int top_k,
+    int slots
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int total = rows * top_k;
+    if (idx >= total) return;
+    const int r = idx / top_k;
+    const int k = idx - r * top_k;
+    if (alive[r] == 0) {
+        const int p = r * slots + k;
+        picks[p] = -1;
+        wts[p] = 0.0f;
+    }
+}

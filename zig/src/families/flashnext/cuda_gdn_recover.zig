@@ -517,6 +517,7 @@ pub const RecoverSsm = struct {
     attn_tree_qsa_build: ?cuda.Function = null,
     attn_tree_qsa_build_paged: ?cuda.Function = null,
     attn_tree_compact_kv_10l: ?cuda.Function = null,
+    vl1_mask_picks: ?cuda.Function = null,
     store_above: u32,
 
     pub fn load(d: *const cuda.Driver) !?RecoverSsm {
@@ -598,6 +599,7 @@ pub const RecoverSsm = struct {
             .attn_tree_qsa_build = mod.function("tf_thor_attn_tree_qsa_build") catch null,
             .attn_tree_qsa_build_paged = mod.function("tf_thor_attn_tree_qsa_build_paged") catch null,
             .attn_tree_compact_kv_10l = mod.function("tf_thor_attn_tree_compact_kv_10l") catch null,
+            .vl1_mask_picks = mod.function("tf_thor_vl1_mask_picks") catch null,
             .store_above = commitFromEnvV16(envSlice(v15_store_above_env), envSlice(commit_env), v16_opt or v161_64reg or v163_smem or v164_fast),
         };
     }
@@ -638,6 +640,24 @@ pub const RecoverSsm = struct {
         a.add(cint(n_elems));
         const n4 = (n_elems + 3) / 4;
         try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(@min((n4 + 255) / 256, 1024)) }, .block = .{ .x = 256 } }, stream, &a);
+    }
+
+    pub fn hasVl1MaskPicks(r: RecoverSsm) bool {
+        return r.vl1_mask_picks != null;
+    }
+
+    pub fn vl1MaskPicks(r: RecoverSsm, stream: cuda.Stream, picks: u64, wts: u64, alive: u64, rows: usize, top_k: usize, slots: usize) !void {
+        const f = r.vl1_mask_picks orelse return error.OptionNotBuilt;
+        const total = rows * top_k;
+        if (total == 0) return;
+        var a: cuda.Args = .{};
+        a.add(picks);
+        a.add(wts);
+        a.add(alive);
+        a.add(cint(rows));
+        a.add(cint(top_k));
+        a.add(cint(slots));
+        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast((total + 255) / 256) }, .block = .{ .x = 256 } }, stream, &a);
     }
 
     pub fn unload(r: *RecoverSsm) void {

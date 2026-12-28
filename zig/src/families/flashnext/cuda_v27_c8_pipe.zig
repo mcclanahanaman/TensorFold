@@ -7,6 +7,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const v26_pipe = @import("cuda_v26_m1_pipe.zig");
+const v28_opt = @import("cuda_v28_opt.zig");
 
 const vocab = wt.vocab;
 const full = @import("core").proposal_rows.Scores{ .vocab = vocab, .logical = vocab, .stride = vocab };
@@ -50,6 +51,9 @@ pub fn c8MoeUseTile16For(c8_pipe_on: bool, n: usize, lanes: usize, has_nat16_v26
 pub const c8_spec_capture_after: u8 = 12;
 
 pub fn c8SharedCaptureAfterFor(rows: u32, lanes: u32, base: u8, c8_pipe_on: bool) u8 {
+    if (v28_opt.c8GraphEnabled() and v28_opt.isCanonicalUniformC8Shape(rows, lanes)) {
+        return 1;
+    }
     if (c8_pipe_on and lanes >= 2 and lanes <= max_b and rows > lanes) {
         return @max(base, c8_spec_capture_after);
     }

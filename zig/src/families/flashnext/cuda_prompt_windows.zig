@@ -155,8 +155,9 @@ pub fn windowsBest(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
             try window_graph.runOverlap(e, key, &p, ids, 0, true);
         } else if (window_graph.v18SharedGraphSplitEnabled() and wins.len >= 2 and p.m.layers.len > @import("cuda_prompt_wt.zig").ple_layer) {
             try window_graph.stageWindow(&p, ids, 0);
-            try e.graphs.shared_pre.run(e.gpa, e.stream.*, key, window_graph.SplitChunk(batch.Pass(Tri), true){ .p = &p, .ids = ids, .pos0 = 0 });
-            try e.graphs.shared_post.run(e.gpa, e.stream.*, key, window_graph.SplitChunk(batch.Pass(Tri), false){ .p = &p, .ids = ids, .pos0 = 0 });
+            const split_l4 = @import("cuda_v28_opt.zig").c8GraphEnabled() and wins.len <= 8 and p.m.layers.len > 4;
+            try e.graphs.shared_pre.run(e.gpa, e.stream.*, key, window_graph.SplitChunkAt(batch.Pass(Tri), true){ .p = &p, .ids = ids, .pos0 = 0, .at_l4 = split_l4 });
+            try e.graphs.shared_post.run(e.gpa, e.stream.*, key, window_graph.SplitChunkAt(batch.Pass(Tri), false){ .p = &p, .ids = ids, .pos0 = 0, .at_l4 = split_l4 });
         } else {
             try window_graph.stageWindow(&p, ids, 0);
             try e.graphs.shared.run(e.gpa, e.stream.*, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = ids, .pos0 = 0 });

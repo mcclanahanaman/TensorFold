@@ -5657,8 +5657,12 @@ pub const DSpark16 = struct {
             for (states[0..b_cnt]) |st| st.held_tree = .{};
         }
 
+        const v28_opt = @import("cuda_v28_opt.zig");
+        v28_opt.clearVl1Caps();
         const eff_uniform_min_b: usize = self.adaptive_depth.effectiveUniformMinB(@intCast(self.uniform_min_b));
         const uniform = useUniformDepth(self.mode, eff_uniform_min_b, b_cnt) and !(self.v191_drain_conf_m and b_cnt <= 8);
+        const vl1_record = uniform and v28_opt.vl1EnabledForBatch(b_cnt);
+        const vl1_tau_val = if (vl1_record) v28_opt.vl1TauForN(b_cnt) else 0.0;
         for (0..b_cnt) |bi| {
             const st = states[bi];
             const d_b = depths[bi];
@@ -5681,6 +5685,10 @@ pub const DSpark16 = struct {
                 // so every lane verifies the same depth -> 1 constant SharedKey CUDA graph shape!).
                 @memset(st.held_probs[0..d_b], 1.0);
                 st.chosen_m = d_b + 1;
+                if (vl1_record and d_b > 0) {
+                    const k_eff = v28_opt.computeVl1KCap(st.held_conf[0..d_b], vl1_tau_val);
+                    v28_opt.recordVl1Cap(@intFromPtr(items[bi].stream), items[bi].pending, st.held_toks[0], d_b, k_eff);
+                }
             } else {
                 const chosen_m: u32 = if (self.v24_moe_opt_stop != 0)
                     selectMoeOptStopHorizon(

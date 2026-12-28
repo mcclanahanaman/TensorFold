@@ -814,7 +814,7 @@ pub fn Pass(comptime Tri: type) type {
         l39_orig_rows: usize = 0,
         /// V25 Wave-2 HC+RHT4: device ptr of BF16 `x` whose pre-rotated Block-64 RHT sits in `qmmf_rht4.Set.x_rot` (0 = none).
         rht4_ready_x: u64 = 0,
-        split: enum { full, pre_ple, post_ple } = .full,
+        split: enum { full, pre_ple, post_ple, pre_l4, post_l4 } = .full,
         /// qmm.cu's arithmetic over m rows into out (bf16) or part (fp32 K slices); returns the slices (1 when folded).
         pub fn lane(self: *Self, x: u64, xs: u64, w: Q4, out: u64, part: u64, m: usize, sk: usize) !usize {
             const ready_x = self.rht4_ready_x;
@@ -2117,7 +2117,10 @@ pub fn Pass(comptime Tri: type) type {
                 const th = if (self.k.thor) |*t| t else break :blk false;
                 break :blk th.hasW4A4V12() and (th.takesW4A4(ne.experts.view(), n, s.slots) or media_w4);
             } else false;
-            const want_route_plan = want_route_quant and if (lw.native_experts) |*ne| blk: {
+            const v28_opt = @import("cuda_v28_opt.zig");
+            const vl1_on = self.lanes.len >= 2 and s.vl1_active and s.lanes_dev != 0 and
+                self.k.gdn_recover != null and self.k.gdn_recover.?.hasVl1MaskPicks();
+            const want_route_plan = !vl1_on and want_route_quant and if (lw.native_experts) |*ne| blk: {
                 if (ne.world != 1) break :blk false;
                 if (comptime @hasDecl(cuda, "thor_qtip")) {
                     if (ne.qtip != null and n <= cuda.thor_qtip.maxNFromEnv()) break :blk false;
@@ -2166,6 +2169,9 @@ pub fn Pass(comptime Tri: type) type {
             } else {
                 try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
                 try self.tri.topkMany(s.router_l, s.picks, s.wts, n, s.slots);
+            }
+            if (vl1_on) {
+                try self.k.gdn_recover.?.vl1MaskPicks(self.stream, s.picks, s.wts, s.lanes_dev + v28_opt.dev_vl1_alive_off, n, s.slots - 1, s.slots);
             }
             try self.copy(keep.moe_ids, s.picks, pairs * 4);
             try self.copy(keep.moe_wts, s.wts, pairs * 4);
@@ -2585,7 +2591,7 @@ pub fn Pass(comptime Tri: type) type {
             var thread: ?std.Thread = if (self.prepared or self.staged or gpu_ple) null else try std.Thread.spawn(.{}, Gather.main, .{&gather});
             defer if (thread) |th| th.join();
             if (!self.staged) try self.stage(ids);
-            if (self.split != .post_ple) {
+            if (self.split != .post_ple and self.split != .post_l4) {
                 if (self.m.table_dense) {
                     try self.tri.embedDense(s.ids, self.m.table_w, s.h, dims, streams, n);
                 } else {
@@ -2599,9 +2605,17 @@ pub fn Pass(comptime Tri: type) type {
                 !self.prefill_last and self.split == .full and n >= 256 and
                 s.slots == wt.slots and (!taps_mod.on() or taps_mod.plan.mode == .mixed) and
                 self.k.thor_hc != null and self.k.thor_hc.?.canV17I8H();
-            const l0: usize = if (self.split == .post_ple) ple_layer else 0;
+            const l0: usize = switch (self.split) {
+                .post_ple => ple_layer,
+                .post_l4 => 4,
+                else => 0,
+            };
             for (self.m.layers[l0..], l0..) |*lw, layer| {
                 const keep: LayerKeep = if (self.hooks.keep) |kp| kp.layers[layer] else .{};
+                if (layer == 4 and self.split == .pre_l4) {
+                    if (self.pending != null) try self.writeback(0, n);
+                    return;
+                }
                 if (layer == ple_layer) {
                     if (self.split == .pre_ple) {
                         if (self.pending != null) try self.writeback(0, n);

@@ -6,6 +6,7 @@ const mtp = @import("cuda_mtp.zig");
 const be = lanes.backend;
 const draw = @import("cuda_mtp_draw.zig");
 const batch = @import("cuda_batch.zig");
+const v28_opt = @import("cuda_v28_opt.zig");
 
 /// Windows a shared pass takes at most (a round's streams).
 const round_streams = 128;
@@ -141,15 +142,39 @@ pub fn windows(self: anytype, wins: []const be.Window, out: []be.Verified, draft
                 };
             }
         }
-        if (n == 1 or cap <= 1) {
-            // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass
-            for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
-            for (seqs[0..n], ds[0..n], idss[0..n]) |q, d, ids| try self.ops().verify(q, d, ids);
-        } else if (self.ranks) |r| {
-            try r.verifyMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
-        } else if (comptime @hasDecl(@TypeOf(self.ops()), "verifyManyBest")) {
-            try self.ops().verifyManyBest(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr, pre_best);
-        } else try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+        const vl1_batch_on = n >= 2 and cap > 1 and self.ranks == null and v28_opt.vl1EnabledForBatch(n) and rows <= v28_opt.vl1_max_rows;
+        var vl1_alive_buf: [v28_opt.vl1_max_rows]u8 = undefined;
+        if (vl1_batch_on) {
+            var r_off: usize = 0;
+            for (drafted[at..][0..n]) |wi| {
+                const w = wins[wi];
+                const wr = w.rows();
+                @memset(vl1_alive_buf[r_off..][0..wr], 1);
+                out[wi].vl1_cap = null;
+                if (w.masks.len == 0 and w.parents == null and wr >= 2 and w.tokens.len == wr - 1) {
+                    if (v28_opt.lookupVl1Cap(@intFromPtr(w.stream), w.pending, w.tokens[0], @intCast(wr - 1))) |k_eff| {
+                        if (k_eff + 1 < wr) {
+                            @memset(vl1_alive_buf[r_off + k_eff + 1 .. r_off + wr], 0);
+                            out[wi].vl1_cap = k_eff;
+                        }
+                    }
+                }
+                r_off += wr;
+            }
+            v28_opt.beginActiveVl1(vl1_alive_buf[0..rows]);
+        }
+        {
+            defer if (vl1_batch_on) v28_opt.endActiveVl1();
+            if (n == 1 or cap <= 1) {
+                // TF_FLASHNEXT_GRAPH_TAIL: draws' own condition for its row best, known before the pass
+                for (drafted[at..][0..n], ds[0..n]) |wi, d| d.best_ahead = @import("cuda_mtp_draw.zig").bestFirst(wins[wi].stream.sampling, wins[wi].masks);
+                for (seqs[0..n], ds[0..n], idss[0..n]) |q, d, ids| try self.ops().verify(q, d, ids);
+            } else if (self.ranks) |r| {
+                try r.verifyMany(@TypeOf(self.tri()), self.tri(), seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+            } else if (comptime @hasDecl(@TypeOf(self.ops()), "verifyManyBest")) {
+                try self.ops().verifyManyBest(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr, pre_best);
+            } else try self.ops().verifyMany(seqs[0..n], ds[0..n], idss[0..n], self.logits.ptr);
+        }
         if (n > 1 and cap > 1 and self.ranks == null) {
             var sms: [round_streams]?mtp.Sampling = undefined;
             var masks: [round_streams][]const u32 = undefined;

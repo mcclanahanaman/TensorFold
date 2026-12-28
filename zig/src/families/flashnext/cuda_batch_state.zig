@@ -363,6 +363,7 @@ pub const Scratch = struct {
     lanes_dev_gdn_ok: bool = false,
     lanes_dev_streams_ok: bool = false,
     lanes_dev_head_ok: bool = false,
+    vl1_active: bool = false,
     ao: u64 = 0,
     gated: u64 = 0,
     gxs_attn: u64 = 0,
@@ -622,6 +623,7 @@ pub const Scratch = struct {
         s.shared_out = try s.add(gpa, d, cap * dims * 4);
         s.moe_act = try s.add(gpa, d, pairs * moe_w * 2);
         s.y = try s.add(gpa, d, (pairs + z.slots) * dims * 4); // a spare row: the exchange's odd-row pad
+        try s.bufs.items[s.bufs.items.len - 1].fill8(0, stream.handle);
         s.branch = try s.add(gpa, d, cap * dims * 2);
         s.moe_f32 = try s.add(gpa, d, (cap + 1) * dims * 4);
         s.pocket_act = try s.add(gpa, d, cap * pocket_stride * 4);

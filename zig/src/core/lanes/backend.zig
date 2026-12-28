@@ -28,7 +28,7 @@ pub const Window = struct {
 pub const Alternative = struct { tokens: [4]u32, probs: [4]f64 };
 
 /// A window's results: each row's drawn token, the held drafts the forward verified, and logprob rows when asked.
-pub const Verified = struct { sampled: []u32, drafts: []u32, rows: []Row = &.{} };
+pub const Verified = struct { sampled: []u32, drafts: []u32, rows: []Row = &.{}, vl1_cap: ?u32 = null };
 
 /// Tapped cache rows for a drafter: the prompt's until the first verify, then each verify's kept rows until the next.
 pub const Features = struct {

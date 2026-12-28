@@ -36,7 +36,8 @@ pub fn budgetsWithPolicy(e: *Engine, plans: []const win.Plan, heads: []const usi
             continue;
         }
         const copy = try win.copyProposal(e, s);
-        if (copy.tokens.len > 0) {
+        const keep_copy = copy.tokens.len > 0 and !(uniform and win.v28C8GraphEnabled() and live <= 8 and ladder_cap > 0 and copy.tokens.len < ladder_cap);
+        if (keep_copy) {
             n_copy += 1;
             if (!uniform) {
                 const rate = if (e.cfg.own_copy_rates) win.copiedRate(e, s, copy.recalled) else e.cfg.copy_rate;
